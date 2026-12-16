@@ -1,0 +1,2586 @@
+"""Zero-dependency live conversation recorder and web viewer for agy-lens."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import sys
+import threading
+import time
+import urllib.parse
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from . import __version__
+from .config import load_config
+
+log = logging.getLogger("agy-lens.viewer")
+
+_BENIGN_NET_ERRORS = (
+    ConnectionAbortedError,
+    ConnectionResetError,
+    BrokenPipeError,
+    TimeoutError,
+)
+
+_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
+_WILDCARD_HOSTS = frozenset({"", "0.0.0.0", "::"})
+
+
+def _hostname_of(value: str) -> str | None:
+    """Extract a lowercase hostname from a Host header or Origin URL (None if malformed)."""
+    value = (value or "").strip()
+    if not value:
+        return None
+    try:
+        target = value if "//" in value else f"//{value}"
+        return urllib.parse.urlsplit(target).hostname
+    except ValueError:
+        return None
+
+
+def _now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def _now_hms() -> str:
+    return dt.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _is_error_event(ev: dict[str, Any]) -> bool:
+    kind = ev.get("event")
+    if kind in ("error", "cancelled"):
+        return True
+    return kind == "response" and bool(ev.get("status")) and ev.get("status") != "SUCCESS"
+
+
+class _ConvIndex:
+    """Incremental in-memory index over chat.jsonl.
+
+    Each refresh reads only the bytes appended since the previous one, so conversation
+    lists, per-conversation loading and stats never re-read the whole history. For every
+    conversation it keeps a lightweight summary plus the byte span of each of its lines,
+    so one conversation's events can be loaded with a few seeks.
+
+    Grouping: an event belongs to its conversation_id; events of a brand-new conversation
+    (request before agy assigned an id) are grouped as ``turn:<turn_id>`` and merged into
+    the real conversation once an event carrying both ids arrives.
+    """
+
+    def __init__(self) -> None:
+        self.reset()
+
+    def reset(self) -> None:
+        self.offset = 0
+        self.seq = 0
+        self.line_ends: list[int] = []  # line_ends[i] = byte offset right after line i+1
+        self.groups: dict[str, dict[str, Any]] = {}
+        self.alias: dict[str, str] = {}  # "turn:<id>" -> conversation_id
+        self.folders: set[str] = set()
+        self.requests = self.responses = self.errors = self.cancelled = 0
+        self.total_tokens = self.cache_tokens = 0
+        self.elapsed_sum = 0.0
+        self.elapsed_n = 0
+        self.sessions: set[str] = set()
+        self.by_model: dict[str, dict[str, Any]] = {}
+
+    # --- keys -----------------------------------------------------------------
+
+    def key_for(self, ev: dict[str, Any], seq: int) -> str:
+        conv = ev.get("conversation_id")
+        if conv:
+            return str(conv)
+        turn = ev.get("turn_id")
+        if turn:
+            tk = f"turn:{turn}"
+            return self.alias.get(tk, tk)
+        return f"seq:{seq}"
+
+    # --- ingestion ------------------------------------------------------------
+
+    @staticmethod
+    def _new_group(key: str) -> dict[str, Any]:
+        return {
+            "key": key, "conversation_id": None, "folder": "", "first_ts": "", "last_ts": "",
+            "first_seq": 0, "last_seq": 0, "count": 0, "preview": "", "errors": 0,
+            "fallbacks": 0, "tokens": 0, "cache_tokens": 0, "spans": [],
+        }
+
+    def _merge(self, src_key: str, dst_key: str) -> None:
+        src = self.groups.pop(src_key, None)
+        if src is None:
+            return
+        dst = self.groups.get(dst_key)
+        if dst is None:
+            src["key"] = dst_key
+            self.groups[dst_key] = src
+            return
+        earlier, later = (src, dst) if src["first_seq"] <= dst["first_seq"] else (dst, src)
+        dst["first_seq"], dst["first_ts"] = earlier["first_seq"], earlier["first_ts"]
+        dst["preview"] = earlier["preview"] or later["preview"]
+        dst["folder"] = earlier["folder"] or later["folder"]
+        if src["last_seq"] > dst["last_seq"]:
+            dst["last_seq"], dst["last_ts"] = src["last_seq"], src["last_ts"]
+        for k in ("count", "errors", "fallbacks", "tokens", "cache_tokens"):
+            dst[k] += src[k]
+        dst["spans"] = sorted(src["spans"] + dst["spans"])
+
+    def ingest(self, ev: dict[str, Any], seq: int, start: int, length: int) -> None:
+        conv = ev.get("conversation_id")
+        turn = ev.get("turn_id")
+        if conv and turn:
+            tk = f"turn:{turn}"
+            if self.alias.get(tk) != conv:
+                self.alias[tk] = str(conv)
+                if tk in self.groups:
+                    self._merge(tk, str(conv))
+        key = self.key_for(ev, seq)
+        g = self.groups.get(key)
+        if g is None:
+            g = self.groups[key] = self._new_group(key)
+            g["first_seq"] = seq
+            g["first_ts"] = str(ev.get("ts") or "")
+        kind = ev.get("event")
+        folder = str(ev.get("folder") or "")
+        if conv:
+            g["conversation_id"] = str(conv)
+            self.sessions.add(str(conv))
+        if folder and not g["folder"]:
+            g["folder"] = folder
+        if folder:
+            self.folders.add(folder)
+        g["count"] += 1
+        g["last_seq"] = seq
+        g["last_ts"] = str(ev.get("ts") or g["last_ts"])
+        g["spans"].append((seq, start, length))
+        if kind == "request" and not g["preview"]:
+            g["preview"] = " ".join(str(ev.get("text") or "").split())[:120]
+        if _is_error_event(ev):
+            g["errors"] += 1
+        if kind == "fallback":
+            g["fallbacks"] += 1
+
+        tok, ctok, el = ev.get("tokens"), ev.get("cache_tokens"), ev.get("elapsed_s")
+        if kind == "request":
+            self.requests += 1
+        elif kind == "response":
+            self.responses += 1
+            model = str(ev.get("model") or "default")
+            entry = self.by_model.setdefault(model, {"count": 0, "tokens": 0, "el_sum": 0.0, "el_n": 0})
+            entry["count"] += 1
+            if isinstance(tok, (int, float)):
+                self.total_tokens += int(tok)
+                g["tokens"] += int(tok)
+                entry["tokens"] += int(tok)
+            if isinstance(ctok, (int, float)):
+                self.cache_tokens += int(ctok)
+                g["cache_tokens"] += int(ctok)
+            if isinstance(el, (int, float)):
+                self.elapsed_sum += float(el)
+                self.elapsed_n += 1
+                entry["el_sum"] += float(el)
+                entry["el_n"] += 1
+        elif kind == "cancelled":
+            self.cancelled += 1
+        elif kind == "error":
+            self.errors += 1
+
+    # --- queries --------------------------------------------------------------
+
+    @staticmethod
+    def summary(g: dict[str, Any]) -> dict[str, Any]:
+        return {k: v for k, v in g.items() if k != "spans"}
+
+    def stats(self) -> dict[str, Any]:
+        denom = self.total_tokens + self.cache_tokens
+        return {
+            "requests": self.requests,
+            "responses": self.responses,
+            "errors": self.errors,
+            "cancelled": self.cancelled,
+            "total_tokens": self.total_tokens,
+            "cache_tokens": self.cache_tokens,
+            "cache_hit_pct": round((self.cache_tokens / denom) * 100, 1) if denom > 0 else 0.0,
+            "avg_elapsed_s": round(self.elapsed_sum / self.elapsed_n, 1) if self.elapsed_n else 0.0,
+            "sessions": len(self.sessions),
+            "by_model": {
+                m: {
+                    "count": e["count"],
+                    "tokens": e["tokens"],
+                    "avg_s": round(e["el_sum"] / e["el_n"], 1) if e["el_n"] else 0.0,
+                }
+                for m, e in self.by_model.items()
+            },
+        }
+
+
+def _folder_basename(path: str) -> str:
+    parts = [p for p in str(path or "").replace("\\", "/").split("/") if p]
+    return parts[-1] if parts else ""
+
+
+class ViewerStore:
+    """Thread-safe JSONL + Markdown event store with instant in-process SSE notifications."""
+
+    def __init__(self, log_dir: Path) -> None:
+        self.log_dir = log_dir
+        self.log_dir.mkdir(parents=True, exist_ok=True)
+        self.chat_jsonl = self.log_dir / "chat.jsonl"
+        self.chat_md = self.log_dir / "chat.md"
+        self._write_lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._version = 0
+        self._index = _ConvIndex()
+        self._index_lock = threading.Lock()
+
+    # --- Incremental conversation index ------------------------------------
+
+    def _refresh_index_locked(self) -> None:
+        idx = self._index
+        try:
+            size = self.chat_jsonl.stat().st_size
+        except OSError:
+            if idx.seq:
+                idx.reset()
+            return
+        if size < idx.offset:  # truncated / rotated: rebuild
+            idx.reset()
+        if size == idx.offset:
+            return
+        with self.chat_jsonl.open("rb") as f:
+            f.seek(idx.offset)
+            data = f.read(size - idx.offset)
+        pos = 0
+        while True:
+            nl = data.find(b"\n", pos)
+            if nl == -1:
+                break  # incomplete trailing line: picked up next time
+            start = idx.offset + pos
+            raw = data[pos:nl]
+            idx.seq += 1
+            idx.line_ends.append(idx.offset + nl + 1)
+            text = raw.decode("utf-8", errors="replace").strip()
+            if text:
+                try:
+                    obj = json.loads(text)
+                except json.JSONDecodeError:
+                    obj = None
+                if isinstance(obj, dict):
+                    idx.ingest(obj, idx.seq, start, len(raw))
+            pos = nl + 1
+        idx.offset += pos
+
+    def refresh_index(self) -> None:
+        with self._index_lock:
+            self._refresh_index_locked()
+
+    def conv_key_of(self, ev: dict[str, Any]) -> str:
+        """Final conversation key for an event (resolves new-conversation merges)."""
+        with self._index_lock:
+            return self._index.key_for(ev, int(ev.get("_seq") or 0))
+
+    def last_seq(self) -> int:
+        with self._index_lock:
+            self._refresh_index_locked()
+            return self._index.seq
+
+    def offset_after_seq(self, seq: int) -> int | None:
+        """Byte offset right after line `seq` (0 -> 0); None if seq is unknown (file rotated)."""
+        with self._index_lock:
+            self._refresh_index_locked()
+            if seq <= 0:
+                return 0
+            if seq > len(self._index.line_ends):
+                return None
+            return self._index.line_ends[seq - 1]
+
+    def conversation_page(
+        self,
+        limit: int = 10,
+        offset: int = 0,
+        folder: str | None = None,
+        kind: str | None = None,
+        query: str | None = None,
+    ) -> dict[str, Any]:
+        """Lightweight conversation summaries, newest first, without loading any message text."""
+        q = (query or "").strip().lower()
+        with self._index_lock:
+            self._refresh_index_locked()
+            idx = self._index
+            groups = list(idx.groups.values())
+            folders = sorted({_folder_basename(f) for f in idx.folders if _folder_basename(f)})
+            last = idx.seq
+        if folder and folder != "ALL":
+            groups = [g for g in groups if _folder_basename(g["folder"]) == folder]
+        if kind == "ERRORS":
+            groups = [g for g in groups if g["errors"]]
+        elif kind == "FALLBACKS":
+            groups = [g for g in groups if g["fallbacks"]]
+        if q:
+            groups = [
+                g for g in groups
+                if q in f"{g['preview']} {g['folder']} {g['conversation_id'] or ''}".lower()
+            ]
+        groups.sort(key=lambda g: g["last_seq"], reverse=True)
+        lim = max(1, min(int(limit), 500))
+        off = max(0, int(offset))
+        return {
+            "total": len(groups),
+            "items": [_ConvIndex.summary(g) for g in groups[off : off + lim]],
+            "folders": folders,
+            "last_seq": last,
+        }
+
+    def conversation_events(self, key: str) -> list[dict[str, Any]]:
+        """Load only the events of one conversation, via the byte spans in the index."""
+        with self._index_lock:
+            self._refresh_index_locked()
+            g = self._index.groups.get(key)
+            if g is None:
+                # The key may be a merged-away "turn:<id>" placeholder.
+                resolved = self._index.alias.get(key)
+                g = self._index.groups.get(resolved) if resolved else None
+            spans = list(g["spans"]) if g else []
+            final_key = g["key"] if g else key
+        events: list[dict[str, Any]] = []
+        if not spans:
+            return events
+        with self.chat_jsonl.open("rb") as f:
+            for seq, start, length in spans:
+                f.seek(start)
+                raw = f.read(length).decode("utf-8", errors="replace").strip()
+                try:
+                    obj = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if isinstance(obj, dict):
+                    obj["_seq"] = seq
+                    obj["_conv"] = final_key
+                    events.append(obj)
+        return events
+
+    def append_event(self, event: dict[str, Any]) -> dict[str, Any]:
+        record = dict(event)
+        record.setdefault("ts", _now_iso())
+        line = json.dumps(record, ensure_ascii=False)
+        md_block = self._format_markdown(record)
+
+        with self._write_lock:
+            with self.chat_jsonl.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+                f.flush()
+            with self.chat_md.open("a", encoding="utf-8") as f:
+                f.write(md_block)
+                f.flush()
+
+        with self._cond:
+            self._version += 1
+            self._cond.notify_all()
+        return record
+
+    def wait_for_update(self, last_version: int, timeout: float = 0.5) -> int:
+        with self._cond:
+            if self._version == last_version:
+                self._cond.wait(timeout=timeout)
+            return self._version
+
+    @staticmethod
+    def _format_markdown(rec: dict[str, Any]) -> str:
+        kind = rec.get("event", "message")
+        ts = _now_hms()
+        folder = Path(str(rec.get("folder", ""))).name or str(rec.get("folder", ""))
+        model = rec.get("model") or "default"
+        mode = rec.get("mode") or "-"
+        tool = rec.get("tool") or "ask_agy"
+        conv = rec.get("conversation_id") or "new"
+        text = str(rec.get("text") or "").strip() or "(empty)"
+
+        if kind == "request":
+            return (
+                f"\n---\n"
+                f"### [{ts}] Claude -> Antigravity  "
+                f"`tool={tool}` | `mode={mode}` | `model={model}` | `folder={folder}` | `conv={conv}`\n\n"
+                f"{text}\n"
+            )
+        if kind == "response":
+            status = rec.get("status") or "?"
+            elapsed = rec.get("elapsed_s")
+            elapsed_str = f"{elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "?"
+            tokens = rec.get("tokens", "?")
+            return (
+                f"\n### [{ts}] Antigravity -> Claude  "
+                f"`status={status}` | `{elapsed_str}` | `tokens={tokens}` | `conv={conv}`\n\n"
+                f"{text}\n"
+            )
+        if kind == "fallback":
+            return f"\n> **[{ts}] Fallback:** {text}\n"
+        status = rec.get("status") or kind.upper()
+        elapsed = rec.get("elapsed_s")
+        elapsed_str = f"{elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "?"
+        return f"\n### [{ts}] {status} ({elapsed_str} | conv={conv})\n\n```\n{text}\n```\n"
+
+    def read_all_events(self) -> list[dict[str, Any]]:
+        if not self.chat_jsonl.is_file():
+            return []
+        events: list[dict[str, Any]] = []
+        with self.chat_jsonl.open("r", encoding="utf-8", errors="replace") as f:
+            for idx, raw in enumerate(f, start=1):
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict):
+                        obj["_seq"] = idx
+                        events.append(obj)
+                except json.JSONDecodeError:
+                    continue
+        return events
+
+    def read_events_from_offset(self, offset: int, seq_start: int) -> tuple[list[dict[str, Any]], int, int]:
+        """Incrementally read only newly appended JSONL lines starting at byte offset."""
+        if not self.chat_jsonl.is_file():
+            return [], 0, 0
+        try:
+            size = self.chat_jsonl.stat().st_size
+        except OSError:
+            return [], offset, seq_start
+
+        if size < offset:
+            # File was truncated or rotated; start from beginning
+            offset = 0
+            seq_start = 0
+        if size == offset:
+            return [], offset, seq_start
+
+        events: list[dict[str, Any]] = []
+        seq = seq_start
+        with self.chat_jsonl.open("rb") as f:
+            f.seek(offset)
+            data = f.read()
+            new_offset = offset + len(data)
+
+        # Only consume complete lines ending with \n
+        last_nl = data.rfind(b"\n")
+        if last_nl == -1:
+            return [], offset, seq_start
+        complete = data[: last_nl + 1]
+        new_offset = offset + len(complete)
+
+        for raw_bytes in complete.splitlines():
+            seq += 1
+            raw = raw_bytes.decode("utf-8", errors="replace").strip()
+            if not raw:
+                continue
+            try:
+                obj = json.loads(raw)
+                if isinstance(obj, dict):
+                    obj["_seq"] = seq
+                    events.append(obj)
+            except json.JSONDecodeError:
+                continue
+        return events, new_offset, seq
+
+    def list_conversations(self, folder_filter: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
+        """Recent conversations that have a conversation_id (for the agy_conversations tool)."""
+        ff = (folder_filter or "").lower()
+        with self._index_lock:
+            self._refresh_index_locked()
+            groups = [g for g in self._index.groups.values() if g["conversation_id"]]
+        if ff:
+            groups = [g for g in groups if ff in g["folder"].lower()]
+        groups.sort(key=lambda g: g["last_seq"], reverse=True)
+        return [
+            {
+                "conversation_id": g["conversation_id"],
+                "folder": g["folder"],
+                "count": g["count"],
+                "last_ts": g["last_ts"],
+                "preview": g["preview"][:90],
+            }
+            for g in groups[: max(1, int(limit))]
+        ]
+
+    def compute_stats(self) -> dict[str, Any]:
+        """Aggregated stats, maintained incrementally (no full-file re-read)."""
+        with self._index_lock:
+            self._refresh_index_locked()
+            return self._index.stats()
+
+    def list_npm_logs(self) -> list[dict[str, Any]]:
+        items: list[dict[str, Any]] = []
+        if not self.log_dir.is_dir():
+            return items
+        for p in sorted(self.log_dir.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True):
+            try:
+                st = p.stat()
+                items.append({"name": p.name, "size": st.st_size, "mtime": st.st_mtime})
+            except OSError:
+                continue
+        return items
+
+    def read_npm_log(self, name: str, lines: int = 250) -> str:
+        if "/" in name or "\\" in name or ".." in name or not name.endswith(".log"):
+            return "(invalid log name)"
+        target = (self.log_dir / name).resolve()
+        if target.parent != self.log_dir.resolve() or not target.is_file():
+            return "(log not found)"
+        text = target.read_text(encoding="utf-8", errors="replace")
+        return "\n".join(text.splitlines()[-max(1, min(lines, 1000)) :]) or "(empty)"
+
+
+# --- Upgraded HTML / CSS / JS Live Viewer -----------------------------------
+
+HTML_PAGE = r"""<!DOCTYPE html>
+<html lang="en" data-theme="dark">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>agy-lens · Live Viewer</title>
+<style>
+  :root, [data-theme="dark"] {
+    --bg: #09090b;
+    --sidebar: #0c0c0f;
+    --card: #111114;
+    --popover: #141418;
+    --muted-bg: #18181b;
+    --hover: #1f1f24;
+    --border: #27272a;
+    --border-strong: #3f3f46;
+    --text: #fafafa;
+    --text-secondary: #d4d4d8;
+    --muted: #a1a1aa;
+    --code-bg: #0c0c0f;
+    --shadow: 0 1px 2px rgba(0, 0, 0, 0.45);
+    --shadow-lg: 0 10px 30px rgba(0, 0, 0, 0.55);
+    --dot-claude: #f59e0b;
+    --dot-agy: #38bdf8;
+    --dot-ok: #22c55e;
+    --dot-err: #ef4444;
+    --dot-warn: #eab308;
+    --ring: rgba(250, 250, 250, 0.16);
+  }
+  [data-theme="light"] {
+    --bg: #ffffff;
+    --sidebar: #fafafa;
+    --card: #ffffff;
+    --popover: #ffffff;
+    --muted-bg: #f4f4f5;
+    --hover: #ececef;
+    --border: #e4e4e7;
+    --border-strong: #d4d4d8;
+    --text: #09090b;
+    --text-secondary: #27272a;
+    --muted: #71717a;
+    --code-bg: #f8f8fa;
+    --shadow: 0 1px 2px rgba(9, 9, 11, 0.05);
+    --shadow-lg: 0 10px 30px rgba(9, 9, 11, 0.12);
+    --dot-claude: #d97706;
+    --dot-agy: #0284c7;
+    --dot-ok: #16a34a;
+    --dot-err: #dc2626;
+    --dot-warn: #ca8a04;
+    --ring: rgba(9, 9, 11, 0.12);
+  }
+
+  * { box-sizing: border-box; scrollbar-width: thin; scrollbar-color: var(--border-strong) transparent; }
+  ::-webkit-scrollbar { width: 6px; height: 6px; }
+  ::-webkit-scrollbar-track { background: transparent; }
+  ::-webkit-scrollbar-thumb { background: var(--border); border-radius: 999px; }
+  ::-webkit-scrollbar-thumb:hover { background: var(--border-strong); }
+  html, body {
+    margin: 0; padding: 0; height: 100%;
+    background: var(--bg); color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, ui-sans-serif, system-ui, sans-serif;
+    font-size: 13.5px; line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }
+
+  .shell { display: flex; height: 100vh; overflow: hidden; }
+
+  /* Sidebar */
+  .sidebar {
+    width: var(--sidebar-w, 268px); min-width: 200px; max-width: 440px; flex-shrink: 0;
+    background: var(--sidebar); border-right: 1px solid var(--border);
+    display: flex; flex-direction: column;
+    transition: width 0.15s ease, min-width 0.15s ease, opacity 0.15s ease;
+    overflow: hidden;
+  }
+  .sidebar.resizing { transition: none; user-select: none; }
+  .sidebar.collapsed { width: 0 !important; min-width: 0 !important; border-right: none; opacity: 0; pointer-events: none; }
+  .resizer {
+    width: 5px; flex-shrink: 0; cursor: col-resize; background: transparent;
+    margin-left: -2px; margin-right: -3px; z-index: 20; position: relative;
+    transition: background 0.12s;
+  }
+  .resizer:hover, .resizer.active { background: var(--border-strong); }
+  .sidebar.collapsed + .resizer { display: none; }
+  .sidebar-head {
+    height: 52px; padding: 0 14px;
+    display: flex; align-items: center; justify-content: space-between;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand {
+    display: inline-flex; align-items: center; gap: 8px;
+    font-weight: 600; font-size: 14px; letter-spacing: -0.02em;
+  }
+  .brand-mark {
+    width: 22px; height: 22px; border-radius: 6px;
+    background: var(--text); color: var(--bg);
+    display: inline-flex; align-items: center; justify-content: center;
+    font-size: 11px; font-weight: 700;
+  }
+  .live-chip {
+    display: inline-flex; align-items: center; gap: 5px;
+    font-size: 11px; font-weight: 500; color: var(--muted);
+    padding: 2px 8px; border-radius: 999px;
+    border: 1px solid var(--border); background: var(--card);
+  }
+  .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dot-ok); }
+  .live-chip.offline .live-dot { background: var(--dot-warn); }
+
+  .sidebar-nav { padding: 10px 10px 6px; display: flex; flex-direction: column; gap: 2px; }
+  .nav-btn {
+    width: 100%; border: none; background: transparent; color: var(--muted);
+    display: flex; align-items: center; gap: 8px;
+    padding: 7px 10px; border-radius: 6px; font-size: 13px; font-weight: 500;
+    cursor: pointer; text-align: left; transition: background 0.12s, color 0.12s;
+  }
+  .nav-btn:hover { background: var(--hover); color: var(--text); }
+  .nav-btn.active { background: var(--muted-bg); color: var(--text); }
+  .nav-btn svg { width: 15px; height: 15px; opacity: 0.85; flex-shrink: 0; }
+
+  .sidebar-label {
+    padding: 12px 14px 6px; font-size: 11px; font-weight: 600;
+    color: var(--muted); letter-spacing: 0.02em;
+    display: flex; align-items: center; justify-content: space-between;
+  }
+  .conv-list {
+    flex: 1; overflow-y: auto; padding: 0 10px 10px;
+    display: flex; flex-direction: column; gap: 2px;
+  }
+  .conv-item {
+    padding: 8px 10px; border-radius: 6px; cursor: pointer;
+    border: 1px solid transparent; transition: background 0.12s;
+  }
+  .conv-item:hover { background: var(--hover); }
+  .conv-item.selected { background: var(--muted-bg); border-color: var(--border); }
+  .conv-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .conv-name {
+    font-weight: 500; font-size: 12.5px; color: var(--text);
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .conv-time { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
+  .conv-sub {
+    font-size: 11.5px; color: var(--muted); margin-top: 2px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+
+  .sidebar-foot {
+    padding: 10px; border-top: 1px solid var(--border);
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+  }
+
+  /* Main area */
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--bg); }
+  .topbar {
+    height: 52px; padding: 0 20px; flex-shrink: 0;
+    border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 10px;
+  }
+  .crumb {
+    display: flex; align-items: center; gap: 8px; min-width: 0;
+    font-weight: 600; font-size: 13.5px; letter-spacing: -0.01em;
+  }
+  .crumb-text { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .spacer { flex: 1; }
+
+  /* Controls (shadcn style) */
+  .input-wrap { position: relative; display: flex; align-items: center; }
+  .input-wrap svg { position: absolute; left: 9px; width: 14px; height: 14px; color: var(--muted); pointer-events: none; }
+  .search {
+    height: 32px; width: 220px; padding: 0 28px 0 30px;
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); border-radius: 6px;
+    font-size: 12.5px; outline: none; transition: border-color 0.12s, box-shadow 0.12s;
+  }
+  .search:focus { border-color: var(--border-strong); box-shadow: 0 0 0 2px var(--ring); }
+  .kbd {
+    position: absolute; right: 7px; font-size: 10px; color: var(--muted);
+    border: 1px solid var(--border); border-radius: 4px; padding: 0 4px;
+    font-family: ui-monospace, Consolas, monospace; pointer-events: none;
+  }
+
+  .btn {
+    height: 32px; padding: 0 11px; border-radius: 6px;
+    background: var(--bg); color: var(--text);
+    border: 1px solid var(--border); font-size: 12.5px; font-weight: 500;
+    cursor: pointer; display: inline-flex; align-items: center; gap: 6px;
+    transition: background 0.12s, border-color 0.12s;
+  }
+  .btn:hover { background: var(--hover); }
+  .btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
+  .btn.ghost:hover { background: var(--hover); color: var(--text); }
+  .btn.sm { height: 28px; padding: 0 9px; font-size: 12px; }
+  .btn.icon { width: 30px; height: 30px; padding: 0; justify-content: center; }
+  .btn.active { background: var(--muted-bg); border-color: var(--border-strong); color: var(--text); }
+  .btn.destructive { color: var(--dot-err); border-color: rgba(239, 68, 68, 0.35); }
+  .btn.destructive:hover { background: rgba(239, 68, 68, 0.1); }
+  .btn svg { width: 14px; height: 14px; flex-shrink: 0; }
+  .pill-count {
+    min-width: 16px; height: 16px; padding: 0 5px; border-radius: 999px;
+    background: var(--text); color: var(--bg); font-size: 10px; font-weight: 700;
+    display: inline-flex; align-items: center; justify-content: center;
+  }
+
+  /* Filter Popover */
+  .popover-wrap { position: relative; }
+  .popover {
+    position: absolute; top: calc(100% + 6px); right: 0; z-index: 50;
+    width: 260px; padding: 14px; border-radius: 8px;
+    background: var(--popover); border: 1px solid var(--border);
+    box-shadow: var(--shadow-lg); display: none; flex-direction: column; gap: 12px;
+  }
+  .popover.open { display: flex; }
+  .field { display: flex; flex-direction: column; gap: 5px; }
+  .field label { font-size: 11.5px; font-weight: 500; color: var(--muted); }
+  .select {
+    height: 32px; padding: 0 8px; border-radius: 6px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    font-size: 12.5px; outline: none;
+  }
+  .select:focus { border-color: var(--border-strong); }
+
+  /* Content scroll */
+  .content { flex: 1; overflow-y: auto; padding: 18px 24px 48px; }
+  .container { width: 100%; display: flex; flex-direction: column; gap: 16px; }
+
+  /* KPI Grid (shadcn Dashboard style) */
+  .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  .kpi {
+    background: var(--card); border: 1px solid var(--border); border-radius: 8px;
+    padding: 12px 14px; box-shadow: var(--shadow);
+  }
+  .kpi-label { font-size: 11.5px; font-weight: 500; color: var(--muted); }
+  .kpi-val {
+    font-size: 20px; font-weight: 600; letter-spacing: -0.02em;
+    font-variant-numeric: tabular-nums; margin-top: 2px;
+  }
+  .kpi-sub { font-size: 11.5px; color: var(--muted); margin-top: 2px; font-variant-numeric: tabular-nums; }
+  .kpi-val.err { color: var(--dot-err); }
+
+  /* Timeline Cards */
+  .stream { display: flex; flex-direction: column; gap: 12px; }
+  .empty {
+    margin: 48px auto; text-align: center; max-width: 420px;
+    padding: 32px 24px; border: 1px dashed var(--border); border-radius: 10px;
+    color: var(--muted);
+  }
+  .empty h3 { margin: 0 0 6px; font-size: 15px; font-weight: 600; color: var(--text); }
+  .empty p { margin: 0; font-size: 13px; }
+
+  .card {
+    background: var(--card); border: 1px solid var(--border); border-radius: 12px;
+    box-shadow: var(--shadow); overflow: hidden;
+    width: fit-content; min-width: min(460px, 100%); max-width: 72%;
+  }
+  .card.msg-claude {
+    align-self: flex-end;
+    margin-left: auto;
+    max-width: 68%;
+    border-bottom-right-radius: 4px;
+    border-color: rgba(245, 158, 11, 0.30);
+  }
+  .card.msg-agy {
+    align-self: flex-start;
+    margin-right: auto;
+    max-width: 74%;
+    border-bottom-left-radius: 4px;
+  }
+  .card.msg-bridge {
+    align-self: center;
+    min-width: 0; max-width: 64%;
+  }
+  .card.msg-user {
+    align-self: center;
+    margin-left: auto;
+    margin-right: auto;
+    max-width: 62%;
+    min-width: min(380px, 100%);
+    border-color: rgba(168, 85, 247, 0.36);
+  }
+  .role-dot.user { background: #a855f7; }
+  .room-panel { display: none; flex-direction: column; gap: 14px; height: calc(100vh - 96px); }
+  .room-panel.active { display: flex; }
+  .room-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .room-form {
+    display: none; grid-template-columns: repeat(4, minmax(0, 1fr)) auto; gap: 8px; align-items: end;
+    padding: 12px; border: 1px solid var(--border); border-radius: 10px; background: var(--card);
+  }
+  .room-form.open { display: grid; }
+  .room-input {
+    height: 32px; padding: 0 10px; border-radius: 6px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    font-size: 12.5px; outline: none; width: 100%;
+  }
+  .room-input:focus { border-color: var(--border-strong); }
+  .room-feed {
+    flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 12px;
+    padding: 6px 2px 14px; min-height: 0;
+  }
+  .composer {
+    border: 1px solid var(--border); border-radius: 10px; background: var(--card);
+    padding: 10px 12px; display: flex; flex-direction: column; gap: 8px;
+    box-shadow: var(--shadow);
+  }
+  .composer-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+  .seg { display: inline-flex; gap: 2px; background: var(--muted-bg); padding: 2px; border-radius: 6px; border: 1px solid var(--border); }
+  .seg button {
+    border: none; background: transparent; color: var(--muted); font-size: 11.5px; font-weight: 500;
+    padding: 3px 9px; border-radius: 5px; cursor: pointer;
+  }
+  .seg button.active { background: var(--card); color: var(--text); box-shadow: var(--shadow); }
+  .composer-row { display: flex; gap: 8px; align-items: flex-end; }
+  .composer textarea {
+    flex: 1; min-height: 44px; max-height: 140px; resize: vertical;
+    padding: 8px 10px; border-radius: 6px;
+    background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    font-family: inherit; font-size: 13px; line-height: 1.45; outline: none;
+  }
+  .composer textarea:focus { border-color: var(--border-strong); box-shadow: 0 0 0 2px var(--ring); }
+  .btn.primary { background: var(--text); color: var(--bg); border-color: var(--text); }
+  .btn.primary:hover { opacity: 0.9; }
+  .card.pending { border-style: dashed; align-self: flex-start; margin-right: auto; min-width: 300px; }
+  .card-head {
+    padding: 10px 14px; border-bottom: 1px solid var(--border);
+    display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+    background: var(--sidebar);
+  }
+  .role { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; font-size: 12.5px; }
+  .role-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
+  .role-dot.claude { background: var(--dot-claude); }
+  .role-dot.antigravity { background: var(--dot-agy); }
+  .role-dot.error { background: var(--dot-err); }
+  .role-dot.fallback { background: var(--dot-warn); }
+
+  .badge {
+    display: inline-flex; align-items: center; height: 20px; padding: 0 7px;
+    border-radius: 5px; font-size: 11px; font-weight: 500;
+    background: var(--muted-bg); color: var(--muted);
+    border: 1px solid var(--border);
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+  }
+  .badge.clickable { cursor: pointer; }
+  .badge.clickable:hover { color: var(--text); border-color: var(--border-strong); }
+  .badge.ok { color: var(--dot-ok); }
+  .badge.err { color: var(--dot-err); }
+
+  .card-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+  .time { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; margin-left: 4px; }
+
+  .card-body { padding: 14px 16px; color: var(--text-secondary); word-break: break-word; }
+  .card-body.collapsed { max-height: 220px; overflow: hidden; position: relative; }
+  .card-body.collapsed::after {
+    content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 64px;
+    background: linear-gradient(transparent, var(--card)); pointer-events: none;
+  }
+  .card-body p { margin: 0 0 9px; }
+  .card-body p:last-child { margin-bottom: 0; }
+  .card-body h1, .card-body h2, .card-body h3, .card-body h4 { margin: 12px 0 6px; color: var(--text); font-weight: 600; }
+  .card-body h1 { font-size: 17px; } .card-body h2 { font-size: 15px; } .card-body h3 { font-size: 14px; }
+  .card-body ul, .card-body ol { margin: 4px 0 10px; padding-left: 20px; }
+  .card-body blockquote { margin: 8px 0; padding: 4px 12px; border-left: 2px solid var(--border-strong); color: var(--muted); }
+  .card-body code {
+    background: var(--muted-bg); color: var(--text); padding: 1px 5px; border-radius: 4px;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px;
+    border: 1px solid var(--border);
+  }
+  .code-wrap { margin: 10px 0; border: 1px solid var(--border); border-radius: 8px; overflow: hidden; background: var(--code-bg); }
+  .code-bar {
+    display: flex; align-items: center; justify-content: space-between;
+    padding: 5px 10px; border-bottom: 1px solid var(--border);
+    font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace;
+    background: var(--sidebar);
+  }
+  .code-wrap pre {
+    margin: 0; padding: 11px 13px; overflow-x: auto;
+    font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.5;
+  }
+  .code-wrap pre code { background: none; border: none; padding: 0; color: var(--text-secondary); }
+
+  /* npm Logs view */
+  .logs-panel { display: none; flex-direction: column; gap: 12px; }
+  .logs-panel.active { display: flex; }
+  .log-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .log-pre {
+    margin: 0; padding: 14px 16px; min-height: 460px; max-height: calc(100vh - 180px);
+    background: var(--code-bg); border: 1px solid var(--border); border-radius: 10px;
+    overflow: auto; font-family: ui-monospace, Consolas, monospace;
+    font-size: 12px; line-height: 1.5; white-space: pre-wrap; color: var(--text-secondary);
+  }
+
+  .spinner {
+    width: 12px; height: 12px; border-radius: 50%;
+    border: 2px solid var(--border-strong); border-top-color: var(--dot-agy);
+    animation: spin 0.75s linear infinite;
+  }
+  @keyframes spin { to { transform: rotate(360deg); } }
+
+  @media (max-width: 900px) {
+    .sidebar { display: none; }
+    .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .search { width: 150px; }
+    .card, .card.msg-claude, .card.msg-agy, .card.msg-bridge { max-width: 100%; min-width: 0; width: 100%; }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="sidebar-head">
+      <div class="brand">
+        <span class="brand-mark">AL</span>
+        <span>agy-lens</span>
+      </div>
+      <div id="statusPill" class="live-chip offline">
+        <span class="live-dot"></span><span id="statusText">...</span>
+      </div>
+    </div>
+
+    <div class="sidebar-nav">
+      <button id="tabStream" class="nav-btn active" data-tab="stream">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
+        <span id="tabStreamLbl">Live Stream</span>
+      </button>
+      <button id="tabRoom" class="nav-btn" data-tab="room">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M17 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="9" cy="7" r="4"/><path d="M23 21v-2a4 4 0 0 0-3-3.87"/><path d="M16 3.13a4 4 0 0 1 0 7.75"/></svg>
+        <span id="tabRoomLbl">Group Room</span>
+      </button>
+      <button id="tabLogs" class="nav-btn" data-tab="logs">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
+        <span id="tabLogsLbl">npm Logs</span>
+      </button>
+    </div>
+
+    <div class="sidebar-label">
+      <span id="sidebarTitle">Conversations</span>
+      <span id="sessionCount" style="font-variant-numeric:tabular-nums">0</span>
+    </div>
+    <div id="convList" class="conv-list"></div>
+
+    <div class="sidebar-foot">
+      <button id="autoScrollBtn" class="btn sm active" title="Auto-scroll"></button>
+      <div style="display:inline-flex;gap:4px">
+        <button id="langBtn" class="btn sm" title="Language">EN</button>
+        <button id="themeBtn" class="btn icon" title="Toggle theme">
+          <svg id="themeIcon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41"/></svg>
+        </button>
+      </div>
+    </div>
+  </aside>
+  <div id="sidebarResizer" class="resizer" title="Drag to resize / Double-click to reset"></div>
+
+  <main class="main">
+    <header class="topbar">
+      <button id="toggleSidebarBtn" class="btn icon ghost" title="Toggle sidebar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+      </button>
+      <div class="crumb">
+        <span id="crumbText" class="crumb-text">All Sessions</span>
+      </div>
+      <div class="spacer"></div>
+      <div class="input-wrap">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="8"/><line x1="21" y1="21" x2="16.65" y2="16.65"/></svg>
+        <input id="searchInput" class="search" type="search" placeholder="Search...">
+        <span class="kbd">/</span>
+      </div>
+      <div class="popover-wrap">
+        <button id="filterBtn" class="btn">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+          <span id="filterBtnLbl">Filter</span>
+          <span id="filterCount" class="pill-count" style="display:none">0</span>
+        </button>
+        <div id="filterPopover" class="popover">
+          <div class="field">
+            <label id="folderLbl">Folder</label>
+            <select id="folderFilter" class="select"></select>
+          </div>
+          <div class="field">
+            <label id="kindLbl">Event type</label>
+            <select id="kindFilter" class="select"></select>
+          </div>
+          <div style="display:flex;justify-content:flex-end">
+            <button id="resetFiltersBtn" class="btn sm ghost">Reset</button>
+          </div>
+        </div>
+      </div>
+      <button id="exportBtn" class="btn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span id="exportBtnLbl">Export</span>
+      </button>
+    </header>
+
+    <div class="content" id="contentScroll">
+      <div class="container">
+        <div id="streamSection">
+          <div id="kpiGrid" class="kpi-grid" style="margin-bottom:16px"></div>
+          <div id="stream" class="stream"></div>
+        </div>
+
+        <div id="roomSection" class="room-panel">
+          <div class="room-bar">
+            <select id="roomSelect" class="select" style="min-width:240px"></select>
+            <button id="newRoomToggleBtn" class="btn sm">+ New Room</button>
+            <span id="roomCapBadge" class="badge">Claude: MCP</span>
+            <div class="spacer"></div>
+            <button id="roomStopBtn" class="btn sm destructive" style="display:none">Stop</button>
+          </div>
+
+          <div id="newRoomForm" class="room-form">
+            <div class="field">
+              <label id="roomNameLbl">Room name</label>
+              <input id="roomNameInput" class="room-input" placeholder="e.g. PR Review">
+            </div>
+            <div class="field">
+              <label id="roomFolderLbl">Project folder</label>
+              <input id="roomFolderInput" class="room-input" placeholder="C:\path\to\project">
+            </div>
+            <div class="field">
+              <label id="roomModeLbl">Mode</label>
+              <select id="roomModeSelect" class="select">
+                <option value="plan">plan (read-only)</option>
+                <option value="accept-edits">accept-edits</option>
+                <option value="auto">auto</option>
+              </select>
+            </div>
+            <div class="field">
+              <label id="roomModelLbl">Antigravity model</label>
+              <input id="roomModelInput" class="room-input" placeholder="default">
+            </div>
+            <button id="createRoomBtn" class="btn primary sm">Create</button>
+          </div>
+
+          <div id="roomFeed" class="room-feed"></div>
+
+          <div class="composer">
+            <div class="composer-top">
+              <div class="seg" id="roomTargetSeg">
+                <button data-target="agy" class="active">@agy</button>
+                <button data-target="claude">@claude</button>
+                <button data-target="both">@all</button>
+                <button data-target="none">Note</button>
+              </div>
+              <span id="roomHint" style="font-size:11.5px;color:var(--muted)">Left: Antigravity · Center: You · Right: Claude</span>
+            </div>
+            <div class="composer-row">
+              <textarea id="roomInput" placeholder="Write a message to the room... (Enter to send, Shift+Enter for newline)"></textarea>
+              <button id="roomSendBtn" class="btn primary">Send</button>
+            </div>
+          </div>
+        </div>
+
+        <div id="logsSection" class="logs-panel">
+          <div class="log-bar">
+            <select id="npmLogSelect" class="select" style="min-width:260px"></select>
+            <div class="spacer"></div>
+            <button id="refreshLogBtn" class="btn sm">Refresh</button>
+            <button id="copyLogBtn" class="btn sm">Copy</button>
+          </div>
+          <pre id="npmLogContent" class="log-pre"></pre>
+        </div>
+      </div>
+    </div>
+  </main>
+</div>
+
+<script>
+const I18N = {
+  en: {
+    live: "Live",
+    connecting: "Connecting",
+    reconnecting: "Reconnecting",
+    tabStream: "Live Stream",
+    tabRoom: "Group Room",
+    tabLogs: "npm Logs",
+    newRoom: "+ New Room",
+    roomName: "Room name",
+    roomFolder: "Project folder",
+    roomMode: "Mode",
+    roomModel: "Antigravity model",
+    create: "Create",
+    send: "Send",
+    stop: "Stop",
+    you: "You",
+    roomEmpty: "Create or select a room to chat with Antigravity (left) and Claude (right).",
+    roomHint: "Left: Antigravity · Center: You · Right: Claude",
+    roomInputPh: "Write a message... (Enter sends, Shift+Enter newline)",
+    claudeWorking: "Claude is working...",
+    searchPh: "Search messages...",
+    filter: "Filter",
+    folder: "Folder",
+    eventType: "Event type",
+    reset: "Reset",
+    exportMd: "Export",
+    autoScrollOn: "Auto-scroll",
+    autoScrollOff: "Scroll paused",
+    conversations: "Conversations",
+    allSessions: "All Sessions",
+    allFolders: "All folders",
+    allKinds: "All events",
+    errorsOnly: "Errors & Cancelled",
+    fallbacksOnly: "Model Fallbacks",
+    sessions: "sessions",
+    messages: "msgs",
+    emptyTitle: "No conversation events yet",
+    emptyBody: "When Claude calls <code>ask_agy</code>, <code>analyze_files</code>, or <code>adversarial_review</code>, turns stream here live.",
+    working: "Antigravity is working...",
+    waiting: "Waiting for response...",
+    cancelJob: "Cancel",
+    cancelling: "Cancelling...",
+    copy: "Copy",
+    copied: "Copied",
+    expand: "Expand",
+    collapse: "Collapse",
+    refresh: "Refresh",
+    noLogs: "No npm log files yet.",
+    kpiTokens: "Total Tokens",
+    kpiCache: "cache hit",
+    kpiMsgs: "Messages",
+    kpiLatency: "Avg Latency",
+    kpiRunning: "running",
+    kpiErrors: "Errors",
+    kpiCancelled: "cancelled",
+    newSession: "new session",
+    showMore: "Show more",
+    loadingConv: "Loading conversation…",
+    totalAll: "all time",
+    claudeToAgy: "Claude",
+    agyToClaude: "Antigravity",
+    agyError: "Antigravity · Error",
+    agyCancelled: "Antigravity · Cancelled",
+    bridgeFallback: "Bridge · Model Fallback",
+  },
+  tr: {
+    live: "Canlı",
+    connecting: "Bağlanıyor",
+    reconnecting: "Bağlanıyor",
+    tabStream: "Canlı Akış",
+    tabRoom: "Ortak Sohbet",
+    tabLogs: "npm Logları",
+    newRoom: "+ Yeni Oda",
+    roomName: "Oda adı",
+    roomFolder: "Proje klasörü",
+    roomMode: "Mod",
+    roomModel: "Antigravity modeli",
+    create: "Oluştur",
+    send: "Gönder",
+    stop: "Durdur",
+    you: "Sen",
+    roomEmpty: "Solda Antigravity, ortada Sen, sağda Claude ile konuşmak için bir oda oluştur veya seç.",
+    roomHint: "Sol: Antigravity · Orta: Sen · Sağ: Claude",
+    roomInputPh: "Mesaj yaz... (Enter gönderir, Shift+Enter yeni satır)",
+    claudeWorking: "Claude çalışıyor...",
+    searchPh: "Mesajlarda ara...",
+    filter: "Filtre",
+    folder: "Klasör",
+    eventType: "Olay türü",
+    reset: "Sıfırla",
+    exportMd: "İndir",
+    autoScrollOn: "Oto-kaydır",
+    autoScrollOff: "Kaydırma durdu",
+    conversations: "Konuşmalar",
+    allSessions: "Tüm Oturumlar",
+    allFolders: "Tüm klasörler",
+    allKinds: "Tüm olaylar",
+    errorsOnly: "Hata & İptal",
+    fallbacksOnly: "Model Fallback",
+    sessions: "oturum",
+    messages: "mesaj",
+    emptyTitle: "Henüz konuşma kaydı yok",
+    emptyBody: "Claude üzerinden <code>ask_agy</code>, <code>analyze_files</code> veya <code>adversarial_review</code> çağrıldığında akış burada canlı görünür.",
+    working: "Antigravity çalışıyor...",
+    waiting: "Yanıt bekleniyor...",
+    cancelJob: "İptal Et",
+    cancelling: "İptal ediliyor...",
+    copy: "Kopyala",
+    copied: "Kopyalandı",
+    expand: "Genişlet",
+    collapse: "Daralt",
+    refresh: "Yenile",
+    noLogs: "Henüz npm log dosyası yok.",
+    kpiTokens: "Toplam Token",
+    kpiCache: "cache oranı",
+    kpiMsgs: "Mesaj",
+    kpiLatency: "Ort. Süre",
+    kpiRunning: "aktif iş",
+    kpiErrors: "Hata",
+    kpiCancelled: "iptal",
+    newSession: "yeni oturum",
+    showMore: "Daha fazla göster",
+    loadingConv: "Konuşma yükleniyor…",
+    totalAll: "tüm zamanlar",
+    claudeToAgy: "Claude",
+    agyToClaude: "Antigravity",
+    agyError: "Antigravity · Hata",
+    agyCancelled: "Antigravity · İptal",
+    bridgeFallback: "Köprü · Model Fallback",
+  },
+};
+
+const state = {
+  lang: localStorage.getItem("agy_viewer_lang") || (navigator.language.startsWith("tr") ? "tr" : "en"),
+  theme: localStorage.getItem("agy_viewer_theme") || "dark",
+  tab: "stream",
+  events: [],          // events of the selected conversation only
+  seenSeq: new Set(),
+  selectedConv: null,  // conversation key; content is loaded on demand
+  followLatest: true,  // auto-switch to a newer conversation while viewing the newest one
+  convs: [],           // lightweight summaries from /api/conversations
+  convTotal: 0,
+  convLimit: 10,
+  convFolders: [],
+  lastSeq: 0,
+  loadingConv: false,
+  globalStats: null,
+  folderFilter: "ALL",
+  kindFilter: "ALL",
+  search: "",
+  autoScroll: true,
+  collapsedCards: new Set(),
+  runningJobsCount: 0,
+  npmLogs: [],
+  selectedLog: null,
+  rooms: [],
+  roomCaps: { claude_mode: "mcp", allowed_roots: [] },
+  selectedRoom: null,
+  roomMessages: [],
+  roomTarget: "agy",
+  roomBusy: { agy: false, claude: false },
+};
+
+function t(k) { return (I18N[state.lang] || I18N.en)[k] || k; }
+
+const els = {
+  statusPill: document.getElementById("statusPill"),
+  statusText: document.getElementById("statusText"),
+  tabStream: document.getElementById("tabStream"),
+  tabRoom: document.getElementById("tabRoom"),
+  tabLogs: document.getElementById("tabLogs"),
+  tabStreamLbl: document.getElementById("tabStreamLbl"),
+  tabRoomLbl: document.getElementById("tabRoomLbl"),
+  tabLogsLbl: document.getElementById("tabLogsLbl"),
+  sidebarTitle: document.getElementById("sidebarTitle"),
+  sessionCount: document.getElementById("sessionCount"),
+  convList: document.getElementById("convList"),
+  crumbText: document.getElementById("crumbText"),
+  searchInput: document.getElementById("searchInput"),
+  filterBtn: document.getElementById("filterBtn"),
+  filterBtnLbl: document.getElementById("filterBtnLbl"),
+  filterCount: document.getElementById("filterCount"),
+  filterPopover: document.getElementById("filterPopover"),
+  folderLbl: document.getElementById("folderLbl"),
+  kindLbl: document.getElementById("kindLbl"),
+  folderFilter: document.getElementById("folderFilter"),
+  kindFilter: document.getElementById("kindFilter"),
+  resetFiltersBtn: document.getElementById("resetFiltersBtn"),
+  exportBtn: document.getElementById("exportBtn"),
+  exportBtnLbl: document.getElementById("exportBtnLbl"),
+  autoScrollBtn: document.getElementById("autoScrollBtn"),
+  langBtn: document.getElementById("langBtn"),
+  themeBtn: document.getElementById("themeBtn"),
+  sidebar: document.querySelector(".sidebar"),
+  sidebarResizer: document.getElementById("sidebarResizer"),
+  toggleSidebarBtn: document.getElementById("toggleSidebarBtn"),
+  kpiGrid: document.getElementById("kpiGrid"),
+  stream: document.getElementById("stream"),
+  contentScroll: document.getElementById("contentScroll"),
+  streamSection: document.getElementById("streamSection"),
+  roomSection: document.getElementById("roomSection"),
+  logsSection: document.getElementById("logsSection"),
+  roomSelect: document.getElementById("roomSelect"),
+  newRoomToggleBtn: document.getElementById("newRoomToggleBtn"),
+  newRoomForm: document.getElementById("newRoomForm"),
+  roomNameLbl: document.getElementById("roomNameLbl"),
+  roomFolderLbl: document.getElementById("roomFolderLbl"),
+  roomModeLbl: document.getElementById("roomModeLbl"),
+  roomModelLbl: document.getElementById("roomModelLbl"),
+  roomNameInput: document.getElementById("roomNameInput"),
+  roomFolderInput: document.getElementById("roomFolderInput"),
+  roomModeSelect: document.getElementById("roomModeSelect"),
+  roomModelInput: document.getElementById("roomModelInput"),
+  createRoomBtn: document.getElementById("createRoomBtn"),
+  roomCapBadge: document.getElementById("roomCapBadge"),
+  roomStopBtn: document.getElementById("roomStopBtn"),
+  roomFeed: document.getElementById("roomFeed"),
+  roomTargetSeg: document.getElementById("roomTargetSeg"),
+  roomHint: document.getElementById("roomHint"),
+  roomInput: document.getElementById("roomInput"),
+  roomSendBtn: document.getElementById("roomSendBtn"),
+  npmLogSelect: document.getElementById("npmLogSelect"),
+  npmLogContent: document.getElementById("npmLogContent"),
+  refreshLogBtn: document.getElementById("refreshLogBtn"),
+  copyLogBtn: document.getElementById("copyLogBtn"),
+};
+
+function applyTheme() {
+  document.documentElement.setAttribute("data-theme", state.theme);
+}
+applyTheme();
+
+// Sidebar collapse & drag-resize (200px - 440px)
+const SIDEBAR_MIN = 200, SIDEBAR_MAX = 440, SIDEBAR_DEFAULT = 268;
+function initSidebarControls() {
+  const savedW = Number(localStorage.getItem("agy_sidebar_w"));
+  if (savedW >= SIDEBAR_MIN && savedW <= SIDEBAR_MAX) {
+    document.documentElement.style.setProperty("--sidebar-w", `${savedW}px`);
+  }
+  if (localStorage.getItem("agy_sidebar_collapsed") === "1") {
+    els.sidebar.classList.add("collapsed");
+  }
+  els.toggleSidebarBtn.onclick = () => {
+    const collapsed = els.sidebar.classList.toggle("collapsed");
+    localStorage.setItem("agy_sidebar_collapsed", collapsed ? "1" : "0");
+  };
+  let dragging = false;
+  els.sidebarResizer.addEventListener("mousedown", (e) => {
+    e.preventDefault();
+    dragging = true;
+    els.sidebar.classList.add("resizing");
+    els.sidebarResizer.classList.add("active");
+    document.body.style.cursor = "col-resize";
+  });
+  window.addEventListener("mousemove", (e) => {
+    if (!dragging) return;
+    const w = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, e.clientX));
+    document.documentElement.style.setProperty("--sidebar-w", `${w}px`);
+  });
+  window.addEventListener("mouseup", () => {
+    if (!dragging) return;
+    dragging = false;
+    els.sidebar.classList.remove("resizing");
+    els.sidebarResizer.classList.remove("active");
+    document.body.style.cursor = "";
+    const cur = parseInt(getComputedStyle(els.sidebar).width, 10);
+    if (!isNaN(cur)) localStorage.setItem("agy_sidebar_w", String(cur));
+  });
+  els.sidebarResizer.addEventListener("dblclick", () => {
+    document.documentElement.style.setProperty("--sidebar-w", `${SIDEBAR_DEFAULT}px`);
+    localStorage.setItem("agy_sidebar_w", String(SIDEBAR_DEFAULT));
+  });
+}
+initSidebarControls();
+
+function escHtml(s) {
+  return String(s ?? "")
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function renderMarkdown(md) {
+  const src = String(md ?? "");
+  const codeBlocks = [];
+  let text = src.replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+    const idx = codeBlocks.length;
+    codeBlocks.push({ lang: lang || "code", code: code.replace(/\n$/, "") });
+    return `\u0000CODE${idx}\u0000`;
+  });
+
+  text = escHtml(text);
+  text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
+  text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+
+  const lines = text.split("\n");
+  const out = [];
+  let inUl = false, inOl = false;
+  const closeLists = () => {
+    if (inUl) { out.push("</ul>"); inUl = false; }
+    if (inOl) { out.push("</ol>"); inOl = false; }
+  };
+
+  const renderCode = (blk) =>
+    `<div class="code-wrap"><div class="code-bar"><span>${escHtml(blk.lang)}</span><button class="btn sm ghost" style="height:22px;padding:0 6px" onclick="copyCode(this)">${t("copy")}</button></div><pre><code>${escHtml(blk.code)}</code></pre></div>`;
+
+  for (const line of lines) {
+    const m = line.match(/^\u0000CODE(\d+)\u0000$/);
+    if (m) {
+      closeLists();
+      out.push(renderCode(codeBlocks[Number(m[1])]));
+      continue;
+    }
+    if (/^#{1,4}\s+/.test(line)) {
+      closeLists();
+      const lvl = line.match(/^(#+)/)[1].length;
+      out.push(`<h${lvl}>${line.replace(/^#+\s+/, "")}</h${lvl}>`);
+    } else if (/^&gt;\s?/.test(line)) {
+      closeLists();
+      out.push(`<blockquote>${line.replace(/^&gt;\s?/, "")}</blockquote>`);
+    } else if (/^\s*[-*]\s+/.test(line)) {
+      if (inOl) { out.push("</ol>"); inOl = false; }
+      if (!inUl) { out.push("<ul>"); inUl = true; }
+      out.push(`<li>${line.replace(/^\s*[-*]\s+/, "")}</li>`);
+    } else if (/^\s*\d+\.\s+/.test(line)) {
+      if (inUl) { out.push("</ul>"); inUl = false; }
+      if (!inOl) { out.push("<ol>"); inOl = true; }
+      out.push(`<li>${line.replace(/^\s*\d+\.\s+/, "")}</li>`);
+    } else if (line.trim() === "") {
+      closeLists();
+    } else {
+      closeLists();
+      out.push(`<p>${line}</p>`);
+    }
+  }
+  closeLists();
+
+  return out.join("\n").replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => renderCode(codeBlocks[Number(idx)]));
+}
+
+window.copyCode = function(btn) {
+  const code = btn.closest(".code-wrap").querySelector("code")?.textContent || "";
+  navigator.clipboard?.writeText(code).then(() => {
+    btn.textContent = t("copied");
+    setTimeout(() => { btn.textContent = t("copy"); }, 1400);
+  });
+};
+
+window.copyText = function(btn, encoded) {
+  const txt = decodeURIComponent(encoded);
+  navigator.clipboard?.writeText(txt).then(() => {
+    const prev = btn.textContent;
+    btn.textContent = t("copied");
+    setTimeout(() => { btn.textContent = prev; }, 1400);
+  });
+};
+
+window.toggleCollapse = function(seq) {
+  if (state.collapsedCards.has(seq)) state.collapsedCards.delete(seq);
+  else state.collapsedCards.add(seq);
+  render();
+};
+
+window.cancelJob = async function(btn, jobId) {
+  btn.disabled = true;
+  btn.textContent = t("cancelling");
+  try { await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (_) {}
+};
+
+function folderName(p) {
+  if (!p) return "-";
+  const parts = String(p).replace(/\\/g, "/").split("/").filter(Boolean);
+  return parts[parts.length - 1] || p;
+}
+
+function fmtTime(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  return d.toLocaleTimeString(state.lang === "tr" ? "tr-TR" : "en-US", {
+    hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false,
+  });
+}
+
+// state.events holds only the selected conversation (loaded on demand), so the folder
+// filter is applied server-side to the conversation list, not here.
+function getFilteredEvents() {
+  const q = state.search.trim().toLowerCase();
+  return state.events.filter(ev => {
+    if (state.kindFilter === "ERRORS" && !(ev.event === "error" || ev.event === "cancelled" || (ev.status && ev.status !== "SUCCESS"))) return false;
+    if (state.kindFilter === "FALLBACKS" && ev.event !== "fallback") return false;
+    if (q) {
+      const hay = `${ev.text || ""} ${ev.folder || ""} ${ev.model || ""} ${ev.tool || ""} ${ev.conversation_id || ""}`.toLowerCase();
+      if (!hay.includes(q)) return false;
+    }
+    return true;
+  });
+}
+
+function updateLabels() {
+  els.tabStreamLbl.textContent = t("tabStream");
+  els.tabRoomLbl.textContent = t("tabRoom");
+  els.tabLogsLbl.textContent = t("tabLogs");
+  els.newRoomToggleBtn.textContent = t("newRoom");
+  els.roomNameLbl.textContent = t("roomName");
+  els.roomFolderLbl.textContent = t("roomFolder");
+  els.roomModeLbl.textContent = t("roomMode");
+  els.roomModelLbl.textContent = t("roomModel");
+  els.createRoomBtn.textContent = t("create");
+  els.roomSendBtn.textContent = t("send");
+  els.roomStopBtn.textContent = t("stop");
+  els.roomHint.textContent = t("roomHint");
+  els.roomInput.placeholder = t("roomInputPh");
+  els.sidebarTitle.textContent = t("conversations");
+  els.searchInput.placeholder = t("searchPh");
+  els.filterBtnLbl.textContent = t("filter");
+  els.folderLbl.textContent = t("folder");
+  els.kindLbl.textContent = t("eventType");
+  els.resetFiltersBtn.textContent = t("reset");
+  els.exportBtnLbl.textContent = t("exportMd");
+  els.autoScrollBtn.textContent = state.autoScroll ? t("autoScrollOn") : t("autoScrollOff");
+  els.langBtn.textContent = state.lang.toUpperCase();
+  els.refreshLogBtn.textContent = t("refresh");
+  els.copyLogBtn.textContent = t("copy");
+
+  const curKind = state.kindFilter;
+  els.kindFilter.innerHTML = `
+    <option value="ALL">${t("allKinds")}</option>
+    <option value="ERRORS">${t("errorsOnly")}</option>
+    <option value="FALLBACKS">${t("fallbacksOnly")}</option>
+  `;
+  els.kindFilter.value = curKind;
+
+  const activeFilters = (state.folderFilter !== "ALL" ? 1 : 0) + (state.kindFilter !== "ALL" ? 1 : 0);
+  els.filterCount.style.display = activeFilters ? "inline-flex" : "none";
+  els.filterCount.textContent = String(activeFilters);
+}
+
+function renderFolderFilter() {
+  const folders = state.convFolders;
+  let html = `<option value="ALL">${t("allFolders")}</option>`;
+  for (const f of folders) html += `<option value="${escHtml(f)}">${escHtml(f)}</option>`;
+  els.folderFilter.innerHTML = html;
+  els.folderFilter.value = folders.includes(state.folderFilter) ? state.folderFilter : "ALL";
+}
+
+function renderKPIs(eventsForStats) {
+  const sessionsCount = state.convTotal;
+  let tokens = 0, cache = 0, errs = 0, cancelled = 0, elapsedSum = 0, elapsedN = 0;
+  for (const ev of eventsForStats) {
+    if (ev.event === "response") {
+      if (typeof ev.tokens === "number") tokens += ev.tokens;
+      if (typeof ev.cache_tokens === "number") cache += ev.cache_tokens;
+      if (typeof ev.elapsed_s === "number") { elapsedSum += ev.elapsed_s; elapsedN += 1; }
+    } else if (ev.event === "error") errs += 1;
+    else if (ev.event === "cancelled") cancelled += 1;
+  }
+  const denom = tokens + cache;
+  const cachePct = denom > 0 ? ((cache / denom) * 100).toFixed(1) : "0.0";
+  const avgS = elapsedN > 0 ? (elapsedSum / elapsedN).toFixed(1) : "0.0";
+  const msgSub = `${sessionsCount} ${t("sessions")}`;
+  const gs = state.globalStats;
+  const allTimeTok = gs ? ` · ${(gs.total_tokens || 0).toLocaleString()} ${t("totalAll")}` : "";
+
+  els.kpiGrid.innerHTML = `
+    <div class="kpi">
+      <div class="kpi-label">${t("kpiTokens")}</div>
+      <div class="kpi-val">${tokens.toLocaleString()}</div>
+      <div class="kpi-sub">${cachePct}% ${t("kpiCache")}${escHtml(allTimeTok)}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">${t("kpiMsgs")}</div>
+      <div class="kpi-val">${eventsForStats.length}</div>
+      <div class="kpi-sub">${escHtml(msgSub)}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">${t("kpiLatency")}</div>
+      <div class="kpi-val">${avgS}s</div>
+      <div class="kpi-sub">${state.runningJobsCount} ${t("kpiRunning")}</div>
+    </div>
+    <div class="kpi">
+      <div class="kpi-label">${t("kpiErrors")}</div>
+      <div class="kpi-val ${errs ? "err" : ""}">${errs}</div>
+      <div class="kpi-sub">${cancelled} ${t("kpiCancelled")}</div>
+    </div>
+  `;
+}
+
+function fmtConvDate(iso) {
+  if (!iso) return "";
+  const d = new Date(iso);
+  if (isNaN(d.getTime())) return iso;
+  const sameDay = d.toDateString() === new Date().toDateString();
+  return sameDay ? fmtTime(iso) : d.toLocaleDateString(state.lang === "tr" ? "tr-TR" : "en-US", {
+    day: "2-digit", month: "short",
+  });
+}
+
+function shortConvId(key) {
+  return (key.startsWith("turn:") || key.startsWith("seq:")) ? t("newSession") : key.slice(0, 8);
+}
+
+// Sidebar: lightweight summaries only (title, folder, message count, date).
+function renderSidebar() {
+  els.sessionCount.textContent = String(state.convTotal);
+  let html = "";
+  let selectedLabel = "";
+  for (const g of state.convs) {
+    const sel = state.selectedConv === g.key ? "selected" : "";
+    const folder = folderName(g.folder);
+    const shortId = shortConvId(g.key);
+    if (sel) selectedLabel = `${folder} · ${shortId}`;
+    const errBadge = g.errors ? ` <span class="badge err" style="height:16px;padding:0 5px">${g.errors}</span>` : "";
+    html += `
+      <div class="conv-item ${sel}" data-conv="${escHtml(g.key)}">
+        <div class="conv-row">
+          <span class="conv-name">${escHtml(folder)} · ${escHtml(shortId)}</span>
+          <span class="conv-time">${g.count} · ${escHtml(fmtConvDate(g.last_ts))}${errBadge}</span>
+        </div>
+        <div class="conv-sub">${escHtml(g.preview || "-")}</div>
+      </div>
+    `;
+  }
+  if (state.convs.length < state.convTotal) {
+    html += `<div style="padding:8px"><button class="btn sm ghost" id="showMoreConvBtn" style="width:100%">${t("showMore")} (${state.convTotal - state.convs.length})</button></div>`;
+  }
+  if (!selectedLabel && state.selectedConv) selectedLabel = shortConvId(state.selectedConv);
+  if (state.tab === "stream") els.crumbText.textContent = selectedLabel || t("conversations");
+  els.convList.innerHTML = html;
+  els.convList.querySelectorAll(".conv-item").forEach(el => {
+    el.onclick = () => {
+      const isTop = state.convs.length && state.convs[0].key === el.dataset.conv;
+      selectConversation(el.dataset.conv, Boolean(isTop));
+      if (state.tab !== "stream") switchTab("stream");
+    };
+  });
+  const moreBtn = document.getElementById("showMoreConvBtn");
+  if (moreBtn) moreBtn.onclick = () => { state.convLimit += 10; refreshConversations(); };
+}
+
+function render() {
+  updateLabels();
+  renderFolderFilter();
+  renderSidebar();
+
+  if (state.loadingConv && !state.events.length) {
+    renderKPIs([]);
+    els.stream.innerHTML = `<div class="empty"><p>${t("loadingConv")}</p></div>`;
+    return;
+  }
+
+  const completedTurns = new Set(
+    state.events
+      .filter(e => e.event === "response" || e.event === "error" || e.event === "cancelled")
+      .map(e => e.turn_id).filter(Boolean)
+  );
+
+  const filtered = getFilteredEvents();
+  renderKPIs(filtered);
+
+  if (filtered.length === 0) {
+    els.stream.innerHTML = `<div class="empty"><h3>${t("emptyTitle")}</h3><p>${t("emptyBody")}</p></div>`;
+    return;
+  }
+
+  const parts = [];
+  for (const ev of filtered) {
+    const isReq = ev.event === "request";
+    const isFallback = ev.event === "fallback";
+    const isCancel = ev.event === "cancelled";
+    const isErr = ev.event === "error" || (ev.event === "response" && ev.status && ev.status !== "SUCCESS");
+    const cls = isReq ? "claude" : (isFallback ? "fallback" : ((isErr || isCancel) ? "error" : "antigravity"));
+    const senderLabel = isReq ? t("claudeToAgy")
+      : isFallback ? t("bridgeFallback")
+      : isCancel ? t("agyCancelled")
+      : isErr ? t("agyError")
+      : t("agyToClaude");
+
+    const badges = [];
+    if (ev.tool) badges.push(`<span class="badge">${escHtml(ev.tool)}</span>`);
+    if (isReq) {
+      if (ev.caller_model) badges.push(`<span class="badge">${escHtml(ev.caller_model)}</span>`);
+      if (ev.model && ev.model !== "default" && ev.model !== "varsayılan") {
+        badges.push(`<span class="badge" title="Target Antigravity model">→ ${escHtml(ev.model)}</span>`);
+      }
+    } else if (ev.model) {
+      badges.push(`<span class="badge">${escHtml(ev.model)}</span>`);
+    }
+    if (ev.status) badges.push(`<span class="badge ${ev.status === "SUCCESS" ? "ok" : "err"}">${escHtml(ev.status)}</span>`);
+    if (typeof ev.elapsed_s === "number") badges.push(`<span class="badge">${ev.elapsed_s.toFixed(1)}s</span>`);
+    if (typeof ev.tokens === "number") badges.push(`<span class="badge">${ev.tokens.toLocaleString()} tok</span>`);
+    if (ev.conversation_id) {
+      const encConv = encodeURIComponent(ev.conversation_id);
+      badges.push(`<span class="badge clickable" title="Copy conversation_id" onclick="copyText(this, '${encConv}')">${escHtml(ev.conversation_id.slice(0, 8))}</span>`);
+    }
+
+    const rawText = String(ev.text || "");
+    const isLong = rawText.length > 1400;
+    const isCollapsed = isLong && state.collapsedCards.has(ev._seq);
+    const collapseCls = isCollapsed ? "collapsed" : "";
+    const encText = encodeURIComponent(rawText);
+    const collapseBtn = isLong
+      ? `<button class="btn sm ghost" style="height:24px;padding:0 7px" onclick="toggleCollapse(${ev._seq})">${isCollapsed ? t("expand") : t("collapse")}</button>`
+      : "";
+
+    const alignCls = isReq ? "msg-claude" : (isFallback ? "msg-bridge" : "msg-agy");
+    parts.push(`
+      <article class="card ${alignCls}">
+        <div class="card-head">
+          <span class="role"><span class="role-dot ${cls}"></span>${senderLabel}</span>
+          ${badges.join("")}
+          <span class="card-actions">
+            ${collapseBtn}
+            <button class="btn sm ghost" style="height:24px;padding:0 7px" onclick="copyText(this, '${encText}')">${t("copy")}</button>
+            <span class="time">${fmtTime(ev.ts)}</span>
+          </span>
+        </div>
+        <div class="card-body ${collapseCls}">${renderMarkdown(rawText)}</div>
+      </article>
+    `);
+
+    if (isReq && ev.turn_id && !completedTurns.has(ev.turn_id)) {
+      const cancelBtn = ev.job_id
+        ? `<button class="btn sm destructive" onclick="cancelJob(this, '${escHtml(ev.job_id)}')">${t("cancelJob")}</button>`
+        : "";
+      parts.push(`
+        <article class="card pending" data-pending-ts="${escHtml(ev.ts)}">
+          <div class="card-head">
+            <span class="spinner"></span>
+            <span class="role">${t("working")}</span>
+            <span class="badge pending-elapsed">0s</span>
+            <span class="card-actions">${cancelBtn}</span>
+          </div>
+          <div class="card-body" style="color:var(--muted)">${t("waiting")}</div>
+        </article>
+      `);
+    }
+  }
+
+  els.stream.innerHTML = parts.join("\n");
+  updatePendingTimers();
+  if (state.autoScroll) els.contentScroll.scrollTop = els.contentScroll.scrollHeight;
+}
+
+function updatePendingTimers() {
+  document.querySelectorAll(".card.pending").forEach(card => {
+    const t0 = new Date(card.dataset.pendingTs).getTime();
+    if (!isNaN(t0)) {
+      const sec = Math.max(0, Math.floor((Date.now() - t0) / 1000));
+      const el = card.querySelector(".pending-elapsed");
+      if (el) el.textContent = `${sec}s`;
+    }
+  });
+}
+setInterval(updatePendingTimers, 1000);
+
+async function pollJobs() {
+  try {
+    const r = await fetch("/api/jobs");
+    if (!r.ok) return;
+    const jobs = await r.json();
+    const running = jobs.filter(j => j.status === "RUNNING").length;
+    if (running !== state.runningJobsCount) {
+      state.runningJobsCount = running;
+      render();
+    }
+  } catch (_) {}
+}
+setInterval(pollJobs, 3000);
+
+async function loadNpmLogs() {
+  try {
+    const r = await fetch("/api/npm-logs");
+    if (!r.ok) return;
+    state.npmLogs = await r.json();
+    if (!state.npmLogs.length) {
+      els.npmLogSelect.innerHTML = `<option value="">${t("noLogs")}</option>`;
+      els.npmLogContent.textContent = t("noLogs");
+      return;
+    }
+    if (!state.selectedLog || !state.npmLogs.some(l => l.name === state.selectedLog)) {
+      state.selectedLog = state.npmLogs[0].name;
+    }
+    els.npmLogSelect.innerHTML = state.npmLogs.map(l =>
+      `<option value="${escHtml(l.name)}">${escHtml(l.name)} (${(l.size / 1024).toFixed(1)} KB)</option>`
+    ).join("");
+    els.npmLogSelect.value = state.selectedLog;
+    await fetchSelectedNpmLog();
+  } catch (_) {}
+}
+
+async function fetchSelectedNpmLog() {
+  if (!state.selectedLog) return;
+  try {
+    const r = await fetch(`/api/npm-logs/${encodeURIComponent(state.selectedLog)}`);
+    if (r.ok) {
+      els.npmLogContent.textContent = await r.text();
+      els.npmLogContent.scrollTop = els.npmLogContent.scrollHeight;
+    }
+  } catch (_) {}
+}
+
+function switchTab(tab) {
+  state.tab = tab;
+  els.tabStream.classList.toggle("active", tab === "stream");
+  els.tabRoom.classList.toggle("active", tab === "room");
+  els.tabLogs.classList.toggle("active", tab === "logs");
+  els.streamSection.style.display = tab === "stream" ? "block" : "none";
+  els.roomSection.classList.toggle("active", tab === "room");
+  els.logsSection.classList.toggle("active", tab === "logs");
+  if (tab === "logs") {
+    els.crumbText.textContent = t("tabLogs");
+    loadNpmLogs();
+  } else if (tab === "room") {
+    els.crumbText.textContent = t("tabRoom");
+    loadRooms();
+  } else {
+    render();
+  }
+}
+
+async function loadRooms() {
+  try {
+    const r = await fetch("/api/rooms");
+    if (!r.ok) return;
+    const data = await r.json();
+    state.roomCaps = data.capabilities || state.roomCaps;
+    state.rooms = data.rooms || [];
+    els.roomCapBadge.textContent = state.roomCaps.claude_mode === "cli" ? "Claude: CLI" : "Claude: MCP";
+    if (!els.roomFolderInput.value && state.roomCaps.allowed_roots?.length) {
+      els.roomFolderInput.value = state.roomCaps.allowed_roots[0];
+    }
+    if (!state.rooms.length) {
+      els.roomSelect.innerHTML = `<option value="">—</option>`;
+      state.selectedRoom = null;
+      state.roomMessages = [];
+      renderRoomFeed();
+      return;
+    }
+    if (!state.selectedRoom || !state.rooms.some(rm => rm.room_id === state.selectedRoom)) {
+      state.selectedRoom = state.rooms[0].room_id;
+    }
+    els.roomSelect.innerHTML = state.rooms.map(rm =>
+      `<option value="${escHtml(rm.room_id)}">${escHtml(rm.name)} (${escHtml(folderName(rm.folder))})</option>`
+    ).join("");
+    els.roomSelect.value = state.selectedRoom;
+    await loadRoomMessages();
+  } catch (_) {}
+}
+
+async function loadRoomMessages() {
+  if (!state.selectedRoom) return;
+  try {
+    const r = await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/messages`);
+    if (!r.ok) return;
+    const data = await r.json();
+    state.roomMessages = data.messages || [];
+    state.roomBusy = (data.room && data.room.busy) || { agy: false, claude: false };
+    renderRoomFeed();
+  } catch (_) {}
+}
+
+let roomFeedSig = "";
+function roomFeedSignature() {
+  const last = state.roomMessages[state.roomMessages.length - 1];
+  return [
+    state.selectedRoom, state.lang, state.roomMessages.length,
+    last ? last._seq : 0, state.roomBusy.agy ? 1 : 0, state.roomBusy.claude ? 1 : 0,
+  ].join("|");
+}
+
+function renderRoomFeed(forceScroll = false) {
+  // Polling runs every 1.5s: only touch the DOM when something actually changed,
+  // otherwise text selection and the user's scroll position would be destroyed.
+  const sig = roomFeedSignature();
+  if (!forceScroll && sig === roomFeedSig) return;
+  roomFeedSig = sig;
+  const feed = els.roomFeed;
+  const wasNearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
+  const prevScrollTop = feed.scrollTop;
+  renderRoomFeedDom();
+  if (forceScroll || wasNearBottom) feed.scrollTop = feed.scrollHeight;
+  else feed.scrollTop = prevScrollTop;
+}
+
+function renderRoomFeedDom() {
+  const anyBusy = !!(state.roomBusy.agy || state.roomBusy.claude);
+  els.roomStopBtn.style.display = anyBusy ? "inline-flex" : "none";
+  if (!state.selectedRoom || (!state.roomMessages.length && !anyBusy)) {
+    els.roomFeed.innerHTML = `<div class="empty"><h3>${t("tabRoom")}</h3><p>${t("roomEmpty")}</p></div>`;
+    return;
+  }
+  const parts = [];
+  for (const m of state.roomMessages) {
+    const sender = m.sender || "user";
+    if (sender === "system") {
+      parts.push(`
+        <article class="card msg-bridge">
+          <div class="card-body" style="padding:8px 12px;font-size:12px;color:var(--muted)">${renderMarkdown(m.text)}</div>
+        </article>
+      `);
+      continue;
+    }
+    const alignCls = sender === "user" ? "msg-user" : (sender === "claude" ? "msg-claude" : "msg-agy");
+    const dotCls = sender === "user" ? "user" : (sender === "claude" ? "claude" : "antigravity");
+    const label = sender === "user" ? t("you") : (sender === "claude" ? "Claude" : "Antigravity");
+    const badges = [];
+    if (m.model) badges.push(`<span class="badge">${escHtml(m.model)}</span>`);
+    if (typeof m.elapsed_s === "number") badges.push(`<span class="badge">${m.elapsed_s.toFixed(1)}s</span>`);
+    const enc = encodeURIComponent(String(m.text || ""));
+    parts.push(`
+      <article class="card ${alignCls}">
+        <div class="card-head">
+          <span class="role"><span class="role-dot ${dotCls}"></span>${label}</span>
+          ${badges.join("")}
+          <span class="card-actions">
+            <button class="btn sm ghost" style="height:24px;padding:0 7px" onclick="copyText(this, '${enc}')">${t("copy")}</button>
+            <span class="time">${fmtTime(m.ts)}</span>
+          </span>
+        </div>
+        <div class="card-body">${renderMarkdown(m.text)}</div>
+      </article>
+    `);
+  }
+  if (state.roomBusy.agy) {
+    parts.push(`<article class="card pending msg-agy"><div class="card-head"><span class="spinner"></span><span class="role">${t("working")}</span></div></article>`);
+  }
+  if (state.roomBusy.claude) {
+    parts.push(`<article class="card pending msg-claude" style="align-self:flex-end;margin-left:auto"><div class="card-head"><span class="spinner"></span><span class="role">${t("claudeWorking")}</span></div></article>`);
+  }
+  els.roomFeed.innerHTML = parts.join("\n");
+}
+
+setInterval(() => {
+  if (state.tab === "room" && state.selectedRoom) loadRoomMessages();
+}, 1500);
+
+// --- Lazy conversation loading ---------------------------------------------
+
+async function refreshConversations() {
+  const params = new URLSearchParams({ limit: String(state.convLimit), offset: "0" });
+  if (state.folderFilter !== "ALL") params.set("folder", state.folderFilter);
+  if (state.kindFilter !== "ALL") params.set("kind", state.kindFilter);
+  if (state.search.trim()) params.set("q", state.search.trim());
+  try {
+    const r = await fetch(`/api/conversations?${params}`);
+    if (!r.ok) return;
+    const data = await r.json();
+    state.convs = data.items || [];
+    state.convTotal = data.total || 0;
+    state.convFolders = data.folders || [];
+    state.lastSeq = Math.max(state.lastSeq, data.last_seq || 0);
+  } catch (_) { return; }
+
+  const top = state.convs[0];
+  if (top && (!state.selectedConv || (state.followLatest && top.key !== state.selectedConv))) {
+    await selectConversation(top.key, true);
+    return;
+  }
+  render();
+}
+
+let convRefreshTimer = null;
+function scheduleConvRefresh(delay = 400) {
+  clearTimeout(convRefreshTimer);
+  convRefreshTimer = setTimeout(refreshConversations, delay);
+}
+
+async function refreshGlobalStats() {
+  try {
+    const r = await fetch("/api/stats");
+    if (r.ok) state.globalStats = await r.json();
+  } catch (_) {}
+}
+
+async function selectConversation(key, followLatest = false) {
+  state.selectedConv = key;
+  state.followLatest = followLatest;
+  state.events = [];
+  state.seenSeq = new Set();
+  state.loadingConv = true;
+  render();
+  try {
+    const r = await fetch(`/api/conversations/${encodeURIComponent(key)}/events`);
+    const evs = r.ok ? await r.json() : [];
+    if (state.selectedConv !== key) return;  // user clicked elsewhere meanwhile
+    // Merge with anything SSE already delivered for this conversation while loading.
+    for (const ev of evs) {
+      if (ev._seq && state.seenSeq.has(ev._seq)) continue;
+      if (ev._seq) state.seenSeq.add(ev._seq);
+      state.events.push(ev);
+    }
+    state.events.sort((a, b) => (a._seq || 0) - (b._seq || 0));
+  } catch (_) {}
+  if (state.selectedConv === key) {
+    state.loadingConv = false;
+    render();
+  }
+}
+
+function ingestEvent(ev) {
+  if (!ev || typeof ev !== "object") return;
+  if (ev._seq) state.lastSeq = Math.max(state.lastSeq, ev._seq);
+  // A brand-new conversation is keyed "turn:<id>" until agy assigns its id; follow the rename.
+  if (ev.turn_id && state.selectedConv === `turn:${ev.turn_id}` && ev._conv && ev._conv !== state.selectedConv) {
+    state.selectedConv = ev._conv;
+  }
+  if (ev._conv && ev._conv === state.selectedConv) {
+    if (!(ev._seq && state.seenSeq.has(ev._seq))) {
+      if (ev._seq) state.seenSeq.add(ev._seq);
+      state.events.push(ev);
+      render();
+    }
+  }
+  scheduleConvRefresh();
+  if (ev.event === "response") refreshGlobalStats();
+}
+
+function connectSSE() {
+  // Only stream events newer than what the conversation list already accounts for.
+  const es = new EventSource(`/events?since=${state.lastSeq}`);
+  es.onopen = () => {
+    els.statusPill.classList.remove("offline");
+    els.statusText.textContent = t("live");
+  };
+  es.onmessage = (msg) => {
+    try { ingestEvent(JSON.parse(msg.data)); } catch (_) {}
+  };
+  es.onerror = () => {
+    els.statusPill.classList.add("offline");
+    els.statusText.textContent = t("reconnecting");
+  };
+}
+
+// Listeners
+els.tabStream.onclick = () => switchTab("stream");
+els.tabRoom.onclick = () => switchTab("room");
+els.tabLogs.onclick = () => switchTab("logs");
+
+els.newRoomToggleBtn.onclick = () => els.newRoomForm.classList.toggle("open");
+els.roomSelect.onchange = async (e) => {
+  state.selectedRoom = e.target.value;
+  await loadRoomMessages();
+  renderRoomFeed(true);
+};
+els.createRoomBtn.onclick = async () => {
+  const folder = els.roomFolderInput.value.trim();
+  if (!folder) return;
+  const r = await fetch("/api/rooms", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      name: els.roomNameInput.value.trim(),
+      folder,
+      mode: els.roomModeSelect.value,
+      agy_model: els.roomModelInput.value.trim() || null,
+    }),
+  });
+  const data = await r.json();
+  if (!r.ok) { alert(data.error || "Failed to create room"); return; }
+  els.newRoomForm.classList.remove("open");
+  els.roomNameInput.value = "";
+  state.selectedRoom = data.room_id;
+  await loadRooms();
+};
+
+els.roomTargetSeg.querySelectorAll("button").forEach(btn => {
+  btn.onclick = () => {
+    state.roomTarget = btn.dataset.target;
+    els.roomTargetSeg.querySelectorAll("button").forEach(b => b.classList.toggle("active", b === btn));
+  };
+});
+
+async function sendRoomMessage() {
+  const text = els.roomInput.value.trim();
+  if (!text || !state.selectedRoom) return;
+  els.roomInput.value = "";
+  await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/messages`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ text, target: state.roomTarget }),
+  });
+  await loadRoomMessages();
+  renderRoomFeed(true);
+}
+els.roomSendBtn.onclick = sendRoomMessage;
+els.roomInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && !e.shiftKey) {
+    e.preventDefault();
+    sendRoomMessage();
+  }
+});
+els.roomStopBtn.onclick = async () => {
+  if (!state.selectedRoom) return;
+  await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  await loadRoomMessages();
+};
+
+els.filterBtn.onclick = (e) => {
+  e.stopPropagation();
+  els.filterPopover.classList.toggle("open");
+};
+document.addEventListener("click", (e) => {
+  if (!els.filterPopover.contains(e.target) && e.target !== els.filterBtn) {
+    els.filterPopover.classList.remove("open");
+  }
+});
+
+els.folderFilter.onchange = (e) => { state.folderFilter = e.target.value; refreshConversations(); };
+els.kindFilter.onchange = (e) => { state.kindFilter = e.target.value; render(); refreshConversations(); };
+els.resetFiltersBtn.onclick = () => {
+  state.folderFilter = "ALL";
+  state.kindFilter = "ALL";
+  render();
+  refreshConversations();
+};
+els.searchInput.oninput = (e) => { state.search = e.target.value; render(); scheduleConvRefresh(250); };
+
+els.autoScrollBtn.onclick = () => {
+  state.autoScroll = !state.autoScroll;
+  els.autoScrollBtn.classList.toggle("active", state.autoScroll);
+  updateLabels();
+};
+
+els.langBtn.onclick = () => {
+  state.lang = state.lang === "tr" ? "en" : "tr";
+  localStorage.setItem("agy_viewer_lang", state.lang);
+  if (!els.statusPill.classList.contains("offline")) els.statusText.textContent = t("live");
+  render();
+};
+
+els.themeBtn.onclick = () => {
+  state.theme = state.theme === "dark" ? "light" : "dark";
+  localStorage.setItem("agy_viewer_theme", state.theme);
+  applyTheme();
+};
+
+els.exportBtn.onclick = () => {
+  const visible = getFilteredEvents();
+  const lines = visible.map(ev => {
+    const who = ev.event === "request" ? "Claude -> Antigravity" : `Antigravity -> Claude (${ev.event})`;
+    return `### [${ev.ts || ""}] ${who} (${ev.tool || "ask_agy"} | ${ev.mode || ""} | ${ev.model || "default"})\n\n${ev.text || ""}\n`;
+  });
+  const blob = new Blob([lines.join("\n---\n\n")], { type: "text/markdown;charset=utf-8" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `agy-lens-${new Date().toISOString().slice(0, 10)}.md`;
+  a.click();
+};
+
+els.npmLogSelect.onchange = (e) => { state.selectedLog = e.target.value; fetchSelectedNpmLog(); };
+els.refreshLogBtn.onclick = loadNpmLogs;
+els.copyLogBtn.onclick = () => { navigator.clipboard?.writeText(els.npmLogContent.textContent || ""); };
+
+document.addEventListener("keydown", (e) => {
+  const tag = (document.activeElement?.tagName || "").toLowerCase();
+  if (e.key === "/" && tag !== "input" && tag !== "textarea") {
+    e.preventDefault();
+    els.searchInput.focus();
+  } else if (e.key === "Escape") {
+    els.filterPopover.classList.remove("open");
+    if (document.activeElement === els.searchInput) {
+      els.searchInput.value = "";
+      state.search = "";
+      els.searchInput.blur();
+      render();
+      scheduleConvRefresh(0);
+    }
+  }
+});
+
+render();
+(async () => {
+  // Load the conversation list (and the newest conversation) first, then stream only
+  // events newer than that snapshot — the full history is never downloaded.
+  await Promise.all([refreshConversations(), refreshGlobalStats()]);
+  render();
+  connectSSE();
+})();
+pollJobs();
+</script>
+</body>
+</html>
+"""
+
+
+class _BridgeHTTPServer(ThreadingHTTPServer):
+    allow_reuse_address = True
+    daemon_threads = True
+
+    def __init__(
+        self,
+        server_address: tuple[str, int],
+        handler_cls: type[BaseHTTPRequestHandler],
+        store: ViewerStore,
+        runner: Any = None,
+        npm_mgr: Any = None,
+        room_mgr: Any = None,
+    ) -> None:
+        self.store = store
+        self.runner = runner
+        self.npm_mgr = npm_mgr
+        self.room_mgr = room_mgr
+        super().__init__(server_address, handler_cls)
+        # Host names a browser may legitimately use to reach this viewer (DNS-rebinding guard).
+        bound = str(server_address[0]).strip().lower()
+        self.allowed_hosts = set(_LOOPBACK_HOSTS)
+        if bound not in _WILDCARD_HOSTS:
+            self.allowed_hosts.add(bound.strip("[]"))
+
+    def handle_error(self, request: Any, client_address: Any) -> None:
+        exc = sys.exc_info()[1]
+        if isinstance(exc, _BENIGN_NET_ERRORS):
+            return
+        log.warning("viewer request error (%s): %s", client_address, exc)
+
+
+class _ViewerHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server: _BridgeHTTPServer  # type: ignore[assignment]
+
+    def handle(self) -> None:
+        try:
+            super().handle()
+        except _BENIGN_NET_ERRORS:
+            return
+
+    def log_message(self, format: str, *args: Any) -> None:
+        # Never write HTTP access logs to stdout (reserved for MCP stdio).
+        log.debug("viewer " + format, *args)
+
+    def _send_bytes(self, body: bytes, content_type: str, status: int = 200) -> None:
+        self.close_connection = True
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def _send_json(self, data: Any, status: int = 200) -> None:
+        payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
+        self._send_bytes(payload, "application/json; charset=utf-8", status=status)
+
+    _MAX_BODY = 2_000_000
+
+    def _drain_body(self) -> bytes:
+        """Read the request body once, up front.
+
+        Replying and closing while body bytes are still unread makes Windows send a TCP RST,
+        which the client sees as an aborted connection instead of our status code.
+        """
+        try:
+            length = int(self.headers.get("Content-Length", "0") or "0")
+        except ValueError:
+            length = 0
+        if length <= 0:
+            return b""
+        raw = self.rfile.read(min(length, self._MAX_BODY))
+        return b"" if length > self._MAX_BODY else raw
+
+    def _read_json_body(self) -> dict[str, Any]:
+        raw = getattr(self, "_body", b"")
+        if not raw:
+            return {}
+        try:
+            data = json.loads(raw.decode("utf-8"))
+            return data if isinstance(data, dict) else {}
+        except ValueError:
+            return {}
+
+    # --- Request guards (DNS rebinding + cross-site request forgery) --------
+
+    def _host_ok(self) -> bool:
+        host = _hostname_of(self.headers.get("Host", ""))
+        return host is not None and host in self.server.allowed_hosts
+
+    def _origin_ok(self) -> bool:
+        if self.headers.get("Sec-Fetch-Site", "").strip().lower() == "cross-site":
+            return False
+        origin = self.headers.get("Origin")
+        if origin is None:
+            # Non-browser clients (curl, tests) send no Origin; Content-Type check still applies.
+            return True
+        try:
+            parts = urllib.parse.urlsplit(origin.strip())
+            port = parts.port or (443 if parts.scheme == "https" else 80)
+        except ValueError:
+            return False
+        return (
+            parts.scheme in ("http", "https")
+            and parts.hostname in self.server.allowed_hosts
+            and port == self.server.server_address[1]
+        )
+
+    def _json_content_type(self) -> bool:
+        ctype = self.headers.get("Content-Type", "").split(";", 1)[0].strip().lower()
+        return ctype == "application/json"
+
+    def _reject(self, reason: str) -> None:
+        log.warning("viewer rejected %s %s from %s: %s", self.command, self.path, self.client_address[0], reason)
+        self._send_json({"error": f"Forbidden: {reason}"}, status=403)
+
+    def do_GET(self) -> None:
+        if not self._host_ok():
+            self._reject("invalid Host header")
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        store = self.server.store
+
+        if path in ("/", "/index.html"):
+            self._send_bytes(HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if path == "/api/health":
+            self._send_json({"ok": True, "version": __version__, "log": str(store.chat_jsonl)})
+            return
+        if path == "/api/events":
+            # Legacy: full history. The UI no longer uses this (see /api/conversations).
+            self._send_json(store.read_all_events())
+            return
+        if path == "/api/conversations":
+            qs = urllib.parse.parse_qs(parsed.query)
+
+            def _q(name: str, default: str = "") -> str:
+                return (qs.get(name) or [default])[0]
+
+            try:
+                limit = int(_q("limit", "10"))
+                offset = int(_q("offset", "0"))
+            except ValueError:
+                limit, offset = 10, 0
+            self._send_json(store.conversation_page(
+                limit=limit,
+                offset=offset,
+                folder=_q("folder") or None,
+                kind=_q("kind") or None,
+                query=_q("q") or None,
+            ))
+            return
+        if path.startswith("/api/conversations/") and path.endswith("/events"):
+            key = urllib.parse.unquote(path[len("/api/conversations/") : -len("/events")])
+            self._send_json(store.conversation_events(key))
+            return
+        if path == "/api/stats":
+            self._send_json(store.compute_stats())
+            return
+        if path == "/api/jobs":
+            jobs = self.server.runner.list_jobs() if self.server.runner else []
+            self._send_json(jobs)
+            return
+        if path == "/api/rooms":
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_json({"capabilities": {"claude_mode": "mcp", "allowed_roots": []}, "rooms": []})
+                return
+            self._send_json({"capabilities": rm.capabilities(), "rooms": rm.list_rooms()})
+            return
+        if path.startswith("/api/rooms/") and path.endswith("/messages"):
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_json({"error": "Room manager unavailable"}, status=503)
+                return
+            room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/messages")])
+            try:
+                room = rm.get_room(room_id)
+                msgs = rm.get_messages(room_id)
+                self._send_json({"room": room, "messages": msgs})
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=404)
+            return
+        if path == "/api/npm-logs":
+            self._send_json(store.list_npm_logs())
+            return
+        if path.startswith("/api/npm-logs/"):
+            name = urllib.parse.unquote(path[len("/api/npm-logs/") :])
+            text = store.read_npm_log(name)
+            self._send_bytes(text.encode("utf-8"), "text/plain; charset=utf-8")
+            return
+        if path == "/events":
+            self._handle_sse(parsed.query)
+            return
+
+        self._send_bytes(b"Not Found", "text/plain; charset=utf-8", status=404)
+
+    def do_POST(self) -> None:
+        self._body = self._drain_body()
+        if not self._host_ok():
+            self._reject("invalid Host header")
+            return
+        if not self._origin_ok():
+            self._reject("cross-origin request")
+            return
+        if not self._json_content_type():
+            # Forces a CORS preflight for cross-origin browsers, which this server never approves.
+            self._reject("Content-Type must be application/json")
+            return
+        parsed = urllib.parse.urlsplit(self.path)
+        path = parsed.path
+        if path.startswith("/api/jobs/") and path.endswith("/cancel"):
+            job_id = urllib.parse.unquote(path[len("/api/jobs/") : -len("/cancel")])
+            ok = bool(self.server.runner and self.server.runner.cancel_job(job_id))
+            self._send_json({"ok": ok, "job_id": job_id}, status=200 if ok else 404)
+            return
+        if path == "/api/rooms":
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_json({"error": "Room manager unavailable"}, status=503)
+                return
+            body = self._read_json_body()
+            try:
+                room = rm.create_room(
+                    name=str(body.get("name") or ""),
+                    folder=str(body.get("folder") or ""),
+                    mode=str(body.get("mode") or "plan"),
+                    agy_model=body.get("agy_model") or None,
+                    claude_model=body.get("claude_model") or None,
+                )
+                self._send_json(room, status=201)
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=400)
+            return
+        if path.startswith("/api/rooms/") and path.endswith("/messages"):
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_json({"error": "Room manager unavailable"}, status=503)
+                return
+            room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/messages")])
+            body = self._read_json_body()
+            try:
+                rec = rm.post_user_message(
+                    room_id=room_id,
+                    text=str(body.get("text") or ""),
+                    target=body.get("target"),
+                )
+                self._send_json(rec, status=201)
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=400)
+            return
+        if path.startswith("/api/rooms/") and path.endswith("/cancel"):
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_json({"error": "Room manager unavailable"}, status=503)
+                return
+            room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/cancel")])
+            rm.cancel_room(room_id)
+            self._send_json({"ok": True, "room_id": room_id})
+            return
+        self._send_bytes(b"Not Found", "text/plain; charset=utf-8", status=404)
+
+    def _handle_sse(self, query: str = "") -> None:
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "keep-alive")
+        self.end_headers()
+
+        store = self.server.store
+        # Start point: ?since=<seq> from the UI (it already loaded everything up to there),
+        # or Last-Event-ID on automatic reconnects; whichever is later. Without either the
+        # stream replays the full history (legacy behaviour).
+        since_raw = (urllib.parse.parse_qs(query).get("since") or ["0"])[0]
+        last_id_hdr = self.headers.get("Last-Event-ID", "").strip()
+        sent_seq = max(
+            int(since_raw) if since_raw.isdigit() else 0,
+            int(last_id_hdr) if last_id_hdr.isdigit() else 0,
+        )
+        start_offset = store.offset_after_seq(sent_seq)
+        if start_offset is None:  # log rotated since the client last saw it
+            sent_seq, start_offset = 0, 0
+        offset = start_offset
+        file_seq = sent_seq
+        last_ping = time.monotonic()
+        last_version = -1
+
+        try:
+            while True:
+                new_events, offset, file_seq = store.read_events_from_offset(offset, file_seq)
+                if file_seq < sent_seq:
+                    sent_seq = 0
+                to_send = [ev for ev in new_events if ev.get("_seq", 0) > sent_seq]
+                if to_send:
+                    store.refresh_index()
+                    for ev in to_send:
+                        ev["_conv"] = store.conv_key_of(ev)
+                        seq = ev.get("_seq", sent_seq + 1)
+                        chunk = f"id: {seq}\ndata: {json.dumps(ev, ensure_ascii=False)}\n\n"
+                        self.wfile.write(chunk.encode("utf-8"))
+                        sent_seq = seq
+                    self.wfile.flush()
+                    last_ping = time.monotonic()
+                elif time.monotonic() - last_ping >= 15.0:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    last_ping = time.monotonic()
+
+                # Instant wakeup for in-process appends; 0.35s ceiling for cross-process writes
+                last_version = store.wait_for_update(last_version, timeout=0.35)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            return
+
+
+def start_viewer_in_background(
+    store: ViewerStore,
+    host: str = "127.0.0.1",
+    port: int = 8765,
+    runner: Any = None,
+    npm_mgr: Any = None,
+    room_mgr: Any = None,
+) -> _BridgeHTTPServer | None:
+    """Start the live viewer in a daemon thread; skip silently if port is already bound."""
+    try:
+        server = _BridgeHTTPServer(
+            (host, port),
+            _ViewerHandler,
+            store=store,
+            runner=runner,
+            npm_mgr=npm_mgr,
+            room_mgr=room_mgr,
+        )
+    except OSError as e:
+        log.info("viewer port (%s:%s) already in use: %s", host, port, e)
+        return None
+
+    thread = threading.Thread(target=server.serve_forever, name="agy-lens-viewer", daemon=True)
+    thread.start()
+    log.info("live viewer started: http://%s:%s", host, port)
+    return server
+
+
+def run_standalone_viewer(
+    open_browser: bool = False,
+    host: str | None = None,
+    port: int | None = None,
+) -> None:
+    import webbrowser
+    from .room import RoomManager
+    from .runner import AgyRunner
+
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s agy-lens-viewer %(levelname)s %(message)s",
+    )
+    cfg = load_config()
+    eff_host = host or cfg.viewer_host
+    eff_port = port or cfg.viewer_port
+    store = ViewerStore(cfg.log_dir)
+    runner = AgyRunner(cfg, on_event=store.append_event)
+    room_mgr = RoomManager(cfg, runner)
+    url = f"http://{eff_host}:{eff_port}"
+
+    try:
+        server = _BridgeHTTPServer(
+            (eff_host, eff_port),
+            _ViewerHandler,
+            store=store,
+            runner=runner,
+            room_mgr=room_mgr,
+        )
+    except OSError as e:
+        print(f"Port {eff_port} already in use — open {url} in your browser. ({e})")
+        if open_browser:
+            webbrowser.open(url)
+        return
+
+    print(f"agy-lens live viewer running at: {url}")
+    print(f"Logs:\n  JSONL: {store.chat_jsonl}\n  MD   : {store.chat_md}")
+    print("Press Ctrl+C to stop.")
+    if open_browser:
+        webbrowser.open(url)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopped.")
+    finally:
+        room_mgr.cleanup_all()
+        runner.cleanup_all()
+        server.server_close()
+
+
+def main() -> None:
+    run_standalone_viewer(open_browser="--open" in sys.argv)
+
+
+if __name__ == "__main__":
+    main()

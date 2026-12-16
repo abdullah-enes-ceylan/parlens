@@ -1,0 +1,22 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.venv/
+venv/
+.pytest_cache/
+
+# Local config & runtime logs (contain user paths & conversation history)
+config.json
+logs/
+*.log
+*.bak*
+
+# OS / Editor
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

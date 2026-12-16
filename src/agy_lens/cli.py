@@ -1,0 +1,161 @@
+"""Command-line interface for agy-lens (serve, viewer, init, doctor)."""
+
+from __future__ import annotations
+
+import argparse
+import json
+import shutil
+import sys
+import urllib.request
+from pathlib import Path
+
+from . import __version__
+from .config import default_config_home, load_config
+
+
+def _cmd_init(args: argparse.Namespace) -> int:
+    target = Path(args.output).expanduser() if args.output else (default_config_home() / "config.json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+
+    print(f"agy-lens v{__version__} setup")
+    print("-" * 40)
+
+    default_roots = [str(Path.home() / "Projects"), str(Path.home() / "Desktop")]
+    existing_defaults = [r for r in default_roots if Path(r).is_dir()] or [str(Path.cwd())]
+
+    if args.non_interactive:
+        roots = args.roots or existing_defaults
+        enable_npm = not args.no_npm
+        port = args.port
+    else:
+        raw_roots = input(f"Allowed root folders (comma-separated) [{', '.join(existing_defaults)}]: ").strip()
+        roots = [r.strip() for r in raw_roots.split(",") if r.strip()] if raw_roots else existing_defaults
+        npm_ans = input("Enable optional npm tools (install/build/test/dev/preview)? [Y/n]: ").strip().lower()
+        enable_npm = npm_ans not in {"n", "no"}
+        port_raw = input(f"Live viewer port [{args.port}]: ").strip()
+        port = int(port_raw) if port_raw.isdigit() else args.port
+
+    cfg = {
+        "agy_path": None,
+        "allowed_roots": roots,
+        "default_mode": "plan",
+        "default_model": None,
+        "caller_model": None,
+        "fallback_models": [],
+        "blocked_model_patterns": ["argon", "orchestrator-g1-pro"],
+        "quota_cooldown_s": 300,
+        "default_timeout_s": 1800,
+        "max_output_chars": 50000,
+        "enable_npm_tools": enable_npm,
+        "viewer_enabled": True,
+        "viewer_host": "127.0.0.1",
+        "viewer_port": port,
+        "log_dir": None,
+    }
+    target.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    print(f"\nSaved config to: {target}")
+
+    python_exe = sys.executable
+    snippet = {
+        "mcpServers": {
+            "agy-lens": {
+                "command": python_exe,
+                "args": ["-m", "agy_lens"],
+            }
+        }
+    }
+    print("\nClaude Desktop / MCP client config snippet:")
+    print(json.dumps(snippet, indent=2))
+    print("\nClaude Code quick add:")
+    print(f'  claude mcp add -s user agy-lens -- "{python_exe}" -m agy_lens')
+    return 0
+
+
+def _cmd_doctor(_args: argparse.Namespace) -> int:
+    cfg = load_config()
+    ok = True
+    print(f"agy-lens v{__version__} doctor")
+    print("-" * 40)
+    print(f"Python        : {sys.version.split()[0]} ({sys.executable})")
+    print(f"Config file   : {cfg.config_file or '(defaults / env)'}")
+    print(f"Log directory : {cfg.log_dir}")
+
+    if cfg.agy_path and Path(cfg.agy_path).is_file():
+        print(f"agy CLI       : OK ({cfg.agy_path})")
+    else:
+        print("agy CLI       : MISSING (install Antigravity CLI or set agy_path in config.json)")
+        ok = False
+
+    if cfg.allowed_roots:
+        print(f"Allowed roots : OK ({len(cfg.allowed_roots)} directories)")
+        for r in cfg.allowed_roots:
+            print(f"                - {r}")
+    else:
+        print("Allowed roots : MISSING (no existing directories configured)")
+        ok = False
+
+    npm_path = shutil.which("npm")
+    npm_status = f"OK ({npm_path})" if npm_path else "not found"
+    print(f"npm tools     : {'enabled' if cfg.enable_npm_tools else 'disabled'} ({npm_status})")
+
+    url = f"http://{cfg.viewer_host}:{cfg.viewer_port}/api/health"
+    try:
+        with urllib.request.urlopen(url, timeout=1.5) as resp:
+            if resp.status == 200:
+                print(f"Live viewer   : RUNNING at http://{cfg.viewer_host}:{cfg.viewer_port}")
+            else:
+                print(f"Live viewer   : HTTP {resp.status} at {url}")
+    except Exception:
+        print(f"Live viewer   : not currently running (configured for http://{cfg.viewer_host}:{cfg.viewer_port})")
+
+    return 0 if ok else 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(
+        prog="agy-lens",
+        description="Transparent, cross-platform MCP bridge for Google Antigravity CLI (agy) with live web viewer.",
+    )
+    parser.add_argument("--version", action="version", version=f"agy-lens {__version__}")
+    sub = parser.add_subparsers(dest="command")
+
+    sub.add_parser("serve", help="Run the MCP stdio server (default when no subcommand is given).")
+
+    p_viewer = sub.add_parser("viewer", help="Run the standalone live web viewer.")
+    p_viewer.add_argument("--open", action="store_true", help="Open the viewer in the default browser.")
+    p_viewer.add_argument("--host", default=None, help="Bind host (default from config: 127.0.0.1).")
+    p_viewer.add_argument("--port", type=int, default=None, help="Bind port (default from config: 8765).")
+
+    p_init = sub.add_parser("init", help="Create config.json and print MCP client setup snippets.")
+    p_init.add_argument("-o", "--output", default=None, help="Target path for config.json.")
+    p_init.add_argument("--roots", nargs="*", help="Allowed root directories (for --non-interactive).")
+    p_init.add_argument("--port", type=int, default=8765, help="Viewer port.")
+    p_init.add_argument("--no-npm", action="store_true", help="Disable optional npm tools.")
+    p_init.add_argument("--non-interactive", action="store_true", help="Write config without prompting.")
+
+    sub.add_parser("doctor", help="Check environment, agy CLI, allowed roots, and viewer status.")
+
+    args = parser.parse_args(argv)
+
+    if args.command in (None, "serve"):
+        from .server import run_mcp_server
+        run_mcp_server()
+        return 0
+
+    if args.command == "viewer":
+        from .viewer import run_standalone_viewer
+        run_standalone_viewer(open_browser=args.open, host=args.host, port=args.port)
+        return 0
+
+    if args.command == "init":
+        return _cmd_init(args)
+
+    if args.command == "doctor":
+        return _cmd_doctor(args)
+
+    parser.print_help()
+    return 2
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

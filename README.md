@@ -1,0 +1,170 @@
+# agy-lens
+
+**Cross-platform MCP bridge connecting Claude (Desktop & Code) and other MCP clients to Google Antigravity CLI (`agy`)** — featuring quota-aware model fallback, cancellable background jobs, purpose-built delegation tools, optional allowlisted `npm` runners, and a **zero-dependency live web viewer**.
+
+---
+
+## Why agy-lens?
+
+- **Zero-dependency Live Web Viewer (`http://127.0.0.1:8765`):** Shadcn-inspired Dark/Light UI with real-time SSE, collapsible & resizable sidebar, EN/TR toggle, per-session KPI cards, folder/error/fallback filters, in-UI job cancellation, filtered Markdown export, and a live `npm` log viewer tab.
+- **3-Way Group Room Mode (You + Claude + Antigravity):** Optional shared room tab where Antigravity replies on the **left**, **your messages** sit in the **center**, and **Claude** replies on the **right** — automatically using `claude` CLI when installed, or seamlessly bridging Claude Desktop via `room_list` / `room_read` / `room_post` MCP tools.
+- **No 60-second MCP Timeout Failures:** Long-running tasks use `ask_agy_start` + `ask_agy_result` + `ask_agy_cancel` + `ask_agy_list` so clients with short MCP call timeouts never drop work.
+- **Quota-Aware Model Fallback:** Configure `fallback_models` and `quota_cooldown_s`; when a model hits rate/quota limits, `agy-lens` places it on cooldown and retries automatically with the next candidate.
+- **Purpose-Built Delegation Tools:** Beyond raw `ask_agy`, expose `analyze_files`, `adversarial_review`, and `deep_search` (all read-only `plan` mode by default) plus `agy_conversations` and `agy_stats` for session resumption and usage visibility.
+- **Security by Default:** Strict `allowed_roots` sandboxing (`resolve(strict=True)` + `is_relative_to`), `shell=False` everywhere, regex validation on models & UUIDs, quota blocklist (`blocked_model_patterns`), and read-only `plan` mode as default.
+- **Cross-Platform:** Works on Windows, macOS, and Linux with clean process-tree termination (`taskkill /T /F` on Windows, `killpg` on POSIX).
+
+---
+
+## Requirements
+
+- Python **3.11+**
+- Authenticated **Google Antigravity CLI (`agy`)** installed on your `PATH` (or configured via `agy_path`)
+- Any MCP client (Claude Desktop, Claude Code, Cursor, etc.)
+
+---
+
+## Quick Start
+
+### 1. Install
+
+```bash
+git clone https://github.com/<your-username>/agy-lens.git
+cd agy-lens
+python -m venv .venv
+
+# Windows
+.venv\Scripts\pip install -e .
+
+# macOS / Linux
+.venv/bin/pip install -e .
+```
+
+### 2. Initialize Configuration
+
+```bash
+agy-lens init
+```
+
+This creates `~/.agy-lens/config.json` (or `./config.json` if you pass `-o config.json`) and prints ready-to-paste snippets for **Claude Desktop** and **Claude Code**.
+
+### 3. Verify Environment
+
+```bash
+agy-lens doctor
+```
+
+### 4. Register in Claude Code / Claude Desktop
+
+**Claude Code:**
+```bash
+claude mcp add -s user agy-lens -- /path/to/.venv/bin/python -m agy_lens
+```
+
+**Claude Desktop (`claude_desktop_config.json`):**
+```json
+{
+  "mcpServers": {
+    "agy-lens": {
+      "command": "/path/to/.venv/bin/python",
+      "args": ["-m", "agy_lens"]
+    }
+  }
+}
+```
+
+*(Existing setups pointing directly to `python server.py` continue to work via the root compatibility shim.)*
+
+---
+
+## Live Web Viewer
+
+When the MCP server starts, the live viewer launches automatically in a background thread at `http://127.0.0.1:8765`.
+
+You can also run it standalone at any time:
+
+```bash
+agy-lens viewer --open
+# or on Windows:
+canli_izle.bat
+```
+
+Features included in the viewer:
+- Instant incremental SSE stream (no full-file re-reads)
+- **EN / TR** language switch
+- Live stats ribbon: messages, total tokens, cache hit %, average latency, errors, active jobs
+- Conversation sidebar with folder & event filters, keyboard shortcuts (`/` to search, `Esc` to clear)
+- One-click **Cancel** button on running async jobs
+- Collapsible long messages, copy buttons, click-to-copy `conversation_id`
+- Filtered `.md` export (exports only the currently selected/filtered view)
+- Dedicated **npm Logs** tab to inspect `dev` / `preview` / `build` outputs
+
+---
+
+## MCP Tools
+
+| Tool | Description |
+| --- | --- |
+| `ask_agy` | Run a synchronous Antigravity task (`plan`, `accept-edits`, or `auto`). |
+| `ask_agy_start` | Start a background task immediately and return `job_id`. |
+| `ask_agy_result` | Poll a background job (waits up to 45s per call). |
+| `ask_agy_cancel` | Cancel a running background job and terminate its process tree. |
+| `ask_agy_list` | List active and recent background jobs. |
+| `agy_models` | List available `agy` models (cached, optional `refresh=True`). |
+| `analyze_files` | Offload large file/log/codebase analysis (read-only `plan` mode). |
+| `adversarial_review` | Request an independent second-opinion review of code, diffs, or plans. |
+| `deep_search` | Delegate repository-wide search and git history archaeology. |
+| `agy_conversations` | List recent sessions so Claude can resume with `conversation_id`. |
+| `agy_stats` | Aggregated token, cache hit, latency, and per-model usage stats. |
+| `room_list` | List shared 3-way Group Rooms (User + Claude + Antigravity). |
+| `room_read` | Read messages from a shared Group Room (supports `since_seq`). |
+| `room_post` | Post Claude's reply into a Group Room (optionally triggering Antigravity). |
+| `npm_run` *(optional)* | Allowlisted npm tasks: `install`, `ci`, `build`, `test`, `lint`, `dev`, `preview` (auto-detects localhost URLs). |
+| `npm_log` *(optional)* | Tail logs for an npm task. |
+| `npm_stop` *(optional)* | Stop a background `dev` / `preview` server and its process tree. |
+| `npm_status` *(optional)* | List managed background npm processes. |
+
+---
+
+## Configuration
+
+Copy [`config.example.json`](config.example.json) to `config.json` (in the project folder or `~/.agy-lens/config.json`).
+
+```json
+{
+  "agy_path": null,
+  "allowed_roots": ["~/Projects", "~/Desktop"],
+  "default_mode": "plan",
+  "default_model": null,
+  "fallback_models": [],
+  "blocked_model_patterns": ["argon", "orchestrator-g1-pro"],
+  "quota_cooldown_s": 300,
+  "default_timeout_s": 1800,
+  "max_output_chars": 50000,
+  "enable_npm_tools": true,
+  "viewer_enabled": true,
+  "viewer_host": "127.0.0.1",
+  "viewer_port": 8765,
+  "room_claude_strict_mcp": false,
+  "log_dir": null
+}
+```
+
+`room_claude_strict_mcp`: when `true`, Group Room turns run `claude -p` with `--strict-mcp-config`, so your MCP servers are not loaded for room replies (faster start, fewer tokens; the room Claude then has only its built-in tools).
+
+Group Rooms resume each agent's own session and send only the messages that arrived since that agent's last reply. If resuming fails quickly (expired/unknown session), the turn is retried once with a fresh session and the full recent transcript.
+
+Environment variable overrides are also supported:
+`AGY_LENS_CONFIG`, `AGY_LENS_AGY_PATH`, `AGY_LENS_ALLOWED_ROOTS`, `AGY_LENS_FALLBACK_MODELS`, `AGY_LENS_BLOCKED_MODELS`, `AGY_LENS_ENABLE_NPM`, `AGY_LENS_VIEWER_ENABLED`, `AGY_LENS_VIEWER_HOST`, `AGY_LENS_VIEWER_PORT`, `AGY_LENS_LOG_DIR`.
+
+---
+
+## Development & Tests
+
+```bash
+python -m unittest discover -s tests -v
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE).

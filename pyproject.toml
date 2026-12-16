@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "agy-lens"
+version = "2.0.0"
+description = "Cross-platform MCP bridge connecting Claude (Desktop/Code) and other MCP clients to Google Antigravity CLI (agy) with quota-aware model fallback, async jobs, and a zero-dependency live web viewer."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = [
+    "mcp>=2.0.0",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8.0",
+]
+
+[project.scripts]
+agy-lens = "agy_lens.cli:main"
+agy-lens-viewer = "agy_lens.viewer:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

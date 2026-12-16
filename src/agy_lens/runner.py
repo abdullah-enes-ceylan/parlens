@@ -1,0 +1,663 @@
+"""Cross-platform Antigravity CLI (agy) runner with async jobs, cancellation, and quota-aware fallback."""
+
+from __future__ import annotations
+
+import json
+import logging
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+import uuid
+from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeout
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import IS_WINDOWS, BridgeConfig
+
+log = logging.getLogger("agy-lens.runner")
+
+ALLOWED_MODES = {"plan", "accept-edits", "auto"}
+MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+CONVERSATION_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+QUOTA_ERROR_RE = re.compile(
+    r"(quota|rate[\s_-]*limit|resource[\s_-]*exhausted|too many requests|\b429\b|capacity|overloaded)",
+    re.I,
+)
+
+MAX_RESULT_WAIT_S = 45
+JOB_RETENTION_S = 3600
+
+
+class BridgeError(Exception):
+    """Domain error mapped to MCP ToolError by the server layer."""
+
+
+class QuotaError(BridgeError):
+    """agy failed because of a quota / rate-limit condition (eligible for model fallback).
+
+    Classified from agy's own output only, never from the prompt, so a prompt that merely
+    mentions "rate limit" or "429" cannot trigger a spurious fallback + cooldown.
+    """
+
+
+def popen_platform_kwargs() -> dict[str, Any]:
+    """Return OS-appropriate subprocess.Popen flags for clean process-tree management."""
+    if IS_WINDOWS:
+        return {
+            "creationflags": subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        }
+    return {"start_new_session": True}
+
+
+def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
+    """Terminate a process and all of its children on Windows or POSIX."""
+    if proc.poll() is not None:
+        return
+    try:
+        if IS_WINDOWS:
+            subprocess.run(
+                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                capture_output=True,
+                shell=False,
+                timeout=10,
+            )
+        else:
+            pgid = os.getpgid(proc.pid)
+            os.killpg(pgid, signal.SIGTERM)
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                os.killpg(pgid, signal.SIGKILL)
+        proc.wait(timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        log.warning("process tree did not exit cleanly pid=%s: %s", proc.pid, e)
+
+
+def truncate(text: str, limit: int, tail: bool = False) -> str:
+    if len(text) <= limit:
+        return text
+    return ("...[truncated]\n" + text[-limit:]) if tail else (text[:limit] + "\n...[truncated]")
+
+
+def is_quota_error(text: str) -> bool:
+    return bool(QUOTA_ERROR_RE.search(text or ""))
+
+
+@dataclass
+class JobRecord:
+    job_id: str
+    turn_id: str
+    folder: str
+    model: str | None
+    mode: str
+    prompt_preview: str
+    started_monotonic: float
+    started_wall: float
+    future: Future[str] | None = None
+    proc: subprocess.Popen[str] | None = None
+    cancelled: bool = False
+    status: str = "RUNNING"  # RUNNING | DONE | ERROR | CANCELLED
+    lock: threading.Lock = field(default_factory=threading.Lock)
+
+
+EventCallback = Callable[[dict[str, Any]], None]
+
+
+class AgyRunner:
+    """Executes `agy` commands safely with validation, job tracking, cancellation, and fallback."""
+
+    def __init__(self, config: BridgeConfig, on_event: EventCallback | None = None) -> None:
+        self.config = config
+        self._on_event = on_event
+        self._blocked_patterns = config.compiled_blocked_patterns()
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agy-job")
+        self._jobs: dict[str, JobRecord] = {}
+        self._jobs_lock = threading.Lock()
+        self._cooldowns: dict[str, float] = {}
+        self._cooldowns_lock = threading.Lock()
+        self._models_cache: tuple[float, str] | None = None
+        self._models_cache_ttl_s = 300.0
+
+    # --- Validation ---------------------------------------------------------
+
+    def check_folder(self, folder: str) -> Path:
+        """Resolve folder and verify it resides under one of allowed_roots."""
+        try:
+            path = Path(folder).expanduser().resolve(strict=True)
+        except (OSError, RuntimeError) as e:
+            raise BridgeError(f"Folder not found: {folder} ({e})") from None
+        if not path.is_dir():
+            raise BridgeError(f"Not a directory: {path}")
+        if not self.config.allowed_roots:
+            raise BridgeError("No allowed_roots configured on the bridge.")
+        if not any(path.is_relative_to(root) for root in self.config.allowed_roots):
+            allowed = ", ".join(str(r) for r in self.config.allowed_roots)
+            raise BridgeError(f"Folder outside allowed_roots: {path}. Allowed: {allowed}")
+        return path
+
+    def is_model_blocked(self, model: str | None) -> bool:
+        if not model:
+            return False
+        return any(p.search(model) for p in self._blocked_patterns)
+
+    def validate_request(
+        self,
+        prompt: str,
+        folder: str,
+        model: str | None,
+        mode: str,
+        conversation_id: str | None,
+    ) -> Path:
+        if not prompt or not prompt.strip():
+            raise BridgeError("Prompt cannot be empty.")
+        cwd = self.check_folder(folder)
+        if mode not in ALLOWED_MODES:
+            raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}")
+        if model is not None:
+            if not MODEL_RE.fullmatch(model):
+                raise BridgeError(f"Invalid model name: {model!r}")
+            if self.is_model_blocked(model):
+                raise BridgeError(
+                    f"Model is blocked by bridge policy (quota protection): {model}. "
+                    "Update blocked_model_patterns in config.json to allow it."
+                )
+        if conversation_id is not None and not CONVERSATION_RE.fullmatch(conversation_id):
+            raise BridgeError(f"Invalid conversation_id (must be UUID): {conversation_id!r}")
+        if not self.config.agy_path or not Path(self.config.agy_path).is_file():
+            raise BridgeError(
+                f"Antigravity CLI (agy) not found ({self.config.agy_path!r}). "
+                "Ensure `agy` is installed and on PATH or set agy_path in config.json."
+            )
+        return cwd
+
+    # --- Event emission -----------------------------------------------------
+
+    def _emit(self, event: dict[str, Any]) -> None:
+        if not self._on_event:
+            return
+        try:
+            self._on_event(event)
+        except Exception as e:
+            log.warning("failed to emit event: %s", e)
+
+    # --- Quota-aware model fallback -----------------------------------------
+
+    def _is_cooling_down(self, model: str) -> bool:
+        now = time.monotonic()
+        with self._cooldowns_lock:
+            until = self._cooldowns.get(model)
+            if until is None:
+                return False
+            if now >= until:
+                self._cooldowns.pop(model, None)
+                return False
+            return True
+
+    def _mark_cooldown(self, model: str) -> None:
+        until = time.monotonic() + self.config.quota_cooldown_s
+        with self._cooldowns_lock:
+            self._cooldowns[model] = until
+        log.warning("model %s placed on quota cooldown for %ss", model, self.config.quota_cooldown_s)
+
+    def _build_model_chain(self, requested_model: str | None) -> list[str | None]:
+        """Build ordered list of candidate models respecting cooldowns and blocklist."""
+        primary = requested_model or self.config.default_model
+        chain: list[str | None] = []
+
+        if primary is not None:
+            if not self._is_cooling_down(primary):
+                chain.append(primary)
+        else:
+            chain.append(None)
+
+        for fb in self.config.fallback_models:
+            if fb == primary or self.is_model_blocked(fb) or self._is_cooling_down(fb):
+                continue
+            if MODEL_RE.fullmatch(fb):
+                chain.append(fb)
+
+        # If every model is on cooldown, still try primary so the user gets a clear error
+        if not chain:
+            chain.append(primary)
+        return chain
+
+    # --- Subprocess execution -----------------------------------------------
+
+    def _exec_process(
+        self,
+        cmd: list[str],
+        cwd: Path,
+        timeout_s: int,
+        job: JobRecord | None = None,
+    ) -> tuple[int, str, str]:
+        """Run subprocess via Popen so it can be cancelled cleanly from another thread."""
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                **popen_platform_kwargs(),
+            )
+        except OSError as e:
+            raise BridgeError(f"Failed to launch agy ({self.config.agy_path}): {e}") from None
+
+        if job is not None:
+            with job.lock:
+                if job.cancelled:
+                    kill_process_tree(proc)
+                    raise BridgeError("Job was cancelled before start.")
+                job.proc = proc
+
+        try:
+            stdout, stderr = proc.communicate(timeout=timeout_s)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc)
+            try:
+                proc.communicate(timeout=3)
+            except Exception:
+                pass
+            raise BridgeError(f"Timeout: agy did not finish within {timeout_s}s.") from None
+        finally:
+            if job is not None:
+                with job.lock:
+                    job.proc = None
+
+        if job is not None and job.cancelled:
+            raise BridgeError("Job was cancelled by user.")
+
+        return proc.returncode, stdout or "", stderr or ""
+
+    # --- Core ask implementation --------------------------------------------
+
+    def ask_sync(
+        self,
+        prompt: str,
+        folder: str,
+        model: str | None = None,
+        mode: str | None = None,
+        timeout_s: int | None = None,
+        conversation_id: str | None = None,
+        caller_model: str | None = None,
+        tool_name: str = "ask_agy",
+        job: JobRecord | None = None,
+    ) -> str:
+        eff_mode = mode or self.config.default_mode
+        cwd = self.validate_request(prompt, folder, model, eff_mode, conversation_id)
+        eff_timeout = max(
+            self.config.min_timeout_s,
+            min(int(timeout_s if timeout_s is not None else self.config.default_timeout_s), self.config.max_timeout_s),
+        )
+        raw_caller = (caller_model or self.config.caller_model or "").strip()
+        eff_caller = raw_caller[:64] if raw_caller else None
+
+        turn_id = job.turn_id if job else uuid.uuid4().hex[:12]
+        candidates = self._build_model_chain(model)
+        display_model = candidates[0] or "default"
+
+        self._emit({
+            "event": "request",
+            "turn_id": turn_id,
+            "job_id": job.job_id if job else None,
+            "tool": tool_name,
+            "sender": "claude",
+            "caller_model": eff_caller,
+            "folder": str(cwd),
+            "model": display_model,
+            "mode": eff_mode,
+            "conversation_id": conversation_id,
+            "text": prompt,
+        })
+
+        last_error: BridgeError | None = None
+        for idx, candidate in enumerate(candidates):
+            if idx > 0:
+                self._emit({
+                    "event": "fallback",
+                    "turn_id": turn_id,
+                    "job_id": job.job_id if job else None,
+                    "sender": "bridge",
+                    "folder": str(cwd),
+                    "model": candidate or "default",
+                    "mode": eff_mode,
+                    "conversation_id": conversation_id,
+                    "text": f"Quota/rate-limit detected; falling back to model `{candidate or 'default'}`.",
+                })
+
+            try:
+                return self._run_single_attempt(
+                    prompt=prompt,
+                    cwd=cwd,
+                    model=candidate,
+                    mode=eff_mode,
+                    timeout_s=eff_timeout,
+                    conversation_id=conversation_id,
+                    turn_id=turn_id,
+                    job=job,
+                    tool_name=tool_name,
+                )
+            except BridgeError as err:
+                last_error = err
+                if job is not None and job.cancelled:
+                    raise
+                if isinstance(err, QuotaError) and idx + 1 < len(candidates):
+                    if candidate:
+                        self._mark_cooldown(candidate)
+                    continue
+                raise
+
+        assert last_error is not None
+        raise last_error
+
+    def _run_single_attempt(
+        self,
+        *,
+        prompt: str,
+        cwd: Path,
+        model: str | None,
+        mode: str,
+        timeout_s: int,
+        conversation_id: str | None,
+        turn_id: str,
+        job: JobRecord | None,
+        tool_name: str,
+    ) -> str:
+        assert self.config.agy_path is not None
+        cmd = [
+            self.config.agy_path,
+            "--mode",
+            mode,
+            "--print-timeout",
+            f"{timeout_s}s",
+            "--output-format",
+            "json",
+        ]
+        if model:
+            cmd += ["--model", model]
+        if conversation_id:
+            cmd += ["--conversation", conversation_id]
+        cmd += ["--print", prompt]
+
+        log.info(
+            "%s folder=%s mode=%s model=%s conv=%s timeout=%ss",
+            tool_name, cwd, mode, model, conversation_id, timeout_s,
+        )
+
+        started = time.monotonic()
+        try:
+            returncode, stdout, stderr = self._exec_process(cmd, cwd, timeout_s + 30, job=job)
+        except BridgeError as e:
+            elapsed = time.monotonic() - started
+            status = "CANCELLED" if (job and job.cancelled) else ("TIMEOUT" if "Timeout" in str(e) else "ERROR")
+            self._emit({
+                "event": "cancelled" if status == "CANCELLED" else "error",
+                "turn_id": turn_id,
+                "job_id": job.job_id if job else None,
+                "tool": tool_name,
+                "sender": "antigravity",
+                "folder": str(cwd),
+                "model": model or "default",
+                "mode": mode,
+                "conversation_id": conversation_id,
+                "status": status,
+                "elapsed_s": round(elapsed, 2),
+                "text": str(e),
+            })
+            raise
+
+        elapsed = time.monotonic() - started
+        if returncode != 0:
+            err_text = (
+                f"agy exited with code {returncode} ({elapsed:.0f}s)\n"
+                f"--- stderr ---\n{truncate(stderr.strip(), self.config.max_err_chars, tail=True)}\n"
+                f"--- stdout ---\n{truncate(stdout.strip(), self.config.max_err_chars, tail=True)}"
+            )
+            self._emit({
+                "event": "error",
+                "turn_id": turn_id,
+                "job_id": job.job_id if job else None,
+                "tool": tool_name,
+                "sender": "antigravity",
+                "folder": str(cwd),
+                "model": model or "default",
+                "mode": mode,
+                "conversation_id": conversation_id,
+                "status": f"EXIT_{returncode}",
+                "elapsed_s": round(elapsed, 2),
+                "text": err_text,
+            })
+            exc_cls = QuotaError if is_quota_error(f"{stderr}\n{stdout}") else BridgeError
+            raise exc_cls(err_text)
+
+        try:
+            data = json.loads(stdout)
+            if not isinstance(data, dict):
+                raise ValueError("Response is not a JSON object")
+        except ValueError as e:
+            err_text = (
+                f"agy returned invalid JSON ({e}).\n"
+                f"--- stdout ---\n{truncate(stdout.strip(), self.config.max_err_chars, tail=True)}\n"
+                f"--- stderr ---\n{truncate(stderr.strip(), self.config.max_err_chars, tail=True)}"
+            )
+            self._emit({
+                "event": "error",
+                "turn_id": turn_id,
+                "job_id": job.job_id if job else None,
+                "tool": tool_name,
+                "sender": "antigravity",
+                "folder": str(cwd),
+                "model": model or "default",
+                "mode": mode,
+                "conversation_id": conversation_id,
+                "status": "INVALID_JSON",
+                "elapsed_s": round(elapsed, 2),
+                "text": err_text,
+            })
+            exc_cls = QuotaError if is_quota_error(f"{stderr}\n{stdout}") else BridgeError
+            raise exc_cls(err_text) from None
+
+        status = str(data.get("status") or "UNKNOWN")
+        conv = data.get("conversation_id")
+        response = str(data.get("response") or "").strip()
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+
+        self._emit({
+            "event": "response",
+            "turn_id": turn_id,
+            "job_id": job.job_id if job else None,
+            "tool": tool_name,
+            "sender": "antigravity",
+            "folder": str(cwd),
+            "model": model or "default",
+            "mode": mode,
+            "conversation_id": conv or conversation_id,
+            "status": status,
+            "elapsed_s": round(elapsed, 2),
+            "tokens": usage.get("total_tokens"),
+            "cache_tokens": usage.get("cache_read_tokens"),
+            "text": response or "(empty output)",
+        })
+
+        header = (
+            f"[conversation_id={conv} | status={status} | model={model or 'default'} | "
+            f"mode={mode} | folder={cwd} | {elapsed:.0f}s | "
+            f"tokens={usage.get('total_tokens', '?')} (cache={usage.get('cache_read_tokens', '?')})]"
+        )
+        # The prompt is deliberately NOT echoed back: the caller already has it in its own
+        # context, and echoing it cost ~750 tokens per call that stayed in context for good.
+        # (The full prompt is still recorded in the viewer log.)
+        body = (
+            f"<<< Antigravity response:\n{truncate(response, self.config.max_output_chars) or '(empty output)'}"
+        )
+
+        if status != "SUCCESS":
+            # Classify on agy's status/error/response only; `body` also contains the prompt.
+            agy_side = f"{status}\n{data.get('error') or ''}\n{response}"
+            exc_cls = QuotaError if is_quota_error(agy_side) else BridgeError
+            raise exc_cls(f"{header}\n{body}")
+
+        return f"{header}\n{body}"
+
+    # --- Async job management -----------------------------------------------
+
+    def _prune_jobs(self) -> None:
+        now = time.monotonic()
+        with self._jobs_lock:
+            expired = [
+                jid
+                for jid, job in self._jobs.items()
+                if job.future and job.future.done() and (now - job.started_monotonic) > JOB_RETENTION_S
+            ]
+            for jid in expired:
+                self._jobs.pop(jid, None)
+
+    def start_job(
+        self,
+        prompt: str,
+        folder: str,
+        model: str | None = None,
+        mode: str | None = None,
+        timeout_s: int | None = None,
+        conversation_id: str | None = None,
+        caller_model: str | None = None,
+        tool_name: str = "ask_agy_start",
+    ) -> str:
+        eff_mode = mode or self.config.default_mode
+        cwd = self.validate_request(prompt, folder, model, eff_mode, conversation_id)
+        self._prune_jobs()
+
+        job_id = uuid.uuid4().hex[:12]
+        turn_id = uuid.uuid4().hex[:12]
+        job = JobRecord(
+            job_id=job_id,
+            turn_id=turn_id,
+            folder=str(cwd),
+            model=model or self.config.default_model,
+            mode=eff_mode,
+            prompt_preview=prompt.strip().replace("\n", " ")[:100],
+            started_monotonic=time.monotonic(),
+            started_wall=time.time(),
+        )
+
+        def _worker() -> str:
+            try:
+                res = self.ask_sync(
+                    prompt=prompt,
+                    folder=str(cwd),
+                    model=model,
+                    mode=eff_mode,
+                    timeout_s=timeout_s,
+                    conversation_id=conversation_id,
+                    caller_model=caller_model,
+                    tool_name=tool_name,
+                    job=job,
+                )
+                job.status = "DONE"
+                return res
+            except Exception:
+                job.status = "CANCELLED" if job.cancelled else "ERROR"
+                raise
+
+        job.future = self._executor.submit(_worker)
+        with self._jobs_lock:
+            self._jobs[job_id] = job
+        log.info("started async job=%s folder=%s mode=%s", job_id, cwd, eff_mode)
+        return job_id
+
+    def get_job_result(self, job_id: str, wait_s: int = 40) -> tuple[str, str]:
+        """Return (state, message). Raises BridgeError for unknown job or failed job."""
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+        if job is None or job.future is None:
+            raise BridgeError(f"Unknown job_id: {job_id!r}")
+        eff_wait = max(1, min(int(wait_s), MAX_RESULT_WAIT_S))
+        try:
+            output = job.future.result(timeout=eff_wait)
+            return "DONE", output
+        except FutureTimeout:
+            elapsed = time.monotonic() - job.started_monotonic
+            return "RUNNING", f"job_id={job_id} | status=RUNNING | {elapsed:.0f}s elapsed | call ask_agy_result again"
+        except BridgeError as e:
+            state = "CANCELLED" if job.cancelled else "ERROR"
+            raise BridgeError(f"job_id={job_id} | status={state}\n{e}") from None
+        except Exception as e:
+            log.exception("unexpected error in job %s", job_id)
+            raise BridgeError(f"job_id={job_id} | status=ERROR | unexpected: {e}") from None
+
+    def cancel_job(self, job_id: str) -> bool:
+        """Cancel a running async job and terminate its subprocess tree."""
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+        if job is None:
+            return False
+        with job.lock:
+            if job.future and job.future.done():
+                return False
+            job.cancelled = True
+            job.status = "CANCELLED"
+            proc = job.proc
+        if proc is not None:
+            kill_process_tree(proc)
+        if job.future:
+            job.future.cancel()
+        log.info("cancelled job=%s", job_id)
+        return True
+
+    def list_jobs(self) -> list[dict[str, Any]]:
+        now = time.monotonic()
+        with self._jobs_lock:
+            items = list(self._jobs.values())
+        result: list[dict[str, Any]] = []
+        for job in reversed(items):
+            done = bool(job.future and job.future.done())
+            result.append({
+                "job_id": job.job_id,
+                "turn_id": job.turn_id,
+                "status": job.status if done or job.cancelled else "RUNNING",
+                "folder": job.folder,
+                "model": job.model or "default",
+                "mode": job.mode,
+                "elapsed_s": round(now - job.started_monotonic, 1),
+                "preview": job.prompt_preview,
+            })
+        return result
+
+    def list_models(self, refresh: bool = False) -> str:
+        now = time.monotonic()
+        if not refresh and self._models_cache and (now - self._models_cache[0]) < self._models_cache_ttl_s:
+            return self._models_cache[1]
+        if not self.config.agy_path or not Path(self.config.agy_path).is_file():
+            raise BridgeError(f"Antigravity CLI (agy) not found: {self.config.agy_path!r}")
+        cwd = self.config.allowed_roots[0] if self.config.allowed_roots else Path.cwd()
+        rc, out, err = self._exec_process([self.config.agy_path, "models"], cwd, 60)
+        if rc != 0:
+            raise BridgeError(
+                f"agy models failed (exit {rc})\n"
+                f"--- stderr ---\n{truncate(err.strip(), self.config.max_err_chars, tail=True)}"
+            )
+        text = out.strip() or "(empty output)"
+        self._models_cache = (now, text)
+        return text
+
+    def cleanup_all(self) -> None:
+        with self._jobs_lock:
+            jobs = list(self._jobs.values())
+        for job in jobs:
+            with job.lock:
+                proc = job.proc
+                job.cancelled = True
+            if proc is not None:
+                kill_process_tree(proc)
+        self._executor.shutdown(wait=False, cancel_futures=True)

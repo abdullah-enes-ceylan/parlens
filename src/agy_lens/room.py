@@ -1,0 +1,540 @@
+"""3-way shared chat room manager (User + Claude + Antigravity) for agy-lens."""
+
+from __future__ import annotations
+
+import datetime as dt
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+
+from .config import IS_WINDOWS, BridgeConfig
+from .runner import ALLOWED_MODES, AgyRunner, BridgeError, kill_process_tree, popen_platform_kwargs, truncate
+
+log = logging.getLogger("agy-lens.room")
+
+MENTION_AGY_RE = re.compile(r"@(agy|antigravity|gemini)\b", re.I)
+MENTION_CLAUDE_RE = re.compile(r"@claude\b", re.I)
+MENTION_ALL_RE = re.compile(r"@(all|herkes|both|ikisi)\b", re.I)
+
+# Error notices are included in agent context, but only this many characters of them.
+SYSTEM_NOTE_CHARS = 300
+# A resumed turn that fails faster than this most likely failed to resume the session
+# itself (expired/unknown id), not the actual work; it is retried once with a fresh
+# session and the full transcript. Slower failures are not retried (would double cost).
+RESUME_RETRY_MAX_S = 60.0
+
+
+def discover_claude_path(configured: str | None = None) -> str | None:
+    """Locate Claude Code CLI (`claude`) if installed."""
+    if configured:
+        p = Path(configured).expanduser()
+        if p.is_file():
+            return str(p)
+        found = shutil.which(configured)
+        if found:
+            return found
+
+    found = shutil.which("claude")
+    if found:
+        return found
+
+    candidates: list[Path] = []
+    if IS_WINDOWS:
+        appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+        localapp = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        candidates.extend([
+            appdata / "npm" / "claude.cmd",
+            localapp / "Programs" / "claude" / "claude.exe",
+            Path.home() / ".claude" / "local" / "claude.exe",
+            Path.home() / ".local" / "bin" / "claude.exe",
+        ])
+    else:
+        candidates.extend([
+            Path.home() / ".local" / "bin" / "claude",
+            Path.home() / ".claude" / "local" / "claude",
+            Path("/usr/local/bin/claude"),
+            Path("/opt/homebrew/bin/claude"),
+        ])
+    for cand in candidates:
+        if cand.is_file():
+            return str(cand)
+    return None
+
+
+def _now_iso() -> str:
+    return dt.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def resolve_targets(text: str, explicit_target: str | None = None) -> set[str]:
+    """Determine which agents should respond ('agy', 'claude', or both)."""
+    if explicit_target in ("agy", "claude", "both", "none"):
+        if explicit_target == "none":
+            return set()
+        if explicit_target == "both":
+            return {"agy", "claude"}
+        return {explicit_target}
+
+    targets: set[str] = set()
+    if MENTION_ALL_RE.search(text):
+        return {"agy", "claude"}
+    if MENTION_AGY_RE.search(text):
+        targets.add("agy")
+    if MENTION_CLAUDE_RE.search(text):
+        targets.add("claude")
+    return targets
+
+
+class RoomManager:
+    """Manages shared 3-way rooms stored as JSONL files under <log_dir>/rooms/."""
+
+    def __init__(self, config: BridgeConfig, runner: AgyRunner) -> None:
+        self.config = config
+        self.runner = runner
+        self.rooms_dir = config.log_dir / "rooms"
+        self.rooms_dir.mkdir(parents=True, exist_ok=True)
+        self.index_path = self.rooms_dir / "index.json"
+        self.claude_path = discover_claude_path(getattr(config, "claude_path", None))
+        self._lock = threading.Lock()
+        self._cond = threading.Condition()
+        self._version = 0
+        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agy-room")
+        # room_id -> {"agy": bool, "claude": bool}
+        self._busy: dict[str, dict[str, bool]] = {}
+        # room_id -> list of active claude Popen procs
+        self._claude_procs: dict[str, list[subprocess.Popen[str]]] = {}
+        # room_id -> list of active agy job_ids
+        self._agy_jobs: dict[str, list[str]] = {}
+
+    def _notify(self) -> None:
+        with self._cond:
+            self._version += 1
+            self._cond.notify_all()
+
+    def wait_for_update(self, last_version: int, timeout: float = 0.5) -> int:
+        with self._cond:
+            if self._version == last_version:
+                self._cond.wait(timeout=timeout)
+            return self._version
+
+    def _load_index(self) -> dict[str, dict[str, Any]]:
+        if not self.index_path.is_file():
+            return {}
+        try:
+            data = json.loads(self.index_path.read_text(encoding="utf-8"))
+            return data if isinstance(data, dict) else {}
+        except (OSError, json.JSONDecodeError):
+            return {}
+
+    def _save_index(self, data: dict[str, dict[str, Any]]) -> None:
+        self.index_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+
+    def _room_file(self, room_id: str) -> Path:
+        if not re.fullmatch(r"[A-Za-z0-9_-]{4,40}", room_id):
+            raise BridgeError(f"Invalid room_id: {room_id!r}")
+        return self.rooms_dir / f"{room_id}.jsonl"
+
+    def capabilities(self) -> dict[str, Any]:
+        return {
+            "agy_cli": bool(self.config.agy_path and Path(self.config.agy_path).is_file()),
+            "claude_cli": bool(self.claude_path),
+            "claude_mode": "cli" if self.claude_path else "mcp",
+            "allowed_roots": [str(r) for r in self.config.allowed_roots],
+        }
+
+    def list_rooms(self) -> list[dict[str, Any]]:
+        with self._lock:
+            index = self._load_index()
+        rooms = list(index.values())
+        for r in rooms:
+            rid = r["room_id"]
+            r["busy"] = dict(self._busy.get(rid, {"agy": False, "claude": False}))
+        rooms.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
+        return rooms
+
+    def create_room(
+        self,
+        name: str,
+        folder: str,
+        mode: str = "plan",
+        agy_model: str | None = None,
+        claude_model: str | None = None,
+    ) -> dict[str, Any]:
+        cwd = self.runner.check_folder(folder)
+        if mode not in ALLOWED_MODES:
+            raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}")
+        clean_name = (name or cwd.name).strip()[:80] or cwd.name
+        room_id = uuid.uuid4().hex[:10]
+        now = _now_iso()
+        meta: dict[str, Any] = {
+            "room_id": room_id,
+            "name": clean_name,
+            "folder": str(cwd),
+            "mode": mode,
+            "agy_model": agy_model or self.config.default_model,
+            "claude_model": claude_model or self.config.caller_model,
+            "agy_conversation_id": None,
+            "claude_session_id": None,
+            "created_at": now,
+            "updated_at": now,
+            "message_count": 0,
+        }
+        with self._lock:
+            index = self._load_index()
+            index[room_id] = meta
+            self._save_index(index)
+            self._room_file(room_id).touch(exist_ok=True)
+        self._notify()
+        return meta
+
+    def get_room(self, room_id: str) -> dict[str, Any]:
+        with self._lock:
+            index = self._load_index()
+            meta = index.get(room_id)
+        if not meta:
+            raise BridgeError(f"Room not found: {room_id!r}")
+        meta = dict(meta)
+        meta["busy"] = dict(self._busy.get(room_id, {"agy": False, "claude": False}))
+        return meta
+
+    def get_messages(self, room_id: str, since_seq: int = 0) -> list[dict[str, Any]]:
+        path = self._room_file(room_id)
+        if not path.is_file():
+            return []
+        msgs: list[dict[str, Any]] = []
+        with path.open("r", encoding="utf-8", errors="replace") as f:
+            for idx, raw in enumerate(f, start=1):
+                if idx <= since_seq:
+                    continue
+                raw = raw.strip()
+                if not raw:
+                    continue
+                try:
+                    obj = json.loads(raw)
+                    if isinstance(obj, dict):
+                        obj["_seq"] = idx
+                        msgs.append(obj)
+                except json.JSONDecodeError:
+                    continue
+        return msgs
+
+    def _append_message(self, room_id: str, msg: dict[str, Any]) -> dict[str, Any]:
+        path = self._room_file(room_id)
+        rec = dict(msg)
+        rec.setdefault("ts", _now_iso())
+        rec.setdefault("id", uuid.uuid4().hex[:10])
+        with self._lock:
+            with path.open("a", encoding="utf-8") as f:
+                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+                f.flush()
+            index = self._load_index()
+            if room_id in index:
+                index[room_id]["updated_at"] = rec["ts"]
+                index[room_id]["message_count"] = int(index[room_id].get("message_count", 0)) + 1
+                self._save_index(index)
+        self._notify()
+        return rec
+
+    def _update_room_meta(self, room_id: str, **updates: Any) -> None:
+        with self._lock:
+            index = self._load_index()
+            if room_id in index:
+                index[room_id].update(updates)
+                self._save_index(index)
+
+    def _set_busy(self, room_id: str, agent: str, value: bool) -> None:
+        with self._lock:
+            slot = self._busy.setdefault(room_id, {"agy": False, "claude": False})
+            slot[agent] = value
+        self._notify()
+
+    def _build_room_context(
+        self,
+        room_id: str,
+        for_agent: str,
+        own_sender: str,
+        since_seq: int = 0,
+        limit: int = 14,
+    ) -> tuple[str, int]:
+        """Build the prompt for an agent turn and return (prompt, last_seq_included).
+
+        When since_seq > 0 the agent is resuming its own session and already remembers
+        everything up to its previous turn, so only newer messages from the *other*
+        participants are sent (delta mode). This avoids re-sending the whole transcript
+        on every turn, which is a significant token cost with long agent sessions.
+        """
+        all_msgs = self.get_messages(room_id)
+        last_seq = all_msgs[-1]["_seq"] if all_msgs else 0
+        # Plain system notices carry no conversational value; error notices are kept (shortened)
+        # so an agent still knows that a previous turn failed.
+        convo = [
+            m for m in all_msgs
+            if m.get("sender") != "system" or m.get("status") == "ERROR"
+        ]
+
+        if since_seq > 0:
+            msgs = [m for m in convo if m["_seq"] > since_seq and m.get("sender") != own_sender]
+            if not msgs:
+                msgs = convo[-1:]
+            lines = [
+                f"(Shared room, continued. You are {for_agent}.) "
+                "New messages since your last reply:",
+            ]
+        else:
+            msgs = convo[-limit:]
+            lines = [
+                "You are participating in a shared 3-way engineering room (User + Claude + Antigravity).",
+                f"You are replying as {for_agent}. Be concise, collaborative, and build on what others already said.",
+                "",
+                "Recent room transcript:",
+            ]
+        for m in msgs:
+            sender = str(m.get("sender", "user")).upper()
+            limit_chars = SYSTEM_NOTE_CHARS if m.get("sender") == "system" else 2500
+            text = truncate(str(m.get("text") or ""), limit_chars)
+            lines.append(f"[{sender}]: {text}")
+        return "\n".join(lines), last_seq
+
+    def post_user_message(
+        self,
+        room_id: str,
+        text: str,
+        target: str | None = None,
+    ) -> dict[str, Any]:
+        if not text or not text.strip():
+            raise BridgeError("Message cannot be empty.")
+        meta = self.get_room(room_id)
+        targets = resolve_targets(text, explicit_target=target)
+        rec = self._append_message(room_id, {
+            "sender": "user",
+            "text": text.strip(),
+            "targets": sorted(targets),
+        })
+
+        if "agy" in targets:
+            self._executor.submit(self._run_agy_turn, room_id, meta)
+        if "claude" in targets:
+            if self.claude_path:
+                self._executor.submit(self._run_claude_cli_turn, room_id, meta)
+            else:
+                self._append_message(room_id, {
+                    "sender": "system",
+                    "text": (
+                        f"Waiting for Claude via MCP (`claude` CLI not installed). "
+                        f"Ask Claude Desktop to call `room_read(room_id='{room_id}')` and `room_post(...)`."
+                    ),
+                })
+        return rec
+
+    def post_agent_message_from_mcp(
+        self,
+        room_id: str,
+        text: str,
+        sender: str = "claude",
+        model: str | None = None,
+        trigger_agy: bool = False,
+    ) -> dict[str, Any]:
+        if not text or not text.strip():
+            raise BridgeError("Message cannot be empty.")
+        meta = self.get_room(room_id)
+        rec = self._append_message(room_id, {
+            "sender": sender if sender in ("claude", "antigravity", "user") else "claude",
+            "model": model or meta.get("claude_model"),
+            "text": text.strip(),
+        })
+        if trigger_agy:
+            self._executor.submit(self._run_agy_turn, room_id, meta)
+        return rec
+
+    def _run_agy_turn(self, room_id: str, meta: dict[str, Any]) -> None:
+        self._set_busy(room_id, "agy", True)
+        # Re-read meta: a previous turn may have stored a new conversation_id / last_seq.
+        meta = self.get_room(room_id)
+        conv_id = meta.get("agy_conversation_id")
+        since = int(meta.get("agy_last_seq") or 0) if conv_id else 0
+        started = time.monotonic()
+
+        def _attempt(conv: str | None, since_seq: int) -> tuple[str, int]:
+            prompt, included_seq = self._build_room_context(
+                room_id, for_agent="Antigravity", own_sender="antigravity", since_seq=since_seq
+            )
+            job_id = self.runner.start_job(
+                prompt=prompt,
+                folder=meta["folder"],
+                model=meta.get("agy_model"),
+                mode=meta.get("mode", "plan"),
+                conversation_id=conv,
+                tool_name="room_agy",
+            )
+            with self._lock:
+                self._agy_jobs.setdefault(room_id, []).append(job_id)
+            try:
+                # Wait for completion in 30s slices
+                while True:
+                    state, out = self.runner.get_job_result(job_id, wait_s=30)
+                    if state != "RUNNING":
+                        return out, included_seq
+            finally:
+                with self._lock:
+                    ids = self._agy_jobs.get(room_id, [])
+                    if job_id in ids:
+                        ids.remove(job_id)
+
+        try:
+            try:
+                output, last_seq = _attempt(conv_id, since)
+            except BridgeError as first_err:
+                quick = (time.monotonic() - started) < RESUME_RETRY_MAX_S
+                if not conv_id or not quick or "status=CANCELLED" in str(first_err):
+                    raise
+                # Resume failed: drop the stale session and retry once with the full transcript.
+                log.warning("room %s: agy resume failed, retrying with fresh session: %s", room_id, first_err)
+                self._update_room_meta(room_id, agy_conversation_id=None, agy_last_seq=0)
+                output, last_seq = _attempt(None, 0)
+
+            elapsed = round(time.monotonic() - started, 1)
+            # Extract clean response body and conversation_id
+            conv_m = re.search(r"conversation_id=([0-9a-fA-F-]{36})", output)
+            if conv_m:
+                self._update_room_meta(
+                    room_id, agy_conversation_id=conv_m.group(1), agy_last_seq=last_seq
+                )
+            marker = "<<< Antigravity response:\n"
+            clean = output.split(marker, 1)[1].strip() if marker in output else output.strip()
+            self._append_message(room_id, {
+                "sender": "antigravity",
+                "model": meta.get("agy_model") or "default",
+                "elapsed_s": elapsed,
+                "text": clean,
+            })
+        except Exception as e:
+            elapsed = round(time.monotonic() - started, 1)
+            self._append_message(room_id, {
+                "sender": "system",
+                "status": "ERROR",
+                "elapsed_s": elapsed,
+                "text": f"Antigravity error: {e}",
+            })
+        finally:
+            self._set_busy(room_id, "agy", False)
+
+    def _run_claude_cli_turn(self, room_id: str, meta: dict[str, Any]) -> None:
+        assert self.claude_path is not None
+        self._set_busy(room_id, "claude", True)
+        meta = self.get_room(room_id)
+        session_id = meta.get("claude_session_id")
+        since = int(meta.get("claude_last_seq") or 0) if session_id else 0
+        started = time.monotonic()
+
+        def _attempt(session: str | None, since_seq: int) -> tuple[str, int]:
+            assert self.claude_path is not None
+            prompt, included_seq = self._build_room_context(
+                room_id, for_agent="Claude", own_sender="claude", since_seq=since_seq
+            )
+            cmd = [self.claude_path, "-p", prompt, "--output-format", "json"]
+            if meta.get("claude_model"):
+                cmd += ["--model", str(meta["claude_model"])]
+            if session:
+                cmd += ["--resume", str(session)]
+            if getattr(self.config, "room_claude_strict_mcp", False):
+                # Skip loading the user's MCP servers for room turns (faster, fewer tokens).
+                cmd += ["--strict-mcp-config"]
+            proc = subprocess.Popen(
+                cmd,
+                cwd=meta["folder"],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                **popen_platform_kwargs(),
+            )
+            with self._lock:
+                self._claude_procs.setdefault(room_id, []).append(proc)
+            try:
+                try:
+                    out, err = proc.communicate(timeout=300)
+                except subprocess.TimeoutExpired:
+                    kill_process_tree(proc)
+                    raise BridgeError("claude did not finish within 300s") from None
+            finally:
+                with self._lock:
+                    lst = self._claude_procs.get(room_id, [])
+                    # cancel_room() pops the list, so a missing proc means the user cancelled.
+                    was_cancelled = proc not in lst
+                    if not was_cancelled:
+                        lst.remove(proc)
+            if was_cancelled:
+                raise BridgeError("status=CANCELLED: Claude turn cancelled by user.")
+            if proc.returncode != 0:
+                raise BridgeError(f"claude exited {proc.returncode}: {truncate(err.strip(), 1500)}")
+            return out, included_seq
+
+        try:
+            try:
+                stdout, last_seq = _attempt(session_id, since)
+            except BridgeError as first_err:
+                quick = (time.monotonic() - started) < RESUME_RETRY_MAX_S
+                if not session_id or not quick or "status=CANCELLED" in str(first_err):
+                    raise
+                # Resume failed: drop the stale session and retry once with the full transcript.
+                log.warning("room %s: claude resume failed, retrying with fresh session: %s", room_id, first_err)
+                self._update_room_meta(room_id, claude_session_id=None, claude_last_seq=0)
+                stdout, last_seq = _attempt(None, 0)
+            elapsed = round(time.monotonic() - started, 1)
+            text = stdout.strip()
+            model_used = meta.get("claude_model")
+            try:
+                data = json.loads(text)
+                if isinstance(data, dict):
+                    text = str(data.get("result") or data.get("response") or text).strip()
+                    if data.get("session_id"):
+                        self._update_room_meta(
+                            room_id,
+                            claude_session_id=str(data["session_id"]),
+                            claude_last_seq=last_seq,
+                        )
+            except ValueError:
+                pass
+            self._append_message(room_id, {
+                "sender": "claude",
+                "model": model_used or "claude-cli",
+                "elapsed_s": elapsed,
+                "text": text or "(empty output)",
+            })
+        except Exception as e:
+            elapsed = round(time.monotonic() - started, 1)
+            self._append_message(room_id, {
+                "sender": "system",
+                "status": "ERROR",
+                "elapsed_s": elapsed,
+                "text": f"Claude CLI error: {e}",
+            })
+        finally:
+            self._set_busy(room_id, "claude", False)
+
+    def cancel_room(self, room_id: str) -> None:
+        with self._lock:
+            agy_ids = list(self._agy_jobs.pop(room_id, []))
+            c_procs = list(self._claude_procs.pop(room_id, []))
+        for jid in agy_ids:
+            self.runner.cancel_job(jid)
+        for proc in c_procs:
+            kill_process_tree(proc)
+
+    def cleanup_all(self) -> None:
+        with self._lock:
+            room_ids = list(set(self._agy_jobs.keys()) | set(self._claude_procs.keys()))
+        for rid in room_ids:
+            self.cancel_room(rid)
+        self._executor.shutdown(wait=False, cancel_futures=True)

@@ -1,0 +1,429 @@
+"""agy-lens MCP server exposing Antigravity CLI (agy) and optional npm tools."""
+
+from __future__ import annotations
+
+import atexit
+import logging
+import signal
+import sys
+from typing import Any
+
+from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver.exceptions import ToolError
+
+from . import __version__
+from .config import BridgeConfig, load_config
+from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
+from .room import RoomManager
+from .runner import AgyRunner, BridgeError
+from .viewer import ViewerStore, start_viewer_in_background
+
+log = logging.getLogger("agy-lens")
+
+
+def _configure_logging() -> None:
+    # stdout belongs exclusively to the MCP stdio protocol; logs go to stderr only.
+    root = logging.getLogger()
+    if not root.handlers:
+        logging.basicConfig(
+            stream=sys.stderr,
+            level=logging.INFO,
+            format="%(asctime)s agy-lens %(levelname)s %(message)s",
+        )
+
+
+def create_server(
+    config: BridgeConfig | None = None,
+) -> tuple[MCPServer, AgyRunner, NpmManager, ViewerStore, BridgeConfig, RoomManager]:
+    """Construct and wire the MCPServer, AgyRunner, NpmManager, ViewerStore, and RoomManager."""
+    cfg = config or load_config()
+    store = ViewerStore(cfg.log_dir)
+
+    def _safe_log_event(event: dict[str, Any]) -> None:
+        try:
+            store.append_event(event)
+        except Exception as e:
+            log.warning("failed to record chat event: %s", e)
+
+    runner = AgyRunner(cfg, on_event=_safe_log_event)
+    npm_mgr = NpmManager(cfg, runner.check_folder)
+    room_mgr = RoomManager(cfg, runner)
+
+    mcp = MCPServer(
+        "agy-lens",
+        version=__version__,
+        instructions=(
+            "Cross-platform bridge to Google Antigravity CLI (agy). "
+            "Use ask_agy (or ask_agy_start + ask_agy_result for long tasks) to delegate work, "
+            "analyze_files / deep_search to offload heavy context, and adversarial_review for "
+            "independent second opinions. All operations are restricted to allowed_roots."
+        ),
+    )
+
+    def _wrap(fn: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return fn(*args, **kwargs)
+        except BridgeError as e:
+            raise ToolError(str(e)) from None
+
+    # --- Core Antigravity tools ---------------------------------------------
+
+    @mcp.tool()
+    def ask_agy(
+        prompt: str,
+        folder: str,
+        model: str | None = None,
+        mode: str = cfg.default_mode,
+        timeout_s: int = cfg.default_timeout_s,
+        conversation_id: str | None = None,
+        caller_model: str | None = None,
+    ) -> str:
+        """Send a task to Antigravity CLI (agy) and wait for the response.
+
+        For long tasks (>45s) on clients with short MCP timeouts, use ask_agy_start + ask_agy_result.
+
+        Args:
+            prompt: Task or question for Antigravity.
+            folder: Project directory inside allowed_roots.
+            model: Optional target Antigravity model name (see agy_models).
+            mode: 'plan' (read-only, default), 'accept-edits' (can edit files), or 'auto'.
+            timeout_s: Timeout in seconds (10-1800).
+            conversation_id: Optional UUID from a previous response to continue the same session.
+                Antigravity already remembers that session, so send only the new request; do not repeat earlier context.
+            caller_model: Optional name of the calling model (e.g. 'claude-opus-4-6') shown in the live viewer.
+        """
+        return _wrap(
+            runner.ask_sync,
+            prompt=prompt,
+            folder=folder,
+            model=model,
+            mode=mode,
+            timeout_s=timeout_s,
+            conversation_id=conversation_id,
+            caller_model=caller_model,
+            tool_name="ask_agy",
+        )
+
+    @mcp.tool()
+    def ask_agy_start(
+        prompt: str,
+        folder: str,
+        model: str | None = None,
+        mode: str = cfg.default_mode,
+        timeout_s: int = cfg.default_timeout_s,
+        conversation_id: str | None = None,
+        caller_model: str | None = None,
+    ) -> str:
+        """Start an Antigravity task in the background and immediately return a job_id.
+
+        Poll with ask_agy_result(job_id) or cancel with ask_agy_cancel(job_id).
+        When passing conversation_id, send only the new request; Antigravity already has the earlier context.
+        """
+        job_id = _wrap(
+            runner.start_job,
+            prompt=prompt,
+            folder=folder,
+            model=model,
+            mode=mode,
+            timeout_s=timeout_s,
+            conversation_id=conversation_id,
+            caller_model=caller_model,
+            tool_name="ask_agy_start",
+        )
+        return f"job_id={job_id} | status=RUNNING | poll with ask_agy_result or cancel with ask_agy_cancel"
+
+    @mcp.tool()
+    def ask_agy_result(job_id: str, wait_s: int = 40) -> str:
+        """Fetch the result of a background job started with ask_agy_start.
+
+        Waits up to wait_s (1-45s). Returns status=RUNNING if still working, or the full response when DONE.
+        """
+        state, output = _wrap(runner.get_job_result, job_id, wait_s)
+        if state == "RUNNING":
+            return output
+        return f"job_id={job_id} | status=DONE\n{output}"
+
+    @mcp.tool()
+    def ask_agy_cancel(job_id: str) -> str:
+        """Cancel a running background job and terminate its subprocess tree."""
+        ok = runner.cancel_job(job_id)
+        if not ok:
+            return f"job_id={job_id} | not running or unknown."
+        return f"job_id={job_id} | status=CANCELLED"
+
+    @mcp.tool()
+    def ask_agy_list() -> str:
+        """List active and recent background Antigravity jobs."""
+        jobs = runner.list_jobs()
+        if not jobs:
+            return "No active or recent jobs."
+        lines = [
+            f"{j['job_id']} | {j['status']} | {j['elapsed_s']}s | {j['mode']} | {j['model']} | {j['folder']} | {j['preview']}"
+            for j in jobs
+        ]
+        return "\n".join(lines)
+
+    @mcp.tool()
+    def agy_models(refresh: bool = False) -> str:
+        """List available Antigravity models (cached; pass refresh=True to re-query)."""
+        return _wrap(runner.list_models, refresh=refresh)
+
+    # --- Purpose-built delegation tools (read-only plan mode by default) ----
+
+    @mcp.tool()
+    def analyze_files(
+        folder: str,
+        question: str,
+        paths: list[str] | None = None,
+        model: str | None = None,
+        timeout_s: int = 300,
+        caller_model: str | None = None,
+    ) -> str:
+        """Offload large file, log, or codebase analysis to Antigravity (read-only plan mode) to save context tokens.
+
+        Args:
+            folder: Project directory inside allowed_roots.
+            question: What to analyze, summarize, or extract.
+            paths: Optional list of relative file/directory paths to focus on.
+            model: Optional model override.
+            timeout_s: Timeout in seconds (default 300).
+        """
+        scope = ""
+        if paths:
+            cleaned = "\n".join(f"- {p}" for p in paths[:50])
+            scope = f"Focus specifically on these paths:\n{cleaned}\n\n"
+        prompt = (
+            "You are performing a read-only codebase/file analysis for another AI coding assistant. "
+            "Be concise, structured, and cite exact file paths and line numbers where helpful.\n\n"
+            f"{scope}Question:\n{question}"
+        )
+        return _wrap(
+            runner.ask_sync,
+            prompt=prompt,
+            folder=folder,
+            model=model,
+            mode="plan",
+            timeout_s=timeout_s,
+            conversation_id=None,
+            caller_model=caller_model,
+            tool_name="analyze_files",
+        )
+
+    @mcp.tool()
+    def adversarial_review(
+        folder: str,
+        focus: str,
+        target: str | None = None,
+        model: str | None = None,
+        timeout_s: int = 300,
+        caller_model: str | None = None,
+    ) -> str:
+        """Request an independent, critical second-opinion review of code, a diff, or a design plan (read-only).
+
+        Args:
+            folder: Project directory inside allowed_roots.
+            focus: What to critique (e.g., security, edge cases, race conditions, architecture).
+            target: Optional file path, branch/diff description, or inline plan snippet.
+            model: Optional model override.
+            timeout_s: Timeout in seconds (default 300).
+        """
+        target_block = f"Target / context:\n{target}\n\n" if target else ""
+        prompt = (
+            "Perform an adversarial, independent technical review (read-only). "
+            "Prioritize real bugs, security risks, edge cases, race conditions, and architectural flaws. "
+            "Group findings by severity (Critical / High / Medium / Low) with concrete fixes.\n\n"
+            f"{target_block}Review focus:\n{focus}"
+        )
+        return _wrap(
+            runner.ask_sync,
+            prompt=prompt,
+            folder=folder,
+            model=model,
+            mode="plan",
+            timeout_s=timeout_s,
+            conversation_id=None,
+            caller_model=caller_model,
+            tool_name="adversarial_review",
+        )
+
+    @mcp.tool()
+    def deep_search(
+        folder: str,
+        query: str,
+        model: str | None = None,
+        timeout_s: int = 300,
+        caller_model: str | None = None,
+    ) -> str:
+        """Delegate broad repository search, call-graph tracing, or git history archaeology to Antigravity (read-only).
+
+        Args:
+            folder: Project directory inside allowed_roots.
+            query: What to trace or investigate across the repository or git history.
+            model: Optional model override.
+            timeout_s: Timeout in seconds (default 300).
+        """
+        prompt = (
+            "Perform a thorough read-only search and investigation across this repository "
+            "(including git history/diff/blame if relevant). Return a concise, evidence-backed summary "
+            "with exact file paths, symbols, and commits.\n\n"
+            f"Investigation query:\n{query}"
+        )
+        return _wrap(
+            runner.ask_sync,
+            prompt=prompt,
+            folder=folder,
+            model=model,
+            mode="plan",
+            timeout_s=timeout_s,
+            conversation_id=None,
+            caller_model=caller_model,
+            tool_name="deep_search",
+        )
+
+    # --- Session history & analytics tools ----------------------------------
+
+    @mcp.tool()
+    def agy_conversations(folder: str | None = None, limit: int = 15) -> str:
+        """List recent Antigravity conversation sessions so you can resume one with conversation_id."""
+        eff_limit = max(1, min(int(limit), 50))
+        convs = store.list_conversations(folder_filter=folder, limit=eff_limit)
+        if not convs:
+            return "No recorded conversations found."
+        lines = [
+            f"{c['conversation_id']} | {c['folder']} | {c['count']} msgs | {c['last_ts']} | {c['preview']}"
+            for c in convs
+        ]
+        return "\n".join(lines)
+
+    @mcp.tool()
+    def agy_stats() -> str:
+        """Return aggregated token usage, cache hit rate, latency, and error statistics from bridge logs."""
+        s = store.compute_stats()
+        lines = [
+            f"Requests: {s['requests']} | Responses: {s['responses']} | Errors: {s['errors']} | Cancelled: {s['cancelled']}",
+            f"Total tokens: {s['total_tokens']:,} | Cache tokens: {s['cache_tokens']:,} ({s['cache_hit_pct']}%)",
+            f"Average latency: {s['avg_elapsed_s']}s | Sessions: {s['sessions']}",
+        ]
+        if s["by_model"]:
+            lines.append("By model:")
+            for m, info in s["by_model"].items():
+                lines.append(f"  - {m}: {info['count']} calls, {info['tokens']:,} tokens, avg {info['avg_s']}s")
+        return "\n".join(lines)
+
+    # --- Shared 3-Way Room tools (User + Claude + Antigravity) --------------
+
+    @mcp.tool()
+    def room_list() -> str:
+        """List shared 3-way chat rooms (User + Claude + Antigravity)."""
+        rooms = room_mgr.list_rooms()
+        if not rooms:
+            return "No rooms created yet. Create one from the agy-lens web UI (Group Room tab)."
+        lines = [
+            f"{r['room_id']} | {r['name']} | {r['folder']} | {r.get('message_count', 0)} msgs | updated={r.get('updated_at', '')}"
+            for r in rooms
+        ]
+        return "\n".join(lines)
+
+    @mcp.tool()
+    def room_read(room_id: str, since_seq: int = 0) -> str:
+        """Read messages from a shared 3-way room (optionally only messages after since_seq)."""
+        meta = _wrap(room_mgr.get_room, room_id)
+        msgs = _wrap(room_mgr.get_messages, room_id, since_seq)
+        header = f"[room={meta['room_id']} | name={meta['name']} | folder={meta['folder']} | mode={meta['mode']}]"
+        if not msgs:
+            return f"{header}\n(no new messages)"
+        lines = [header]
+        for m in msgs:
+            lines.append(f"\n#{m['_seq']} [{m.get('sender', 'user').upper()} | {m.get('ts', '')}]\n{m.get('text', '')}")
+        return "\n".join(lines)
+
+    @mcp.tool()
+    def room_post(
+        room_id: str,
+        text: str,
+        caller_model: str | None = None,
+        trigger_agy: bool = False,
+    ) -> str:
+        """Post Claude's reply into a shared 3-way room.
+
+        Args:
+            room_id: Target room ID from room_list.
+            text: Message content to post as Claude.
+            caller_model: Optional calling model label (e.g. 'claude-opus-4-6').
+            trigger_agy: Set True to also prompt Antigravity to respond in the room.
+        """
+        rec = _wrap(
+            room_mgr.post_agent_message_from_mcp,
+            room_id=room_id,
+            text=text,
+            sender="claude",
+            model=caller_model,
+            trigger_agy=trigger_agy,
+        )
+        note = " | Antigravity triggered" if trigger_agy else ""
+        return f"Posted to room={room_id} (id={rec['id']}{note})"
+
+    # --- Optional allowlisted npm tools -------------------------------------
+
+    if cfg.enable_npm_tools:
+
+        @mcp.tool()
+        def npm_run(folder: str, task: str) -> str:
+            """Run an allowlisted npm task inside an allowed project folder.
+
+            task: 'install' | 'ci' | 'build' | 'test' | 'lint' (sync)
+                  'dev' | 'preview' (background; inspect with npm_log, stop with npm_stop)
+            """
+            return _wrap(npm_mgr.run, folder, task)
+
+        @mcp.tool()
+        def npm_log(folder: str, task: str, lines: int = NPM_LOG_TAIL_DEFAULT) -> str:
+            """Return the tail of an npm task log file (including background dev/preview servers)."""
+            return _wrap(npm_mgr.log, folder, task, lines)
+
+        @mcp.tool()
+        def npm_stop(folder: str, task: str) -> str:
+            """Stop a background npm task (dev/preview) along with its entire process tree."""
+            return _wrap(npm_mgr.stop, folder, task)
+
+        @mcp.tool()
+        def npm_status() -> str:
+            """List background npm processes managed by the bridge."""
+            return npm_mgr.status()
+
+    return mcp, runner, npm_mgr, store, cfg, room_mgr
+
+
+def run_mcp_server(config: BridgeConfig | None = None) -> None:
+    """Start the live viewer (if enabled) and run the MCP server over stdio."""
+    _configure_logging()
+    mcp, runner, npm_mgr, store, cfg, room_mgr = create_server(config)
+
+    if not cfg.allowed_roots:
+        raise SystemExit("No valid allowed_roots exist. Run `agy-lens init` or edit config.json.")
+
+    def _cleanup(*_args: Any) -> None:
+        room_mgr.cleanup_all()
+        runner.cleanup_all()
+        npm_mgr.cleanup_all()
+
+    atexit.register(_cleanup)
+    for sig_name in ("SIGTERM", "SIGINT"):
+        sig = getattr(signal, sig_name, None)
+        if sig is not None:
+            try:
+                signal.signal(sig, lambda *_a: (_cleanup(), sys.exit(0)))
+            except (OSError, ValueError):
+                pass
+
+    if cfg.viewer_enabled:
+        start_viewer_in_background(
+            store=store,
+            host=cfg.viewer_host,
+            port=cfg.viewer_port,
+            runner=runner,
+            npm_mgr=npm_mgr,
+            room_mgr=room_mgr,
+        )
+
+    mcp.run(transport="stdio")
