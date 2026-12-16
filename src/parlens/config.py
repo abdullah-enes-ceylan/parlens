@@ -128,9 +128,12 @@ class BridgeConfig:
         default_factory=lambda: ["argon", "orchestrator-g1-pro"]
     )
     quota_cooldown_s: int = 300
-    default_timeout_s: int = 1800
+    # 0 = no total time limit; the inactivity watchdog below decides when agy is stuck.
+    default_timeout_s: int = 0
     min_timeout_s: int = 10
-    max_timeout_s: int = 1800
+    max_timeout_s: int = 86_400
+    # Stop agy only after this many seconds without any output (life signal). 0 disables.
+    watchdog_idle_s: int = 1200
     max_output_chars: int = 50_000
     max_err_chars: int = 4_000
     enable_npm_tools: bool = True
@@ -238,7 +241,8 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         fallback_models=fallback_models,
         blocked_model_patterns=blocked,
         quota_cooldown_s=int(raw.get("quota_cooldown_s", 300)),
-        default_timeout_s=int(raw.get("default_timeout_s", 1800)),
+        default_timeout_s=int(env("DEFAULT_TIMEOUT_S") or raw.get("default_timeout_s", 0)),
+        watchdog_idle_s=int(env("WATCHDOG_IDLE_S") or raw.get("watchdog_idle_s", 1200)),
         max_output_chars=int(raw.get("max_output_chars", 50_000)),
         max_err_chars=int(raw.get("max_err_chars", 4_000)),
         enable_npm_tools=_parse_bool(

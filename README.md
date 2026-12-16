@@ -141,7 +141,8 @@ Copy [`config.example.json`](config.example.json) to `config.json` (in the proje
   "fallback_models": [],
   "blocked_model_patterns": ["argon", "orchestrator-g1-pro"],
   "quota_cooldown_s": 300,
-  "default_timeout_s": 1800,
+  "default_timeout_s": 0,
+  "watchdog_idle_s": 1200,
   "max_output_chars": 50000,
   "enable_npm_tools": true,
   "viewer_enabled": true,
@@ -152,6 +153,8 @@ Copy [`config.example.json`](config.example.json) to `config.json` (in the proje
   "log_dir": null
 }
 ```
+
+`watchdog_idle_s` / `default_timeout_s`: there is no total time limit by default (`default_timeout_s: 0`). agy runs with streaming output, and every event it emits (a step started, a file read, text written) is a life signal; only when agy stays silent for `watchdog_idle_s` seconds (default 1200 = 20 minutes, so long thinking is not cut off) is it considered stuck and stopped, keeping any partial response. Set `default_timeout_s` (or pass `timeout_s`) only if you also want a hard cap. The live viewer shows each running call's current step and time since its last signal.
 
 `allow_agy_slash_commands`: `false` by default. In print mode agy runs a prompt that starts with `/` as its own command (e.g. `/model`, `/config`) instead of sending it to the model, so Parlens prefixes such prompts with a short line of text and agy treats them as a normal request. (agy's `--disable-slash-commands` is deliberately not used: it also disables `--mode plan`.) Set it to `true` only if you want Claude to run agy slash commands through the bridge.
 

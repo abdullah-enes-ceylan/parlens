@@ -87,7 +87,8 @@ def create_server(
             folder: Project directory inside allowed_roots.
             model: Optional target Antigravity model name (see agy_models).
             mode: 'plan' (read-only, default), 'accept-edits' (can edit files), or 'auto'.
-            timeout_s: Timeout in seconds (10-1800).
+            timeout_s: Optional hard time limit in seconds. Omit it: by default there is no total limit and
+                agy is only stopped after watchdog_idle_s (20 min) without any progress.
             conversation_id: Optional UUID from a previous response to continue the same session.
                 Antigravity already remembers that session, so send only the new request; do not repeat earlier context.
             caller_model: Optional name of the calling model (e.g. 'claude-opus-4-6') shown in the live viewer.
@@ -176,7 +177,7 @@ def create_server(
         question: str,
         paths: list[str] | None = None,
         model: str | None = None,
-        timeout_s: int = 300,
+        timeout_s: int | None = None,
         caller_model: str | None = None,
     ) -> str:
         """Offload large file, log, or codebase analysis to Antigravity (read-only plan mode) to save context tokens.
@@ -186,7 +187,7 @@ def create_server(
             question: What to analyze, summarize, or extract.
             paths: Optional list of relative file/directory paths to focus on.
             model: Optional model override.
-            timeout_s: Timeout in seconds (default 300).
+            timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
         """
         scope = ""
         if paths:
@@ -215,7 +216,7 @@ def create_server(
         focus: str,
         target: str | None = None,
         model: str | None = None,
-        timeout_s: int = 300,
+        timeout_s: int | None = None,
         caller_model: str | None = None,
     ) -> str:
         """Request an independent, critical second-opinion review of code, a diff, or a design plan (read-only).
@@ -225,7 +226,7 @@ def create_server(
             focus: What to critique (e.g., security, edge cases, race conditions, architecture).
             target: Optional file path, branch/diff description, or inline plan snippet.
             model: Optional model override.
-            timeout_s: Timeout in seconds (default 300).
+            timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
         """
         target_block = f"Target / context:\n{target}\n\n" if target else ""
         prompt = (
@@ -251,7 +252,7 @@ def create_server(
         folder: str,
         query: str,
         model: str | None = None,
-        timeout_s: int = 300,
+        timeout_s: int | None = None,
         caller_model: str | None = None,
     ) -> str:
         """Delegate broad repository search, call-graph tracing, or git history archaeology to Antigravity (read-only).
@@ -260,7 +261,7 @@ def create_server(
             folder: Project directory inside allowed_roots.
             query: What to trace or investigate across the repository or git history.
             model: Optional model override.
-            timeout_s: Timeout in seconds (default 300).
+            timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
         """
         prompt = (
             "Perform a thorough read-only search and investigation across this repository "

@@ -1155,6 +1155,11 @@ const I18N = {
     newSession: "new session",
     showMore: "Show more",
     loadingConv: "Loading conversation…",
+    lastSignal: "last signal",
+    ago: "ago",
+    stepsDone: "steps",
+    watchdogNote: "watchdog stops it after {m} min of silence",
+    noReply: "No response recorded — the process may have ended (e.g. bridge restarted).",
     totalAll: "all time",
     claudeToAgy: "Claude",
     agyToClaude: "Antigravity",
@@ -1220,6 +1225,11 @@ const I18N = {
     newSession: "yeni oturum",
     showMore: "Daha fazla göster",
     loadingConv: "Konuşma yükleniyor…",
+    lastSignal: "son sinyal",
+    ago: "önce",
+    stepsDone: "adım",
+    watchdogNote: "{m} dk sessizlikte watchdog durdurur",
+    noReply: "Yanıt kaydı yok — süreç sonlanmış olabilir (örn. köprü yeniden başlatıldı).",
     totalAll: "tüm zamanlar",
     claudeToAgy: "Claude",
     agyToClaude: "Antigravity",
@@ -1250,6 +1260,7 @@ const state = {
   autoScroll: true,
   collapsedCards: new Set(),
   runningJobsCount: 0,
+  live: { available: false, byTurn: new Map(), fetchedAt: 0 },  // /api/live snapshot
   npmLogs: [],
   selectedLog: null,
   rooms: [],
@@ -1688,6 +1699,7 @@ function render() {
     if (ev.status) badges.push(`<span class="badge ${ev.status === "SUCCESS" ? "ok" : "err"}">${escHtml(ev.status)}</span>`);
     if (typeof ev.elapsed_s === "number") badges.push(`<span class="badge">${ev.elapsed_s.toFixed(1)}s</span>`);
     if (typeof ev.tokens === "number") badges.push(`<span class="badge">${ev.tokens.toLocaleString()} tok</span>`);
+    if (typeof ev.steps === "number" && ev.steps > 0) badges.push(`<span class="badge">${ev.steps} ${t("stepsDone")}</span>`);
     if (ev.conversation_id) {
       const encConv = encodeURIComponent(ev.conversation_id);
       badges.push(`<span class="badge clickable" title="Copy conversation_id" onclick="copyText(this, '${encConv}')">${escHtml(ev.conversation_id.slice(0, 8))}</span>`);
@@ -1719,18 +1731,30 @@ function render() {
     `);
 
     if (isReq && ev.turn_id && !completedTurns.has(ev.turn_id)) {
+      const run = state.live.byTurn.get(ev.turn_id);
+      const ageS = (Date.now() - new Date(ev.ts).getTime()) / 1000;
+      if (state.live.available && !run && ageS > 15) {
+        // The bridge that owns the runner doesn't know this call: it ended without a reply.
+        parts.push(`
+          <article class="card">
+            <div class="card-body" style="color:var(--muted)">${t("noReply")}</div>
+          </article>
+        `);
+        continue;
+      }
       const cancelBtn = ev.job_id
         ? `<button class="btn sm destructive" onclick="cancelJob(this, '${escHtml(ev.job_id)}')">${t("cancelJob")}</button>`
         : "";
       parts.push(`
-        <article class="card pending" data-pending-ts="${escHtml(ev.ts)}">
+        <article class="card pending" data-pending-ts="${escHtml(ev.ts)}" data-turn="${escHtml(ev.turn_id)}">
           <div class="card-head">
             <span class="spinner"></span>
             <span class="role">${t("working")}</span>
             <span class="badge pending-elapsed">0s</span>
+            <span class="badge pending-signal" style="display:none"></span>
             <span class="card-actions">${cancelBtn}</span>
           </div>
-          <div class="card-body" style="color:var(--muted)">${t("waiting")}</div>
+          <div class="card-body pending-step" style="color:var(--muted)">${t("waiting")}</div>
         </article>
       `);
     }
@@ -1741,17 +1765,54 @@ function render() {
   if (state.autoScroll) els.contentScroll.scrollTop = els.contentScroll.scrollHeight;
 }
 
+function fmtDur(sec) {
+  sec = Math.max(0, Math.floor(sec));
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60), s = sec % 60;
+  return m < 60 ? `${m}m ${s}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
+}
+
 function updatePendingTimers() {
+  const sinceFetch = state.live.fetchedAt ? (Date.now() - state.live.fetchedAt) / 1000 : 0;
   document.querySelectorAll(".card.pending").forEach(card => {
     const t0 = new Date(card.dataset.pendingTs).getTime();
     if (!isNaN(t0)) {
-      const sec = Math.max(0, Math.floor((Date.now() - t0) / 1000));
       const el = card.querySelector(".pending-elapsed");
-      if (el) el.textContent = `${sec}s`;
+      if (el) el.textContent = fmtDur((Date.now() - t0) / 1000);
     }
+    const run = state.live.byTurn.get(card.dataset.turn);
+    const sig = card.querySelector(".pending-signal");
+    const stepEl = card.querySelector(".pending-step");
+    if (!run || !sig || !stepEl) return;
+    const idle = run.idle_s + sinceFetch;
+    const limit = run.watchdog_idle_s || 0;
+    sig.style.display = "";
+    sig.textContent = `${t("lastSignal")}: ${fmtDur(idle)} ${t("ago")}`;
+    // Amber once half of the watchdog window has passed in silence (e.g. long thinking).
+    sig.classList.toggle("err", Boolean(limit) && idle > limit / 2);
+    const note = limit ? ` · ${t("watchdogNote").replace("{m}", Math.round(limit / 60))}` : "";
+    stepEl.textContent = `${run.current || t("waiting")} · ${run.steps} ${t("stepsDone")}${note}`;
   });
 }
 setInterval(updatePendingTimers, 1000);
+
+async function pollLive() {
+  try {
+    const r = await fetch("/api/live");
+    if (!r.ok) return;
+    const data = await r.json();
+    const before = state.live.byTurn.size;
+    state.live = {
+      available: Boolean(data.available),
+      byTurn: new Map((data.runs || []).map(x => [x.turn_id, x])),
+      fetchedAt: Date.now(),
+    };
+    // A run appeared/disappeared: re-render so pending vs. "no reply" cards are right.
+    if (state.live.byTurn.size !== before) render();
+    else updatePendingTimers();
+  } catch (_) {}
+}
+setInterval(pollLive, 3000);
 
 async function pollJobs() {
   try {
@@ -2172,7 +2233,7 @@ render();
 (async () => {
   // Load the conversation list (and the newest conversation) first, then stream only
   // events newer than that snapshot — the full history is never downloaded.
-  await Promise.all([refreshConversations(), refreshGlobalStats()]);
+  await Promise.all([refreshConversations(), refreshGlobalStats(), pollLive()]);
   render();
   connectSSE();
 })();
@@ -2348,6 +2409,13 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if path == "/api/jobs":
             jobs = self.server.runner.list_jobs() if self.server.runner else []
             self._send_json(jobs)
+            return
+        if path == "/api/live":
+            # Live progress of running agy calls (current step, seconds since last life signal).
+            # Only known when the viewer runs inside the bridge process that owns the runner.
+            runner = self.server.runner
+            runs = runner.live_status() if runner and hasattr(runner, "live_status") else []
+            self._send_json({"available": bool(runner), "runs": runs})
             return
         if path == "/api/rooms":
             rm = self.server.room_mgr

@@ -19,8 +19,141 @@ if str(_SRC) not in sys.path:
 from parlens.config import BridgeConfig, load_config  # noqa: E402
 from parlens.npm_tools import extract_local_urls  # noqa: E402
 from parlens.room import RoomManager, resolve_targets  # noqa: E402
-from parlens.runner import AgyRunner, BridgeError, is_quota_error  # noqa: E402
+from parlens.runner import AgyRunner, BridgeError, WatchdogError, describe_step, is_quota_error  # noqa: E402
 from parlens.viewer import ViewerStore, start_viewer_in_background  # noqa: E402
+
+
+def _stream_lines(response: str, conv: str = "12345678-1234-1234-1234-123456789abc") -> list[str]:
+    """A realistic `agy --output-format stream-json` transcript (shapes captured from agy)."""
+    step = lambda **kw: json.dumps({"event": "step_update", "step_update": {"conversation_id": conv, **kw}})
+    return [
+        json.dumps({"event": "init", "conversation_id": conv, "init": {"cwd": ".", "tools": ["read_file"]}}) + "\n",
+        step(step_index=0, state="DONE", step_type="user_input") + "\n",
+        step(step_index=1, state="ACTIVE", step_type="tool", tool_name="read_file",
+             tool_info={"name": "read_file", "parameters": {"Path": "C:\\proj\\src\\app.py"}}) + "\n",
+        step(step_index=1, state="DONE", step_type="tool", tool_name="read_file",
+             tool_info={"name": "read_file", "parameters": {"Path": "C:\\proj\\src\\app.py"}, "output": "3 lines"}) + "\n",
+        step(step_index=2, state="ACTIVE", step_type="agent_response", text_delta=response[:5]) + "\n",
+        step(step_index=2, state="DONE", step_type="agent_response", text_delta=response[5:]) + "\n",
+        json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS", "response": response,
+                                                  "usage": {"total_tokens": 42, "cache_read_tokens": 7}}}) + "\n",
+    ]
+
+
+class TestWatchdog(unittest.TestCase):
+    """The inactivity watchdog, exercised with real child processes."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.fake_agy = self.root / "agy.exe"
+        self.fake_agy.write_text("stub", encoding="utf-8")
+        self.cfg = BridgeConfig(agy_path=str(self.fake_agy), allowed_roots=[self.root], log_dir=self.root / "logs")
+        self.runner = AgyRunner(self.cfg)
+
+    def tearDown(self) -> None:
+        self.runner.cleanup_all()
+        self.tmp.cleanup()
+
+    def _py(self, code: str) -> list[str]:
+        return [sys.executable, "-c", code]
+
+    def test_silent_process_is_stopped_by_watchdog(self) -> None:
+        started = time.monotonic()
+        with self.assertRaises(WatchdogError) as ctx:
+            self.runner._exec_stream(self._py("import time; time.sleep(60)"), self.root, None, idle_s=1)
+        self.assertLess(time.monotonic() - started, 15)
+        self.assertIn("no output for 1s", str(ctx.exception))
+
+    def test_steady_life_signals_keep_a_long_run_alive(self) -> None:
+        # Runs ~3s total, far beyond the 1s idle limit, but prints every 0.3s.
+        code = "import time,sys\nfor i in range(10):\n    print(i, flush=True); time.sleep(0.3)"
+        seen: list[str] = []
+        rc, out, _ = self.runner._exec_stream(self._py(code), self.root, None, idle_s=1, on_line=seen.append)
+        self.assertEqual(rc, 0)
+        self.assertEqual(len(seen), 10)
+        self.assertEqual(out.split(), [str(i) for i in range(10)])
+
+    def test_explicit_hard_timeout_still_applies(self) -> None:
+        code = "import time\nwhile True:\n    print('x', flush=True); time.sleep(0.2)"
+        with self.assertRaises(BridgeError) as ctx:
+            self.runner._exec_stream(self._py(code), self.root, 1, idle_s=30)
+        self.assertNotIsInstance(ctx.exception, WatchdogError)
+        self.assertIn("Timeout", str(ctx.exception))
+
+    def test_stream_json_result_live_steps_and_defaults(self) -> None:
+        events: list[dict] = []
+        runner = AgyRunner(self.cfg, on_event=events.append)
+        live_snapshots: list[list[dict]] = []
+
+        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+            self.assertEqual(cmd[cmd.index("--output-format") + 1], "stream-json")
+            self.assertEqual(cmd[cmd.index("--print-timeout") + 1], "0s")  # no total limit
+            self.assertIsNone(timeout_s)
+            self.assertEqual(idle_s, 1200)  # 20-minute watchdog by default
+            lines = _stream_lines("Hello from agy")
+            for line in lines:
+                on_line(line)
+                live_snapshots.append(runner.live_status())
+            return 0, "".join(lines), ""
+
+        with mock.patch.object(runner, "_exec_stream", side_effect=fake_stream):
+            out = runner.ask_sync("explain app.py", str(self.root), mode="plan")
+
+        self.assertIn("Hello from agy", out)
+        self.assertIn("tokens=42", out)
+        currents = [s[0]["current"] for s in live_snapshots if s]
+        self.assertIn("read_file: C:\\proj\\src\\app.py", currents)
+        self.assertEqual(live_snapshots[-1][0]["steps"], 3)
+        self.assertEqual(runner.live_status(), [])  # cleared after the call
+        response = next(e for e in events if e["event"] == "response")
+        self.assertEqual(response["steps"], 3)
+        runner.cleanup_all()
+
+    def test_watchdog_stop_reports_partial_response(self) -> None:
+        events: list[dict] = []
+        runner = AgyRunner(self.cfg, on_event=events.append)
+
+        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+            for line in _stream_lines("Partial findings so far")[:5]:  # stops mid-response
+                on_line(line)
+            raise WatchdogError("Watchdog: agy produced no output for 1200s")
+
+        with mock.patch.object(runner, "_exec_stream", side_effect=fake_stream):
+            with self.assertRaises(WatchdogError) as ctx:
+                runner.ask_sync("review", str(self.root), mode="plan")
+
+        self.assertIn("partial response before stop", str(ctx.exception))
+        self.assertIn("Parti", str(ctx.exception))
+        err = next(e for e in events if e["event"] == "error")
+        self.assertEqual(err["status"], "WATCHDOG")
+        self.assertEqual(runner.live_status(), [])
+        runner.cleanup_all()
+
+    def test_explicit_timeout_and_config(self) -> None:
+        import dataclasses
+
+        cfg = dataclasses.replace(self.cfg, watchdog_idle_s=0)
+        runner = AgyRunner(cfg)
+        seen: dict = {}
+
+        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+            seen.update(print_timeout=cmd[cmd.index("--print-timeout") + 1], timeout_s=timeout_s, idle_s=idle_s)
+            return 0, json.dumps({"status": "SUCCESS", "response": "ok"}), ""
+
+        with mock.patch.object(runner, "_exec_stream", side_effect=fake_stream):
+            runner.ask_sync("x", str(self.root), mode="plan", timeout_s=600)
+        self.assertEqual(seen, {"print_timeout": "600s", "timeout_s": 630, "idle_s": None})
+        runner.cleanup_all()
+
+    def test_describe_step(self) -> None:
+        long_path = "C:\\Users\\someone\\very\\long\\path\\to\\the\\project\\src\\components\\Widget.tsx"
+        self.assertEqual(
+            describe_step({"step_type": "tool", "tool_name": "read_file", "tool_info": {"parameters": {"Path": long_path}}}),
+            "read_file: Widget.tsx",
+        )
+        self.assertEqual(describe_step({"step_type": "agent_response"}), "writing response")
+        self.assertEqual(describe_step({"step_type": "tool", "tool_name": "grep_search"}), "grep_search")
 
 
 class TestConfigAndValidation(unittest.TestCase):
@@ -72,7 +205,7 @@ class TestConfigAndValidation(unittest.TestCase):
         runner = AgyRunner(self.cfg, on_event=events.append)
         calls: list[str] = []
 
-        def fake_exec(cmd, cwd, timeout_s, job=None):
+        def fake_exec(cmd, cwd, timeout_s, job=None, **kw):
             model = cmd[cmd.index("--model") + 1] if "--model" in cmd else "default"
             calls.append(model)
             if len(calls) == 1:
@@ -85,7 +218,7 @@ class TestConfigAndValidation(unittest.TestCase):
             })
             return 0, payload, ""
 
-        with mock.patch.object(runner, "_exec_process", side_effect=fake_exec):
+        with mock.patch.object(runner, "_exec_stream", side_effect=fake_exec):
             out = runner.ask_sync(
                 "test prompt",
                 str(self.proj),
@@ -106,11 +239,11 @@ class TestConfigAndValidation(unittest.TestCase):
         runner = AgyRunner(cfg)
         seen: list[list[str]] = []
 
-        def fake_exec(cmd, cwd, timeout_s, job=None):
+        def fake_exec(cmd, cwd, timeout_s, job=None, **kw):
             seen.append(list(cmd))
             return 0, json.dumps({"status": "SUCCESS", "response": "ok", "usage": {}}), ""
 
-        with mock.patch.object(runner, "_exec_process", side_effect=fake_exec):
+        with mock.patch.object(runner, "_exec_stream", side_effect=fake_exec):
             runner.ask_sync(prompt, str(self.proj), mode="plan")
         runner.cleanup_all()
         return seen[0]
@@ -139,11 +272,11 @@ class TestConfigAndValidation(unittest.TestCase):
         runner = AgyRunner(self.cfg)
         calls: list[str] = []
 
-        def fake_exec(cmd, cwd, timeout_s, job=None):
+        def fake_exec(cmd, cwd, timeout_s, job=None, **kw):
             calls.append(cmd[cmd.index("--model") + 1] if "--model" in cmd else "default")
             return 1, "", "SyntaxError: unexpected token"
 
-        with mock.patch.object(runner, "_exec_process", side_effect=fake_exec):
+        with mock.patch.object(runner, "_exec_stream", side_effect=fake_exec):
             with self.assertRaises(BridgeError):
                 runner.ask_sync(
                     "Fix the 429 rate limit handling; we hit quota capacity issues",
@@ -160,13 +293,13 @@ class TestConfigAndValidation(unittest.TestCase):
         runner = AgyRunner(self.cfg)
         calls: list[str] = []
 
-        def fake_exec(cmd, cwd, timeout_s, job=None):
+        def fake_exec(cmd, cwd, timeout_s, job=None, **kw):
             calls.append(cmd[cmd.index("--model") + 1] if "--model" in cmd else "default")
             if len(calls) == 1:
                 return 0, json.dumps({"status": "ERROR", "response": "RESOURCE_EXHAUSTED: quota exceeded"}), ""
             return 0, json.dumps({"status": "SUCCESS", "response": "ok", "usage": {}}), ""
 
-        with mock.patch.object(runner, "_exec_process", side_effect=fake_exec):
+        with mock.patch.object(runner, "_exec_stream", side_effect=fake_exec):
             out = runner.ask_sync("hello", str(self.proj), model="primary-model", mode="plan")
 
         self.assertIn("ok", out)

@@ -13,7 +13,8 @@
     "orchestrator-g1-pro"
   ],
   "quota_cooldown_s": 300,
-  "default_timeout_s": 1800,
+  "default_timeout_s": 0,
+  "watchdog_idle_s": 1200,
   "max_output_chars": 50000,
   "enable_npm_tools": true,
   "viewer_enabled": true,

@@ -47,6 +47,37 @@ class QuotaError(BridgeError):
     """
 
 
+class WatchdogError(BridgeError):
+    """agy produced no output (no "life signal") for watchdog_idle_s and was stopped."""
+
+
+def _short(value: Any, limit: int = 120) -> str:
+    text = " ".join(str(value or "").split())
+    return text if len(text) <= limit else text[: limit - 1] + "…"
+
+
+def describe_step(step: dict[str, Any]) -> str:
+    """Human-readable one-liner for an agy step_update (used by the live viewer)."""
+    stype = str(step.get("step_type") or "step")
+    if stype == "tool":
+        info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
+        name = step.get("tool_name") or info.get("name") or "tool"
+        params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
+        target = next(
+            (params[k] for k in ("Path", "path", "AbsolutePath", "CommandLine", "command", "Query", "query", "Url", "url")
+             if params.get(k)),
+            None,
+        )
+        if isinstance(target, str) and ("\\" in target or "/" in target) and len(target) > 60:
+            target = Path(target).name or target  # file paths: show just the file name
+        return f"{name}: {_short(target, 80)}" if target else str(name)
+    if stype == "agent_response":
+        return "writing response"
+    if stype == "user_input":
+        return "reading request"
+    return stype
+
+
 def popen_platform_kwargs() -> dict[str, Any]:
     """Return OS-appropriate subprocess.Popen flags for clean process-tree management."""
     if IS_WINDOWS:
@@ -110,6 +141,48 @@ class JobRecord:
 EventCallback = Callable[[dict[str, Any]], None]
 
 
+class _StreamState:
+    """Incremental parser for `agy --output-format stream-json` (one JSON event per line)."""
+
+    def __init__(self) -> None:
+        self.result: dict[str, Any] | None = None
+        self.steps = 0
+        self._text: list[str] = []
+
+    def feed(self, raw: str) -> tuple[str | None, bool]:
+        """Consume one line; return (label for the live view or None, whether a step finished)."""
+        line = raw.strip()
+        if not line:
+            return None, False
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            return None, False
+        if not isinstance(obj, dict):
+            return None, False
+        kind = obj.get("event")
+        if kind == "result" and isinstance(obj.get("result"), dict):
+            self.result = obj["result"]
+            return "finishing", False
+        if kind is None and "status" in obj:  # plain json mode: the whole result on one line
+            self.result = obj
+            return "finishing", False
+        if kind == "step_update" and isinstance(obj.get("step_update"), dict):
+            step = obj["step_update"]
+            if step.get("step_type") == "agent_response" and isinstance(step.get("text_delta"), str):
+                self._text.append(step["text_delta"])
+            done = step.get("state") == "DONE"
+            if done:
+                self.steps += 1
+            return describe_step(step), done
+        if kind == "init":
+            return "agy started", False
+        return None, False
+
+    def partial_text(self) -> str:
+        return "".join(self._text).strip()
+
+
 class AgyRunner:
     """Executes `agy` commands safely with validation, job tracking, cancellation, and fallback."""
 
@@ -124,6 +197,50 @@ class AgyRunner:
         self._cooldowns_lock = threading.Lock()
         self._models_cache: tuple[float, str] | None = None
         self._models_cache_ttl_s = 300.0
+        # turn_id -> live progress of a running agy call (for the viewer; in memory only)
+        self._live: dict[str, dict[str, Any]] = {}
+        self._live_lock = threading.Lock()
+
+    # --- Live progress (watchdog life signals) --------------------------------
+
+    def _live_start(self, turn_id: str, job: JobRecord | None, folder: str) -> None:
+        now = time.time()
+        with self._live_lock:
+            self._live[turn_id] = {
+                "turn_id": turn_id,
+                "job_id": job.job_id if job else None,
+                "folder": folder,
+                "started": now,
+                "last_signal": now,
+                "steps": 0,
+                "current": "starting agy",
+                "watchdog_idle_s": self.config.watchdog_idle_s,
+            }
+
+    def _live_signal(self, turn_id: str, current: str | None = None, step_done: bool = False) -> None:
+        with self._live_lock:
+            entry = self._live.get(turn_id)
+            if entry is None:
+                return
+            entry["last_signal"] = time.time()
+            if current:
+                entry["current"] = current
+            if step_done:
+                entry["steps"] += 1
+
+    def _live_end(self, turn_id: str) -> None:
+        with self._live_lock:
+            self._live.pop(turn_id, None)
+
+    def live_status(self) -> list[dict[str, Any]]:
+        """Snapshot of running agy calls: current step and seconds since the last life signal."""
+        now = time.time()
+        with self._live_lock:
+            items = [dict(e) for e in self._live.values()]
+        for e in items:
+            e["idle_s"] = round(now - e["last_signal"], 1)
+            e["elapsed_s"] = round(now - e["started"], 1)
+        return items
 
     # --- Validation ---------------------------------------------------------
 
@@ -280,6 +397,110 @@ class AgyRunner:
 
         return proc.returncode, stdout or "", stderr or ""
 
+    def _exec_stream(
+        self,
+        cmd: list[str],
+        cwd: Path,
+        timeout_s: int | None,
+        job: JobRecord | None = None,
+        idle_s: int | None = None,
+        on_line: Callable[[str], None] | None = None,
+    ) -> tuple[int, str, str]:
+        """Run a subprocess, reading stdout/stderr line by line, guarded by an inactivity watchdog.
+
+        Every output line is a life signal. The process is stopped only when it stays silent
+        for `idle_s` seconds (WatchdogError), or when an explicit hard `timeout_s` is given
+        and exceeded. With neither, it may run as long as it keeps producing output.
+        """
+        import queue
+
+        try:
+            proc = subprocess.Popen(
+                cmd,
+                cwd=cwd,
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                shell=False,
+                **popen_platform_kwargs(),
+            )
+        except OSError as e:
+            raise BridgeError(f"Failed to launch agy ({self.config.agy_path}): {e}") from None
+
+        if job is not None:
+            with job.lock:
+                if job.cancelled:
+                    kill_process_tree(proc)
+                    raise BridgeError("Job was cancelled before start.")
+                job.proc = proc
+
+        lines: queue.Queue[tuple[str, str | None]] = queue.Queue()
+
+        def _pump(stream: Any, tag: str) -> None:
+            try:
+                for raw in iter(stream.readline, ""):
+                    lines.put((tag, raw))
+            except (OSError, ValueError):
+                pass
+            finally:
+                lines.put((tag, None))
+
+        for stream, tag in ((proc.stdout, "out"), (proc.stderr, "err")):
+            threading.Thread(target=_pump, args=(stream, tag), daemon=True, name=f"agy-{tag}").start()
+
+        out_parts: list[str] = []
+        err_parts: list[str] = []
+        started = last_signal = time.monotonic()
+        open_streams = 2
+        try:
+            while open_streams:
+                try:
+                    tag, raw = lines.get(timeout=1.0)
+                except queue.Empty:
+                    tag, raw = "", None
+                now = time.monotonic()
+                # The hard cap must be checked on every iteration: a process that keeps
+                # printing would otherwise never reach the "no output" branch below.
+                if timeout_s and now - started > timeout_s:
+                    kill_process_tree(proc)
+                    raise BridgeError(f"Timeout: agy did not finish within {timeout_s}s.")
+                if not tag:  # no output during this second
+                    if idle_s and now - last_signal > idle_s:
+                        kill_process_tree(proc)
+                        raise WatchdogError(
+                            f"Watchdog: agy produced no output for {idle_s}s (last life signal "
+                            f"{now - last_signal:.0f}s ago, {now - started:.0f}s total) and was stopped."
+                        )
+                    continue
+                if raw is None:
+                    open_streams -= 1
+                    continue
+                last_signal = time.monotonic()
+                if tag == "out":
+                    out_parts.append(raw)
+                    if on_line is not None:
+                        try:
+                            on_line(raw)
+                        except Exception as e:  # a display callback must never break the run
+                            log.debug("on_line callback failed: %s", e)
+                else:
+                    err_parts.append(raw)
+            try:
+                proc.wait(timeout=30)
+            except subprocess.TimeoutExpired:
+                kill_process_tree(proc)
+        finally:
+            if job is not None:
+                with job.lock:
+                    job.proc = None
+
+        if job is not None and job.cancelled:
+            raise BridgeError("Job was cancelled by user.")
+        return proc.returncode if proc.returncode is not None else -1, "".join(out_parts), "".join(err_parts)
+
     # --- Core ask implementation --------------------------------------------
 
     def ask_sync(
@@ -296,9 +517,11 @@ class AgyRunner:
     ) -> str:
         eff_mode = mode or self.config.default_mode
         cwd = self.validate_request(prompt, folder, model, eff_mode, conversation_id)
-        eff_timeout = max(
-            self.config.min_timeout_s,
-            min(int(timeout_s if timeout_s is not None else self.config.default_timeout_s), self.config.max_timeout_s),
+        # No total time limit by default: the inactivity watchdog (watchdog_idle_s) decides
+        # when a silent agy is stuck. An explicit timeout_s > 0 still acts as a hard cap.
+        raw_timeout = int(timeout_s if timeout_s is not None else self.config.default_timeout_s)
+        eff_timeout = (
+            max(self.config.min_timeout_s, min(raw_timeout, self.config.max_timeout_s)) if raw_timeout > 0 else 0
         )
         raw_caller = (caller_model or self.config.caller_model or "").strip()
         eff_caller = raw_caller[:64] if raw_caller else None
@@ -307,6 +530,31 @@ class AgyRunner:
         candidates = self._build_model_chain(model)
         display_model = candidates[0] or "default"
 
+        # Register live progress before the request event, so the viewer never sees a
+        # request whose run is not yet known.
+        self._live_start(turn_id, job, str(cwd))
+        try:
+            return self._ask_candidates(
+                prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
+                conversation_id, eff_caller, turn_id, tool_name, job,
+            )
+        finally:
+            self._live_end(turn_id)
+
+    def _ask_candidates(
+        self,
+        prompt: str,
+        cwd: Path,
+        candidates: list[str | None],
+        display_model: str,
+        eff_mode: str,
+        eff_timeout: int,
+        conversation_id: str | None,
+        eff_caller: str | None,
+        turn_id: str,
+        tool_name: str,
+        job: JobRecord | None,
+    ) -> str:
         self._emit({
             "event": "request",
             "turn_id": turn_id,
@@ -380,9 +628,9 @@ class AgyRunner:
             "--mode",
             mode,
             "--print-timeout",
-            f"{timeout_s}s",
+            f"{timeout_s}s",  # 0s = no limit (agy waits until the turn completes)
             "--output-format",
-            "json",
+            "stream-json",  # one JSON event per line: life signals for the watchdog
         ]
         if model:
             cmd += ["--model", model]
@@ -391,16 +639,39 @@ class AgyRunner:
         cmd += ["--print", self._literal_prompt(prompt)]
 
         log.info(
-            "%s folder=%s mode=%s model=%s conv=%s timeout=%ss",
-            tool_name, cwd, mode, model, conversation_id, timeout_s,
+            "%s folder=%s mode=%s model=%s conv=%s timeout=%s watchdog=%ss",
+            tool_name, cwd, mode, model, conversation_id, timeout_s or "none", self.config.watchdog_idle_s,
         )
+
+        stream = _StreamState()
+
+        def _on_line(raw: str) -> None:
+            label, step_done = stream.feed(raw)
+            self._live_signal(turn_id, label, step_done)
 
         started = time.monotonic()
         try:
-            returncode, stdout, stderr = self._exec_process(cmd, cwd, timeout_s + 30, job=job)
+            returncode, stdout, stderr = self._exec_stream(
+                cmd,
+                cwd,
+                timeout_s + 30 if timeout_s else None,
+                job=job,
+                idle_s=self.config.watchdog_idle_s or None,
+                on_line=_on_line,
+            )
         except BridgeError as e:
             elapsed = time.monotonic() - started
-            status = "CANCELLED" if (job and job.cancelled) else ("TIMEOUT" if "Timeout" in str(e) else "ERROR")
+            if stream.partial_text():
+                e = type(e)(
+                    f"{e}\n--- partial response before stop ---\n"
+                    f"{truncate(stream.partial_text(), self.config.max_err_chars, tail=True)}"
+                )
+            status = (
+                "CANCELLED" if (job and job.cancelled)
+                else "WATCHDOG" if isinstance(e, WatchdogError)
+                else "TIMEOUT" if "Timeout" in str(e)
+                else "ERROR"
+            )
             self._emit({
                 "event": "cancelled" if status == "CANCELLED" else "error",
                 "turn_id": turn_id,
@@ -415,14 +686,15 @@ class AgyRunner:
                 "elapsed_s": round(elapsed, 2),
                 "text": str(e),
             })
-            raise
+            raise e from None
 
         elapsed = time.monotonic() - started
+        shown_stdout = stream.partial_text() or stdout
         if returncode != 0:
             err_text = (
                 f"agy exited with code {returncode} ({elapsed:.0f}s)\n"
                 f"--- stderr ---\n{truncate(stderr.strip(), self.config.max_err_chars, tail=True)}\n"
-                f"--- stdout ---\n{truncate(stdout.strip(), self.config.max_err_chars, tail=True)}"
+                f"--- stdout ---\n{truncate(shown_stdout.strip(), self.config.max_err_chars, tail=True)}"
             )
             self._emit({
                 "event": "error",
@@ -441,14 +713,17 @@ class AgyRunner:
             exc_cls = QuotaError if is_quota_error(f"{stderr}\n{stdout}") else BridgeError
             raise exc_cls(err_text)
 
-        try:
-            data = json.loads(stdout)
-            if not isinstance(data, dict):
-                raise ValueError("Response is not a JSON object")
-        except ValueError as e:
+        data = stream.result
+        if data is None:
+            try:  # plain `--output-format json` output (also used by test doubles)
+                legacy = json.loads(stdout)
+                data = legacy if isinstance(legacy, dict) else None
+            except ValueError:
+                data = None
+        if data is None:
             err_text = (
-                f"agy returned invalid JSON ({e}).\n"
-                f"--- stdout ---\n{truncate(stdout.strip(), self.config.max_err_chars, tail=True)}\n"
+                "agy finished without a result event.\n"
+                f"--- stdout ---\n{truncate(shown_stdout.strip(), self.config.max_err_chars, tail=True)}\n"
                 f"--- stderr ---\n{truncate(stderr.strip(), self.config.max_err_chars, tail=True)}"
             )
             self._emit({
@@ -466,7 +741,7 @@ class AgyRunner:
                 "text": err_text,
             })
             exc_cls = QuotaError if is_quota_error(f"{stderr}\n{stdout}") else BridgeError
-            raise exc_cls(err_text) from None
+            raise exc_cls(err_text)
 
         status = str(data.get("status") or "UNKNOWN")
         conv = data.get("conversation_id")
@@ -487,6 +762,7 @@ class AgyRunner:
             "elapsed_s": round(elapsed, 2),
             "tokens": usage.get("total_tokens"),
             "cache_tokens": usage.get("cache_read_tokens"),
+            "steps": stream.steps or None,
             "text": response or "(empty output)",
         })
 
