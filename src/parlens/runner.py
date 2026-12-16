@@ -32,6 +32,11 @@ QUOTA_ERROR_RE = re.compile(
 )
 
 MAX_RESULT_WAIT_S = 45
+
+# agy reasoning effort levels (`agy --effort`). Many agy model ids already end in a level
+# (gemini-4-carbon-high, claude-opus-5-5-low), so effort is applied by swapping that suffix.
+EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
+EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<level>none|low|medium|high|xhigh|max)$")
 JOB_RETENTION_S = 3600
 
 
@@ -75,6 +80,8 @@ def describe_step(step: dict[str, Any]) -> str:
         return "writing response"
     if stype == "user_input":
         return "reading request"
+    if stype == "checkpoint":
+        return "compacting context"
     return stype
 
 
@@ -147,6 +154,7 @@ class _StreamState:
     def __init__(self) -> None:
         self.result: dict[str, Any] | None = None
         self.steps = 0
+        self.step_types: set[str] = set()
         self._text: list[str] = []
 
     def feed(self, raw: str) -> tuple[str | None, bool]:
@@ -169,6 +177,7 @@ class _StreamState:
             return "finishing", False
         if kind == "step_update" and isinstance(obj.get("step_update"), dict):
             step = obj["step_update"]
+            self.step_types.add(str(step.get("step_type") or ""))
             if step.get("step_type") == "agent_response" and isinstance(step.get("text_delta"), str):
                 self._text.append(step["text_delta"])
             done = step.get("state") == "DONE"
@@ -303,6 +312,63 @@ class AgyRunner:
             self._on_event(event)
         except Exception as e:
             log.warning("failed to emit event: %s", e)
+
+    # --- Reasoning effort -----------------------------------------------------
+
+    def normalize_effort(self, effort: str | None) -> str | None:
+        """Validate an effort level (falls back to config.default_effort); None = agy's default."""
+        raw = (effort if effort is not None else self.config.default_effort) or ""
+        level = raw.strip().lower()
+        if not level:
+            return None
+        if level not in EFFORT_LEVELS:
+            raise BridgeError(f"Invalid effort: {raw!r}. Allowed: {', '.join(EFFORT_LEVELS)}")
+        return level
+
+    def _available_model_ids(self) -> set[str] | None:
+        try:
+            text = self.list_models()
+        except BridgeError:
+            return None
+        ids = {line.split("\t", 1)[0].strip() for line in text.splitlines() if "\t" in line}
+        return ids or None
+
+    def _apply_effort(
+        self, model: str | None, effort: str | None, strict: bool
+    ) -> tuple[str | None, str | None]:
+        """Return (model id to run, value for --effort or None).
+
+        - no effort requested: unchanged
+        - no model (agy default): pass --effort
+        - model id ending in a level (gemini-4-carbon-high): swap the suffix
+          (-> gemini-4-carbon-low) so the id and the flag can't contradict each other
+        - other model ids (e.g. orchestrators): pass --effort
+        A level the model family doesn't offer is an error for the requested model
+        (strict) and leaves fallback models on their own level.
+        """
+        if not effort:
+            return model, None
+        if model is None:
+            return None, effort
+        m = EFFORT_SUFFIX_RE.match(model)
+        if not m:
+            return model, effort
+        if m["level"] == effort:
+            return model, None
+        target = f"{m['base']}-{effort}"
+        ids = self._available_model_ids()
+        if ids is None or target in ids:
+            return target, None
+        if strict:
+            offered = sorted(
+                {mm["level"] for i in ids if (mm := EFFORT_SUFFIX_RE.match(i)) and mm["base"] == m["base"]},
+                key=EFFORT_LEVELS.index,
+            )
+            raise BridgeError(
+                f"{m['base']} has no '{effort}' effort level. Available: {', '.join(offered) or 'unknown'} "
+                "(see agy_models)."
+            )
+        return model, None
 
     # --- Quota-aware model fallback -----------------------------------------
 
@@ -514,9 +580,14 @@ class AgyRunner:
         caller_model: str | None = None,
         tool_name: str = "ask_agy",
         job: JobRecord | None = None,
+        effort: str | None = None,
+        raw_command: bool = False,
     ) -> str:
+        """Run one agy turn. raw_command=True sends the prompt as an agy slash command
+        (internal use only, e.g. "/compact"); user prompts always go through the slash guard."""
         eff_mode = mode or self.config.default_mode
         cwd = self.validate_request(prompt, folder, model, eff_mode, conversation_id)
+        eff_effort = self.normalize_effort(effort)
         # No total time limit by default: the inactivity watchdog (watchdog_idle_s) decides
         # when a silent agy is stuck. An explicit timeout_s > 0 still acts as a hard cap.
         raw_timeout = int(timeout_s if timeout_s is not None else self.config.default_timeout_s)
@@ -527,8 +598,18 @@ class AgyRunner:
         eff_caller = raw_caller[:64] if raw_caller else None
 
         turn_id = job.turn_id if job else uuid.uuid4().hex[:12]
-        candidates = self._build_model_chain(model)
-        display_model = candidates[0] or "default"
+        # Effort is applied to the requested model first (so cooldowns see the real id),
+        # then best-effort to fallback models (each keeps its own level if unavailable).
+        primary, primary_flag = self._apply_effort(model or self.config.default_model, eff_effort, strict=True)
+        if primary and self.is_model_blocked(primary):
+            raise BridgeError(f"Model is blocked by bridge policy (quota protection): {primary}.")
+        candidates: list[tuple[str | None, str | None]] = []
+        for idx, cand in enumerate(self._build_model_chain(primary)):
+            candidates.append(
+                (cand, primary_flag) if idx == 0 and cand == primary
+                else self._apply_effort(cand, eff_effort, strict=False)
+            )
+        display_model = candidates[0][0] or "default"
 
         # Register live progress before the request event, so the viewer never sees a
         # request whose run is not yet known.
@@ -536,7 +617,7 @@ class AgyRunner:
         try:
             return self._ask_candidates(
                 prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
-                conversation_id, eff_caller, turn_id, tool_name, job,
+                conversation_id, eff_caller, turn_id, tool_name, job, eff_effort, raw_command,
             )
         finally:
             self._live_end(turn_id)
@@ -545,7 +626,7 @@ class AgyRunner:
         self,
         prompt: str,
         cwd: Path,
-        candidates: list[str | None],
+        candidates: list[tuple[str | None, str | None]],
         display_model: str,
         eff_mode: str,
         eff_timeout: int,
@@ -554,6 +635,8 @@ class AgyRunner:
         turn_id: str,
         tool_name: str,
         job: JobRecord | None,
+        effort: str | None = None,
+        raw_command: bool = False,
     ) -> str:
         self._emit({
             "event": "request",
@@ -565,12 +648,13 @@ class AgyRunner:
             "folder": str(cwd),
             "model": display_model,
             "mode": eff_mode,
+            "effort": effort,
             "conversation_id": conversation_id,
             "text": prompt,
         })
 
         last_error: BridgeError | None = None
-        for idx, candidate in enumerate(candidates):
+        for idx, (candidate, effort_flag) in enumerate(candidates):
             if idx > 0:
                 self._emit({
                     "event": "fallback",
@@ -595,6 +679,8 @@ class AgyRunner:
                     turn_id=turn_id,
                     job=job,
                     tool_name=tool_name,
+                    effort_flag=effort_flag,
+                    raw_command=raw_command,
                 )
             except BridgeError as err:
                 last_error = err
@@ -621,6 +707,8 @@ class AgyRunner:
         turn_id: str,
         job: JobRecord | None,
         tool_name: str,
+        effort_flag: str | None = None,
+        raw_command: bool = False,
     ) -> str:
         assert self.config.agy_path is not None
         cmd = [
@@ -634,9 +722,11 @@ class AgyRunner:
         ]
         if model:
             cmd += ["--model", model]
+        if effort_flag:
+            cmd += ["--effort", effort_flag]
         if conversation_id:
             cmd += ["--conversation", conversation_id]
-        cmd += ["--print", self._literal_prompt(prompt)]
+        cmd += ["--print", prompt if raw_command else self._literal_prompt(prompt)]
 
         log.info(
             "%s folder=%s mode=%s model=%s conv=%s timeout=%s watchdog=%ss",
@@ -778,6 +868,9 @@ class AgyRunner:
             f"<<< Antigravity response:\n{truncate(response, self.config.max_output_chars) or '(empty output)'}"
         )
 
+        if raw_command and prompt == "/compact" and status == "SUCCESS" and "checkpoint" not in stream.step_types:
+            body += "\n\n[bridge] Warning: agy did not report a context checkpoint; the conversation may not be compacted."
+
         if status != "SUCCESS":
             # Classify on agy's status/error/response only; `body` also contains the prompt.
             agy_side = f"{status}\n{data.get('error') or ''}\n{response}"
@@ -802,6 +895,25 @@ class AgyRunner:
             return prompt
         return self.SLASH_GUARD_PREFIX + prompt
 
+    def start_compact(self, conversation_id: str, folder: str, caller_model: str | None = None) -> str:
+        """Start agy's own `/compact` on a saved conversation as a background job.
+
+        The history is replaced by a summary checkpoint, so later turns that continue the
+        conversation send far fewer input tokens. Costs one summarization call; the
+        conversation id stays the same. Returns the job id.
+        """
+        if not conversation_id:
+            raise BridgeError("conversation_id is required.")
+        return self.start_job(
+            "/compact",
+            folder,
+            mode="plan",
+            conversation_id=conversation_id,
+            caller_model=caller_model,
+            tool_name="agy_compact",
+            raw_command=True,
+        )
+
     # --- Async job management -----------------------------------------------
 
     def _prune_jobs(self) -> None:
@@ -825,9 +937,12 @@ class AgyRunner:
         conversation_id: str | None = None,
         caller_model: str | None = None,
         tool_name: str = "ask_agy_start",
+        effort: str | None = None,
+        raw_command: bool = False,
     ) -> str:
         eff_mode = mode or self.config.default_mode
         cwd = self.validate_request(prompt, folder, model, eff_mode, conversation_id)
+        self.normalize_effort(effort)  # fail fast on an invalid level
         self._prune_jobs()
 
         job_id = uuid.uuid4().hex[:12]
@@ -855,6 +970,8 @@ class AgyRunner:
                     caller_model=caller_model,
                     tool_name=tool_name,
                     job=job,
+                    effort=effort,
+                    raw_command=raw_command,
                 )
                 job.status = "DONE"
                 return res

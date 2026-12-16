@@ -138,6 +138,7 @@ Copy [`config.example.json`](config.example.json) to `config.json` (in the proje
   "allowed_roots": ["~/Projects", "~/Desktop"],
   "default_mode": "plan",
   "default_model": null,
+  "default_effort": null,
   "fallback_models": [],
   "blocked_model_patterns": ["argon", "orchestrator-g1-pro"],
   "quota_cooldown_s": 300,
@@ -153,6 +154,10 @@ Copy [`config.example.json`](config.example.json) to `config.json` (in the proje
   "log_dir": null
 }
 ```
+
+`default_effort` / `effort`: reasoning effort (`none|low|medium|high|xhigh|max`). Every agy tool accepts an `effort` argument; `default_effort` applies when it is omitted (`null` = agy's own default). Many agy model ids already carry a level (`gemini-4-carbon-high`), so the bridge swaps that suffix (`gemini-4-carbon-low`) instead of sending a contradicting `--effort`; a level the model family doesn't offer is rejected with the available ones. Without a model, `--effort` is passed to agy.
+
+`agy_compact`: runs agy's own `/compact` on a saved conversation. Each turn that continues a conversation re-reads its whole history; compaction replaces that history with a summary checkpoint, so later turns send far fewer input tokens. (`agy conversations compact` is different: it only shrinks the files on disk.) For a new topic, start a new conversation instead of continuing an old one.
 
 `watchdog_idle_s` / `default_timeout_s`: there is no total time limit by default (`default_timeout_s: 0`). agy runs with streaming output, and every event it emits (a step started, a file read, text written) is a life signal; only when agy stays silent for `watchdog_idle_s` seconds (default 1200 = 20 minutes, so long thinking is not cut off) is it considered stuck and stopped, keeping any partial response. Set `default_timeout_s` (or pass `timeout_s`) only if you also want a hard cap. The live viewer shows each running call's current step and time since its last signal.
 

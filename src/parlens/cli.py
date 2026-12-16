@@ -40,6 +40,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "allowed_roots": roots,
         "default_mode": "plan",
         "default_model": None,
+        "default_effort": None,
         "caller_model": None,
         "fallback_models": [],
         "blocked_model_patterns": ["argon", "orchestrator-g1-pro"],

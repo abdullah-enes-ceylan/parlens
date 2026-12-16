@@ -6,6 +6,7 @@
   ],
   "default_mode": "plan",
   "default_model": null,
+  "default_effort": null,
   "caller_model": null,
   "fallback_models": [],
   "blocked_model_patterns": [

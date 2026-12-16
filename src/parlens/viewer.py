@@ -1693,6 +1693,7 @@ function render() {
       if (ev.model && ev.model !== "default" && ev.model !== "varsayılan") {
         badges.push(`<span class="badge" title="Target Antigravity model">→ ${escHtml(ev.model)}</span>`);
       }
+      if (ev.effort) badges.push(`<span class="badge" title="Reasoning effort">effort: ${escHtml(ev.effort)}</span>`);
     } else if (ev.model) {
       badges.push(`<span class="badge">${escHtml(ev.model)}</span>`);
     }

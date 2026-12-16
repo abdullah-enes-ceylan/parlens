@@ -77,6 +77,7 @@ def create_server(
         timeout_s: int = cfg.default_timeout_s,
         conversation_id: str | None = None,
         caller_model: str | None = None,
+        effort: str | None = None,
     ) -> str:
         """Send a task to Antigravity CLI (agy) and wait for the response.
 
@@ -91,7 +92,11 @@ def create_server(
                 agy is only stopped after watchdog_idle_s (20 min) without any progress.
             conversation_id: Optional UUID from a previous response to continue the same session.
                 Antigravity already remembers that session, so send only the new request; do not repeat earlier context.
+                Continue a conversation only for the same topic: every turn re-reads its whole history, so for a
+                new topic omit conversation_id. For a long conversation you will keep using, run agy_compact first.
             caller_model: Optional name of the calling model (e.g. 'claude-opus-4-6') shown in the live viewer.
+            effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
+                summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
         """
         return _wrap(
             runner.ask_sync,
@@ -103,6 +108,7 @@ def create_server(
             conversation_id=conversation_id,
             caller_model=caller_model,
             tool_name="ask_agy",
+            effort=effort,
         )
 
     @mcp.tool()
@@ -114,11 +120,14 @@ def create_server(
         timeout_s: int = cfg.default_timeout_s,
         conversation_id: str | None = None,
         caller_model: str | None = None,
+        effort: str | None = None,
     ) -> str:
         """Start an Antigravity task in the background and immediately return a job_id.
 
         Poll with ask_agy_result(job_id) or cancel with ask_agy_cancel(job_id).
         When passing conversation_id, send only the new request; Antigravity already has the earlier context.
+        Continue a conversation only for the same topic; for a new topic omit conversation_id.
+        effort: optional none|low|medium|high|xhigh|max (low for simple tasks, high/xhigh for deep work).
         """
         job_id = _wrap(
             runner.start_job,
@@ -130,6 +139,7 @@ def create_server(
             conversation_id=conversation_id,
             caller_model=caller_model,
             tool_name="ask_agy_start",
+            effort=effort,
         )
         return f"job_id={job_id} | status=RUNNING | poll with ask_agy_result or cancel with ask_agy_cancel"
 
@@ -169,6 +179,26 @@ def create_server(
         """List available Antigravity models (cached; pass refresh=True to re-query)."""
         return _wrap(runner.list_models, refresh=refresh)
 
+    @mcp.tool()
+    def agy_compact(conversation_id: str, folder: str, caller_model: str | None = None) -> str:
+        """Compact a long Antigravity conversation before continuing it (agy's own /compact).
+
+        Every turn that passes conversation_id re-reads the whole history; compaction replaces it
+        with a summary checkpoint, so later turns use far fewer input tokens. Worth it for long
+        conversations you will keep using; not needed for short ones or before switching topics
+        (start a new conversation instead). Costs one summarization call; the id stays the same.
+        Waits up to 40s; if still running, returns a job_id for ask_agy_result.
+
+        Args:
+            conversation_id: UUID of the conversation to compact.
+            folder: Project directory inside allowed_roots (the conversation's folder).
+        """
+        job_id = _wrap(runner.start_compact, conversation_id, folder, caller_model)
+        state, output = _wrap(runner.get_job_result, job_id, 40)
+        if state == "RUNNING":
+            return f"job_id={job_id} | status=RUNNING | compaction still running; poll with ask_agy_result"
+        return f"job_id={job_id} | status=DONE\n{output}"
+
     # --- Purpose-built delegation tools (read-only plan mode by default) ----
 
     @mcp.tool()
@@ -179,15 +209,19 @@ def create_server(
         model: str | None = None,
         timeout_s: int | None = None,
         caller_model: str | None = None,
+        effort: str | None = None,
     ) -> str:
         """Offload large file, log, or codebase analysis to Antigravity (read-only plan mode) to save context tokens.
 
         Args:
             folder: Project directory inside allowed_roots.
             question: What to analyze, summarize, or extract.
-            paths: Optional list of relative file/directory paths to focus on.
+            paths: Relative file/directory paths to focus on. Pass them whenever you know the relevant files:
+                without paths agy explores the repository itself, which costs far more tokens and time.
             model: Optional model override.
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
+            effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
+                summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
         """
         scope = ""
         if paths:
@@ -208,6 +242,7 @@ def create_server(
             conversation_id=None,
             caller_model=caller_model,
             tool_name="analyze_files",
+            effort=effort,
         )
 
     @mcp.tool()
@@ -218,6 +253,7 @@ def create_server(
         model: str | None = None,
         timeout_s: int | None = None,
         caller_model: str | None = None,
+        effort: str | None = None,
     ) -> str:
         """Request an independent, critical second-opinion review of code, a diff, or a design plan (read-only).
 
@@ -227,6 +263,8 @@ def create_server(
             target: Optional file path, branch/diff description, or inline plan snippet.
             model: Optional model override.
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
+            effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
+                summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
         """
         target_block = f"Target / context:\n{target}\n\n" if target else ""
         prompt = (
@@ -245,6 +283,7 @@ def create_server(
             conversation_id=None,
             caller_model=caller_model,
             tool_name="adversarial_review",
+            effort=effort,
         )
 
     @mcp.tool()
@@ -254,6 +293,7 @@ def create_server(
         model: str | None = None,
         timeout_s: int | None = None,
         caller_model: str | None = None,
+        effort: str | None = None,
     ) -> str:
         """Delegate broad repository search, call-graph tracing, or git history archaeology to Antigravity (read-only).
 
@@ -262,6 +302,8 @@ def create_server(
             query: What to trace or investigate across the repository or git history.
             model: Optional model override.
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
+            effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
+                summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
         """
         prompt = (
             "Perform a thorough read-only search and investigation across this repository "
@@ -279,6 +321,7 @@ def create_server(
             conversation_id=None,
             caller_model=caller_model,
             tool_name="deep_search",
+            effort=effort,
         )
 
     # --- Session history & analytics tools ----------------------------------

@@ -122,6 +122,8 @@ class BridgeConfig:
     allowed_roots: list[Path] = field(default_factory=list)
     default_mode: str = "plan"
     default_model: str | None = None
+    # Default agy reasoning effort (none|low|medium|high|xhigh|max); None = agy's own default.
+    default_effort: str | None = None
     caller_model: str | None = None
     fallback_models: list[str] = field(default_factory=list)
     blocked_model_patterns: list[str] = field(
@@ -237,6 +239,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
             or raw.get("default_mode", "plan")
         ),
         default_model=env("DEFAULT_MODEL") or raw.get("default_model"),
+        default_effort=env("DEFAULT_EFFORT") or raw.get("default_effort"),
         caller_model=env("CALLER_MODEL") or raw.get("caller_model"),
         fallback_models=fallback_models,
         blocked_model_patterns=blocked,

@@ -40,6 +40,118 @@ def _stream_lines(response: str, conv: str = "12345678-1234-1234-1234-123456789a
     ]
 
 
+MODELS_TEXT = (
+    "Fetching available models...\n"
+    "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n"
+    "gemini-4-carbon-high\tGemini 4 Carbon (High)\n"
+    "gemini-4-carbon-low\tGemini 4 Carbon (Low)\n"
+    "gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)\n"
+    "gemini-4-neon-low\tGemini 4 Neon (Low)\n"
+    "gemini-pro-orchestrator\tOrchestrator (Carbon)\n"
+)
+
+
+class TestEffortAndCompact(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        fake_agy = self.root / "agy.exe"
+        fake_agy.write_text("stub", encoding="utf-8")
+        self.cfg = BridgeConfig(agy_path=str(fake_agy), allowed_roots=[self.root], log_dir=self.root / "logs")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _run(self, cfg=None, lines=None, **kw) -> tuple[list[list[str]], str, list[dict]]:
+        events: list[dict] = []
+        runner = AgyRunner(cfg or self.cfg, on_event=events.append)
+        seen: list[list[str]] = []
+
+        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+            seen.append(list(cmd))
+            out = lines or [json.dumps({"status": "SUCCESS", "response": "ok", "usage": {}}) + "\n"]
+            for line in out:
+                on_line(line)
+            return 0, "".join(out), ""
+
+        try:
+            with mock.patch.object(runner, "list_models", return_value=MODELS_TEXT), \
+                    mock.patch.object(runner, "_exec_stream", side_effect=fake_stream):
+                out = runner.ask_sync(kw.pop("prompt", "hi"), str(self.root), mode="plan", **kw)
+        finally:
+            runner.cleanup_all()
+        return seen, out, events
+
+    @staticmethod
+    def _flag(cmd: list[str], name: str) -> str | None:
+        return cmd[cmd.index(name) + 1] if name in cmd else None
+
+    def test_effort_swaps_the_level_suffix_of_the_model_id(self) -> None:
+        seen, _, events = self._run(model="gemini-4-carbon-high", effort="low")
+        self.assertEqual(self._flag(seen[0], "--model"), "gemini-4-carbon-low")
+        self.assertNotIn("--effort", seen[0])  # no contradicting flag
+        req = next(e for e in events if e["event"] == "request")
+        self.assertEqual((req["model"], req["effort"]), ("gemini-4-carbon-low", "low"))
+
+    def test_effort_without_model_is_passed_as_flag(self) -> None:
+        seen, _, _ = self._run(effort="HIGH")
+        self.assertEqual(self._flag(seen[0], "--effort"), "high")
+        self.assertNotIn("--model", seen[0])
+
+    def test_effort_for_model_without_level_suffix_is_passed_as_flag(self) -> None:
+        seen, _, _ = self._run(model="gemini-pro-orchestrator", effort="high")
+        self.assertEqual(self._flag(seen[0], "--model"), "gemini-pro-orchestrator")
+        self.assertEqual(self._flag(seen[0], "--effort"), "high")
+
+    def test_unavailable_level_is_rejected_with_the_offered_ones(self) -> None:
+        with self.assertRaises(BridgeError) as ctx:
+            self._run(model="gemini-4-carbon-high", effort="max")
+        self.assertIn("low, medium, high", str(ctx.exception))
+
+    def test_invalid_effort_is_rejected(self) -> None:
+        with self.assertRaises(BridgeError):
+            self._run(effort="turbo")
+
+    def test_default_effort_from_config_and_same_level_is_a_no_op(self) -> None:
+        import dataclasses
+
+        cfg = dataclasses.replace(self.cfg, default_effort="low")
+        seen, _, _ = self._run(cfg=cfg)
+        self.assertEqual(self._flag(seen[0], "--effort"), "low")
+        seen, _, _ = self._run(model="gemini-4-carbon-high", effort="high")
+        self.assertEqual(self._flag(seen[0], "--model"), "gemini-4-carbon-high")
+        self.assertNotIn("--effort", seen[0])
+
+    def test_effort_is_applied_best_effort_to_fallback_models(self) -> None:
+        import dataclasses
+
+        cfg = dataclasses.replace(self.cfg, fallback_models=["gemini-4-neon-xhigh", "gemini-4-carbon-medium"])
+        runner = AgyRunner(cfg)
+        with mock.patch.object(runner, "list_models", return_value=MODELS_TEXT):
+            self.assertEqual(runner._apply_effort("gemini-4-neon-xhigh", "low", strict=False), ("gemini-4-neon-low", None))
+            # neon has no "medium": a fallback keeps its own level instead of failing
+            self.assertEqual(runner._apply_effort("gemini-4-neon-xhigh", "medium", strict=False), ("gemini-4-neon-xhigh", None))
+        runner.cleanup_all()
+
+    def test_compact_sends_the_raw_slash_command_and_checks_the_checkpoint(self) -> None:
+        conv = "12345678-1234-1234-1234-123456789abc"
+        step = lambda t: json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": t}}) + "\n"
+        result = json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS",
+                                                           "response": "Summary...", "usage": {}}}) + "\n"
+        seen, out, _ = self._run(prompt="/compact", conversation_id=conv, tool_name="agy_compact", raw_command=True,
+                                 lines=[step("user_input"), step("system_message"), step("checkpoint"), result])
+        self.assertEqual(self._flag(seen[0], "--print"), "/compact")  # not neutralized by the slash guard
+        self.assertEqual(self._flag(seen[0], "--conversation"), conv)
+        self.assertNotIn("Warning", out)
+        # Without a checkpoint step the caller is warned.
+        _, out, _ = self._run(prompt="/compact", conversation_id=conv, raw_command=True, lines=[step("user_input"), result])
+        self.assertIn("did not report a context checkpoint", out)
+
+    def test_user_prompts_still_cannot_run_compact(self) -> None:
+        seen, _, _ = self._run(prompt="/compact")
+        self.assertNotEqual(self._flag(seen[0], "--print"), "/compact")
+
+
 class TestWatchdog(unittest.TestCase):
     """The inactivity watchdog, exercised with real child processes."""
 
