@@ -1,4 +1,4 @@
-"""agy-lens MCP server exposing Antigravity CLI (agy) and optional npm tools."""
+"""parlens MCP server exposing Antigravity CLI (agy) and optional npm tools."""
 
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ from .room import RoomManager
 from .runner import AgyRunner, BridgeError
 from .viewer import ViewerStore, start_viewer_in_background
 
-log = logging.getLogger("agy-lens")
+log = logging.getLogger("parlens")
 
 
 def _configure_logging() -> None:
@@ -28,7 +28,7 @@ def _configure_logging() -> None:
         logging.basicConfig(
             stream=sys.stderr,
             level=logging.INFO,
-            format="%(asctime)s agy-lens %(levelname)s %(message)s",
+            format="%(asctime)s parlens %(levelname)s %(message)s",
         )
 
 
@@ -50,7 +50,7 @@ def create_server(
     room_mgr = RoomManager(cfg, runner)
 
     mcp = MCPServer(
-        "agy-lens",
+        "parlens",
         version=__version__,
         instructions=(
             "Cross-platform bridge to Google Antigravity CLI (agy). "
@@ -317,7 +317,7 @@ def create_server(
         """List shared 3-way chat rooms (User + Claude + Antigravity)."""
         rooms = room_mgr.list_rooms()
         if not rooms:
-            return "No rooms created yet. Create one from the agy-lens web UI (Group Room tab)."
+            return "No rooms created yet. Create one from the parlens web UI (Group Room tab)."
         lines = [
             f"{r['room_id']} | {r['name']} | {r['folder']} | {r.get('message_count', 0)} msgs | updated={r.get('updated_at', '')}"
             for r in rooms
@@ -400,7 +400,7 @@ def run_mcp_server(config: BridgeConfig | None = None) -> None:
     mcp, runner, npm_mgr, store, cfg, room_mgr = create_server(config)
 
     if not cfg.allowed_roots:
-        raise SystemExit("No valid allowed_roots exist. Run `agy-lens init` or edit config.json.")
+        raise SystemExit("No valid allowed_roots exist. Run `parlens init` or edit config.json.")
 
     def _cleanup(*_args: Any) -> None:
         room_mgr.cleanup_all()

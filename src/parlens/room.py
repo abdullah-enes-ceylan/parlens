@@ -1,4 +1,4 @@
-"""3-way shared chat room manager (User + Claude + Antigravity) for agy-lens."""
+"""3-way shared chat room manager (User + Claude + Antigravity) for parlens."""
 
 from __future__ import annotations
 
@@ -19,7 +19,7 @@ from typing import Any
 from .config import IS_WINDOWS, BridgeConfig
 from .runner import ALLOWED_MODES, AgyRunner, BridgeError, kill_process_tree, popen_platform_kwargs, truncate
 
-log = logging.getLogger("agy-lens.room")
+log = logging.getLogger("parlens.room")
 
 MENTION_AGY_RE = re.compile(r"@(agy|antigravity|gemini)\b", re.I)
 MENTION_CLAUDE_RE = re.compile(r"@claude\b", re.I)

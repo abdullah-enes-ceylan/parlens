@@ -19,7 +19,7 @@ from typing import Any, Callable
 
 from .config import IS_WINDOWS, BridgeConfig
 
-log = logging.getLogger("agy-lens.runner")
+log = logging.getLogger("parlens.runner")
 
 ALLOWED_MODES = {"plan", "accept-edits", "auto"}
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")

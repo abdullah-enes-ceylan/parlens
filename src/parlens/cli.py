@@ -1,4 +1,4 @@
-"""Command-line interface for agy-lens (serve, viewer, init, doctor)."""
+"""Command-line interface for parlens (serve, viewer, init, doctor)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
     target = Path(args.output).expanduser() if args.output else (default_config_home() / "config.json")
     target.parent.mkdir(parents=True, exist_ok=True)
 
-    print(f"agy-lens v{__version__} setup")
+    print(f"parlens v{__version__} setup")
     print("-" * 40)
 
     default_roots = [str(Path.home() / "Projects"), str(Path.home() / "Desktop")]
@@ -58,23 +58,23 @@ def _cmd_init(args: argparse.Namespace) -> int:
     python_exe = sys.executable
     snippet = {
         "mcpServers": {
-            "agy-lens": {
+            "parlens": {
                 "command": python_exe,
-                "args": ["-m", "agy_lens"],
+                "args": ["-m", "parlens"],
             }
         }
     }
     print("\nClaude Desktop / MCP client config snippet:")
     print(json.dumps(snippet, indent=2))
     print("\nClaude Code quick add:")
-    print(f'  claude mcp add -s user agy-lens -- "{python_exe}" -m agy_lens')
+    print(f'  claude mcp add -s user parlens -- "{python_exe}" -m parlens')
     return 0
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
     cfg = load_config()
     ok = True
-    print(f"agy-lens v{__version__} doctor")
+    print(f"parlens v{__version__} doctor")
     print("-" * 40)
     print(f"Python        : {sys.version.split()[0]} ({sys.executable})")
     print(f"Config file   : {cfg.config_file or '(defaults / env)'}")
@@ -113,10 +113,10 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        prog="agy-lens",
+        prog="parlens",
         description="Transparent, cross-platform MCP bridge for Google Antigravity CLI (agy) with live web viewer.",
     )
-    parser.add_argument("--version", action="version", version=f"agy-lens {__version__}")
+    parser.add_argument("--version", action="version", version=f"parlens {__version__}")
     sub = parser.add_subparsers(dest="command")
 
     sub.add_parser("serve", help="Run the MCP stdio server (default when no subcommand is given).")

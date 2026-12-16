@@ -1,4 +1,4 @@
-"""Unit tests for agy-lens v2."""
+"""Unit tests for Parlens."""
 
 from __future__ import annotations
 
@@ -16,11 +16,11 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
-from agy_lens.config import BridgeConfig, load_config  # noqa: E402
-from agy_lens.npm_tools import extract_local_urls  # noqa: E402
-from agy_lens.room import RoomManager, resolve_targets  # noqa: E402
-from agy_lens.runner import AgyRunner, BridgeError, is_quota_error  # noqa: E402
-from agy_lens.viewer import ViewerStore, start_viewer_in_background  # noqa: E402
+from parlens.config import BridgeConfig, load_config  # noqa: E402
+from parlens.npm_tools import extract_local_urls  # noqa: E402
+from parlens.room import RoomManager, resolve_targets  # noqa: E402
+from parlens.runner import AgyRunner, BridgeError, is_quota_error  # noqa: E402
+from parlens.viewer import ViewerStore, start_viewer_in_background  # noqa: E402
 
 
 class TestConfigAndValidation(unittest.TestCase):
@@ -167,6 +167,36 @@ class TestConfigAndValidation(unittest.TestCase):
         self.assertFalse(loaded.enable_npm_tools)
         self.assertEqual(loaded.viewer_port, 9999)
         self.assertIn(self.root, loaded.allowed_roots)
+
+    def test_env_prefixes_new_wins_legacy_still_works(self) -> None:
+        cfg_file = self.root / "env.json"
+        cfg_file.write_text(json.dumps({"allowed_roots": [str(self.root)]}), encoding="utf-8")
+        legacy_only = {"AGY_LENS_VIEWER_PORT": "7001", "AGY_BRIDGE_ENABLE_NPM": "0"}
+        with mock.patch.dict("os.environ", legacy_only, clear=False):
+            cfg = load_config(cfg_file)
+        self.assertEqual(cfg.viewer_port, 7001)
+        self.assertFalse(cfg.enable_npm_tools)
+        both = {"PARLENS_VIEWER_PORT": "7002", "AGY_LENS_VIEWER_PORT": "7001"}
+        with mock.patch.dict("os.environ", both, clear=False):
+            self.assertEqual(load_config(cfg_file).viewer_port, 7002)
+
+    def test_config_home_falls_back_to_legacy_dir(self) -> None:
+        from parlens.config import default_config_home
+
+        fake_home = self.root / "home"
+        fake_home.mkdir()
+        with mock.patch("pathlib.Path.home", return_value=fake_home):
+            self.assertEqual(default_config_home(), fake_home / ".parlens")
+            (fake_home / ".agy-lens").mkdir()
+            self.assertEqual(default_config_home(), fake_home / ".agy-lens")  # only legacy exists
+            (fake_home / ".parlens").mkdir()
+            self.assertEqual(default_config_home(), fake_home / ".parlens")  # new one wins
+
+    def test_legacy_agy_lens_module_alias(self) -> None:
+        import agy_lens
+        import parlens
+
+        self.assertEqual(agy_lens.__version__, parlens.__version__)
 
 
 class TestViewerStoreAndHTTP(unittest.TestCase):

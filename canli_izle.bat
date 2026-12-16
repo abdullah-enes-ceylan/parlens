@@ -11,5 +11,5 @@ if %errorlevel%==0 (
     exit /b 0
 )
 
-echo agy-lens canli izleyici baslatiliyor: %URL%
+echo Parlens canli izleyici baslatiliyor: %URL%
 "%DIR%.venv\Scripts\python.exe" "%DIR%viewer.py" --open

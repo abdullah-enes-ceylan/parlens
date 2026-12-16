@@ -1,4 +1,4 @@
-"""Zero-dependency live conversation recorder and web viewer for agy-lens."""
+"""Zero-dependency live conversation recorder and web viewer for parlens."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from typing import Any
 from . import __version__
 from .config import load_config
 
-log = logging.getLogger("agy-lens.viewer")
+log = logging.getLogger("parlens.viewer")
 
 _BENIGN_NET_ERRORS = (
     ConnectionAbortedError,
@@ -538,7 +538,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>agy-lens · Live Viewer</title>
+<title>Parlens · Live Viewer</title>
 <style>
   :root, [data-theme="dark"] {
     --bg: #09090b;
@@ -942,7 +942,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="sidebar-head">
       <div class="brand">
         <span class="brand-mark">AL</span>
-        <span>agy-lens</span>
+        <span>Parlens</span>
       </div>
       <div id="statusPill" class="live-chip offline">
         <span class="live-dot"></span><span id="statusText">...</span>
@@ -2143,7 +2143,7 @@ els.exportBtn.onclick = () => {
   const blob = new Blob([lines.join("\n---\n\n")], { type: "text/markdown;charset=utf-8" });
   const a = document.createElement("a");
   a.href = URL.createObjectURL(blob);
-  a.download = `agy-lens-${new Date().toISOString().slice(0, 10)}.md`;
+  a.download = `parlens-${new Date().toISOString().slice(0, 10)}.md`;
   a.click();
 };
 
@@ -2522,7 +2522,7 @@ def start_viewer_in_background(
         log.info("viewer port (%s:%s) already in use: %s", host, port, e)
         return None
 
-    thread = threading.Thread(target=server.serve_forever, name="agy-lens-viewer", daemon=True)
+    thread = threading.Thread(target=server.serve_forever, name="parlens-viewer", daemon=True)
     thread.start()
     log.info("live viewer started: http://%s:%s", host, port)
     return server
@@ -2539,7 +2539,7 @@ def run_standalone_viewer(
 
     logging.basicConfig(
         level=logging.INFO,
-        format="%(asctime)s agy-lens-viewer %(levelname)s %(message)s",
+        format="%(asctime)s parlens-viewer %(levelname)s %(message)s",
     )
     cfg = load_config()
     eff_host = host or cfg.viewer_host
@@ -2563,7 +2563,7 @@ def run_standalone_viewer(
             webbrowser.open(url)
         return
 
-    print(f"agy-lens live viewer running at: {url}")
+    print(f"parlens live viewer running at: {url}")
     print(f"Logs:\n  JSONL: {store.chat_jsonl}\n  MD   : {store.chat_md}")
     print("Press Ctrl+C to stop.")
     if open_browser:

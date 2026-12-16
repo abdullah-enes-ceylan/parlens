@@ -3,9 +3,9 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "agy-lens"
+name = "parlens"
 version = "2.0.0"
-description = "Cross-platform MCP bridge connecting Claude (Desktop/Code) and other MCP clients to Google Antigravity CLI (agy) with quota-aware model fallback, async jobs, and a zero-dependency live web viewer."
+description = "Hand off work from Claude to other AI agents (Google Antigravity CLI first) over MCP, and watch every step in a live local viewer."
 readme = "README.md"
 license = "MIT"
 requires-python = ">=3.11"
@@ -19,8 +19,11 @@ dev = [
 ]
 
 [project.scripts]
-agy-lens = "agy_lens.cli:main"
-agy-lens-viewer = "agy_lens.viewer:main"
+parlens = "parlens.cli:main"
+parlens-viewer = "parlens.viewer:main"
+# Legacy command names from before the rename (agy-lens -> Parlens).
+agy-lens = "parlens.cli:main"
+agy-lens-viewer = "parlens.viewer:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

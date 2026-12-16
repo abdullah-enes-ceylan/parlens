@@ -1,4 +1,4 @@
-"""Cross-platform configuration loader for agy-lens."""
+"""Cross-platform configuration loader for Parlens."""
 
 from __future__ import annotations
 
@@ -13,11 +13,24 @@ from typing import Any
 
 IS_WINDOWS = sys.platform == "win32"
 
+# Environment variable prefixes, newest first. The project was renamed
+# agy-bridge -> agy-lens -> Parlens; the old prefixes keep working.
+ENV_PREFIXES = ("PARLENS_", "AGY_LENS_", "AGY_BRIDGE_")
+
+
+def env(name: str) -> str | None:
+    """Return the first set value of PARLENS_<name>, AGY_LENS_<name>, AGY_BRIDGE_<name>."""
+    for prefix in ENV_PREFIXES:
+        val = os.environ.get(prefix + name)
+        if val is not None:
+            return val
+    return None
+
 
 def _repo_root() -> Path | None:
     """Return the repository root when running from a source checkout."""
     here = Path(__file__).resolve()
-    # src/agy_bridge/config.py -> parents[2] is repo root
+    # src/parlens/config.py -> parents[2] is repo root
     candidate = here.parents[2]
     if (candidate / "pyproject.toml").is_file():
         return candidate
@@ -25,7 +38,12 @@ def _repo_root() -> Path | None:
 
 
 def default_config_home() -> Path:
-    return Path.home() / ".agy-lens"
+    """~/.parlens, or the legacy ~/.agy-lens when only that one exists (keeps old config and logs)."""
+    home = Path.home() / ".parlens"
+    legacy = Path.home() / ".agy-lens"
+    if not home.exists() and legacy.is_dir():
+        return legacy
+    return home
 
 
 def discover_agy_path(configured: str | None = None) -> str | None:
@@ -64,8 +82,8 @@ def discover_agy_path(configured: str | None = None) -> str | None:
 
 
 def find_config_file() -> Path | None:
-    """Find config.json by priority: env var -> cwd -> repo root -> ~/.agy-lens."""
-    env_path = os.environ.get("AGY_LENS_CONFIG") or os.environ.get("AGY_BRIDGE_CONFIG")
+    """Find config.json by priority: env var -> cwd -> repo root -> ~/.parlens (or legacy ~/.agy-lens)."""
+    env_path = env("CONFIG")
     if env_path:
         p = Path(env_path).expanduser()
         if p.is_file():
@@ -145,8 +163,8 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         except (OSError, json.JSONDecodeError):
             raw = {}
 
-    # Determine log directory: env -> config -> repo/logs -> ~/.agy-lens/logs
-    env_log_dir = os.environ.get("AGY_LENS_LOG_DIR") or os.environ.get("AGY_BRIDGE_LOG_DIR")
+    # Determine log directory: env -> config -> repo/logs -> ~/.parlens/logs
+    env_log_dir = env("LOG_DIR")
     if env_log_dir:
         log_dir = Path(env_log_dir).expanduser().resolve()
     elif raw.get("log_dir"):
@@ -157,7 +175,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     log_dir.mkdir(parents=True, exist_ok=True)
 
     # Allowed roots: env (os.pathsep-delimited) -> config -> [cwd, home]
-    env_roots = os.environ.get("AGY_LENS_ALLOWED_ROOTS") or os.environ.get("AGY_BRIDGE_ALLOWED_ROOTS")
+    env_roots = env("ALLOWED_ROOTS")
     raw_roots: list[str]
     if env_roots:
         raw_roots = [r.strip() for r in env_roots.split(os.pathsep) if r.strip()]
@@ -175,9 +193,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
                 resolved_roots.append(rp)
 
     # Fallback models
-    env_fallbacks = os.environ.get("AGY_LENS_FALLBACK_MODELS")
-    if env_fallbacks is None:
-        env_fallbacks = os.environ.get("AGY_BRIDGE_FALLBACK_MODELS")
+    env_fallbacks = env("FALLBACK_MODELS")
     fallback_models = (
         _parse_csv(env_fallbacks)
         if env_fallbacks is not None
@@ -185,9 +201,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     )
 
     # Blocked model patterns
-    env_blocked = os.environ.get("AGY_LENS_BLOCKED_MODELS")
-    if env_blocked is None:
-        env_blocked = os.environ.get("AGY_BRIDGE_BLOCKED_MODELS")
+    env_blocked = env("BLOCKED_MODELS")
     if env_blocked is not None:
         blocked = _parse_csv(env_blocked)
     elif "blocked_model_patterns" in raw and isinstance(raw["blocked_model_patterns"], list):
@@ -195,18 +209,16 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     else:
         blocked = ["argon", "orchestrator-g1-pro"]
 
-    agy_override = os.environ.get("AGY_LENS_AGY_PATH") or os.environ.get("AGY_BRIDGE_AGY_PATH") or raw.get("agy_path")
+    agy_override = env("AGY_PATH") or raw.get("agy_path")
     agy_path = discover_agy_path(str(agy_override) if agy_override else None)
-    claude_override = os.environ.get("AGY_LENS_CLAUDE_PATH") or raw.get("claude_path")
+    claude_override = env("CLAUDE_PATH") or raw.get("claude_path")
 
     viewer_port = int(
-        os.environ.get("AGY_LENS_VIEWER_PORT")
-        or os.environ.get("AGY_BRIDGE_VIEWER_PORT")
+        env("VIEWER_PORT")
         or str(raw.get("viewer_port", 8765))
     )
     viewer_host = (
-        os.environ.get("AGY_LENS_VIEWER_HOST")
-        or os.environ.get("AGY_BRIDGE_VIEWER_HOST")
+        env("VIEWER_HOST")
         or str(raw.get("viewer_host", "127.0.0.1"))
     )
 
@@ -215,12 +227,11 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         claude_path=str(claude_override) if claude_override else None,
         allowed_roots=resolved_roots,
         default_mode=str(
-            os.environ.get("AGY_LENS_DEFAULT_MODE")
-            or os.environ.get("AGY_BRIDGE_DEFAULT_MODE")
+            env("DEFAULT_MODE")
             or raw.get("default_mode", "plan")
         ),
-        default_model=os.environ.get("AGY_LENS_DEFAULT_MODEL") or os.environ.get("AGY_BRIDGE_DEFAULT_MODEL") or raw.get("default_model"),
-        caller_model=os.environ.get("AGY_LENS_CALLER_MODEL") or raw.get("caller_model"),
+        default_model=env("DEFAULT_MODEL") or raw.get("default_model"),
+        caller_model=env("CALLER_MODEL") or raw.get("caller_model"),
         fallback_models=fallback_models,
         blocked_model_patterns=blocked,
         quota_cooldown_s=int(raw.get("quota_cooldown_s", 300)),
@@ -228,17 +239,17 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         max_output_chars=int(raw.get("max_output_chars", 50_000)),
         max_err_chars=int(raw.get("max_err_chars", 4_000)),
         enable_npm_tools=_parse_bool(
-            os.environ.get("AGY_LENS_ENABLE_NPM") if "AGY_LENS_ENABLE_NPM" in os.environ else os.environ.get("AGY_BRIDGE_ENABLE_NPM"),
+            env("ENABLE_NPM"),
             bool(raw.get("enable_npm_tools", True)),
         ),
         viewer_enabled=_parse_bool(
-            os.environ.get("AGY_LENS_VIEWER_ENABLED") if "AGY_LENS_VIEWER_ENABLED" in os.environ else os.environ.get("AGY_BRIDGE_VIEWER_ENABLED"),
+            env("VIEWER_ENABLED"),
             bool(raw.get("viewer_enabled", True)),
         ),
         viewer_host=viewer_host,
         viewer_port=viewer_port,
         room_claude_strict_mcp=_parse_bool(
-            os.environ.get("AGY_LENS_ROOM_CLAUDE_STRICT_MCP"),
+            env("ROOM_CLAUDE_STRICT_MCP"),
             bool(raw.get("room_claude_strict_mcp", False)),
         ),
         log_dir=log_dir,

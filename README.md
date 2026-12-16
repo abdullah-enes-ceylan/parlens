@@ -1,15 +1,17 @@
-# agy-lens
+# Parlens
+
+> **Your agents talk. You see everything.**
 
 **Cross-platform MCP bridge connecting Claude (Desktop & Code) and other MCP clients to Google Antigravity CLI (`agy`)** — featuring quota-aware model fallback, cancellable background jobs, purpose-built delegation tools, optional allowlisted `npm` runners, and a **zero-dependency live web viewer**.
 
 ---
 
-## Why agy-lens?
+## Why Parlens?
 
 - **Zero-dependency Live Web Viewer (`http://127.0.0.1:8765`):** Shadcn-inspired Dark/Light UI with real-time SSE, collapsible & resizable sidebar, EN/TR toggle, per-session KPI cards, folder/error/fallback filters, in-UI job cancellation, filtered Markdown export, and a live `npm` log viewer tab.
 - **3-Way Group Room Mode (You + Claude + Antigravity):** Optional shared room tab where Antigravity replies on the **left**, **your messages** sit in the **center**, and **Claude** replies on the **right** — automatically using `claude` CLI when installed, or seamlessly bridging Claude Desktop via `room_list` / `room_read` / `room_post` MCP tools.
 - **No 60-second MCP Timeout Failures:** Long-running tasks use `ask_agy_start` + `ask_agy_result` + `ask_agy_cancel` + `ask_agy_list` so clients with short MCP call timeouts never drop work.
-- **Quota-Aware Model Fallback:** Configure `fallback_models` and `quota_cooldown_s`; when a model hits rate/quota limits, `agy-lens` places it on cooldown and retries automatically with the next candidate.
+- **Quota-Aware Model Fallback:** Configure `fallback_models` and `quota_cooldown_s`; when a model hits rate/quota limits, Parlens places it on cooldown and retries automatically with the next candidate.
 - **Purpose-Built Delegation Tools:** Beyond raw `ask_agy`, expose `analyze_files`, `adversarial_review`, and `deep_search` (all read-only `plan` mode by default) plus `agy_conversations` and `agy_stats` for session resumption and usage visibility.
 - **Security by Default:** Strict `allowed_roots` sandboxing (`resolve(strict=True)` + `is_relative_to`), `shell=False` everywhere, regex validation on models & UUIDs, quota blocklist (`blocked_model_patterns`), and read-only `plan` mode as default.
 - **Cross-Platform:** Works on Windows, macOS, and Linux with clean process-tree termination (`taskkill /T /F` on Windows, `killpg` on POSIX).
@@ -29,8 +31,8 @@
 ### 1. Install
 
 ```bash
-git clone https://github.com/<your-username>/agy-lens.git
-cd agy-lens
+git clone https://github.com/<your-username>/parlens.git
+cd parlens
 python -m venv .venv
 
 # Windows
@@ -43,31 +45,31 @@ python -m venv .venv
 ### 2. Initialize Configuration
 
 ```bash
-agy-lens init
+parlens init
 ```
 
-This creates `~/.agy-lens/config.json` (or `./config.json` if you pass `-o config.json`) and prints ready-to-paste snippets for **Claude Desktop** and **Claude Code**.
+This creates `~/.parlens/config.json` (or `./config.json` if you pass `-o config.json`) and prints ready-to-paste snippets for **Claude Desktop** and **Claude Code**.
 
 ### 3. Verify Environment
 
 ```bash
-agy-lens doctor
+parlens doctor
 ```
 
 ### 4. Register in Claude Code / Claude Desktop
 
 **Claude Code:**
 ```bash
-claude mcp add -s user agy-lens -- /path/to/.venv/bin/python -m agy_lens
+claude mcp add -s user parlens -- /path/to/.venv/bin/python -m parlens
 ```
 
 **Claude Desktop (`claude_desktop_config.json`):**
 ```json
 {
   "mcpServers": {
-    "agy-lens": {
+    "parlens": {
       "command": "/path/to/.venv/bin/python",
-      "args": ["-m", "agy_lens"]
+      "args": ["-m", "parlens"]
     }
   }
 }
@@ -84,7 +86,7 @@ When the MCP server starts, the live viewer launches automatically in a backgrou
 You can also run it standalone at any time:
 
 ```bash
-agy-lens viewer --open
+parlens viewer --open
 # or on Windows:
 canli_izle.bat
 ```
@@ -128,7 +130,7 @@ Features included in the viewer:
 
 ## Configuration
 
-Copy [`config.example.json`](config.example.json) to `config.json` (in the project folder or `~/.agy-lens/config.json`).
+Copy [`config.example.json`](config.example.json) to `config.json` (in the project folder or `~/.parlens/config.json`).
 
 ```json
 {
@@ -155,7 +157,15 @@ Copy [`config.example.json`](config.example.json) to `config.json` (in the proje
 Group Rooms resume each agent's own session and send only the messages that arrived since that agent's last reply. If resuming fails quickly (expired/unknown session), the turn is retried once with a fresh session and the full recent transcript.
 
 Environment variable overrides are also supported:
-`AGY_LENS_CONFIG`, `AGY_LENS_AGY_PATH`, `AGY_LENS_ALLOWED_ROOTS`, `AGY_LENS_FALLBACK_MODELS`, `AGY_LENS_BLOCKED_MODELS`, `AGY_LENS_ENABLE_NPM`, `AGY_LENS_VIEWER_ENABLED`, `AGY_LENS_VIEWER_HOST`, `AGY_LENS_VIEWER_PORT`, `AGY_LENS_LOG_DIR`.
+`PARLENS_CONFIG`, `PARLENS_AGY_PATH`, `PARLENS_ALLOWED_ROOTS`, `PARLENS_FALLBACK_MODELS`, `PARLENS_BLOCKED_MODELS`, `PARLENS_ENABLE_NPM`, `PARLENS_VIEWER_ENABLED`, `PARLENS_VIEWER_HOST`, `PARLENS_VIEWER_PORT`, `PARLENS_LOG_DIR`.
+
+### Upgrading from agy-lens
+
+Parlens was previously called **agy-lens**. Existing setups keep working without changes:
+
+- `AGY_LENS_*` (and the older `AGY_BRIDGE_*`) environment variables are still read; `PARLENS_*` wins when both are set.
+- If only `~/.agy-lens/` exists, it is still used for config and logs.
+- MCP client configs that run `python -m agy_lens` (or the root `server.py`) still start the server, and the `agy-lens` command remains as an alias of `parlens`.
 
 ---
 

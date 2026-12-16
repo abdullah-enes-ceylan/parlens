@@ -14,7 +14,7 @@ from typing import Any
 from .config import BridgeConfig
 from .runner import BridgeError, kill_process_tree, popen_platform_kwargs
 
-log = logging.getLogger("agy-lens.npm")
+log = logging.getLogger("parlens.npm")
 
 # task -> (npm arguments, run in background)
 NPM_TASKS: dict[str, tuple[list[str], bool]] = {
