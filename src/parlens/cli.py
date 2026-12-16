@@ -50,6 +50,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "viewer_enabled": True,
         "viewer_host": "127.0.0.1",
         "viewer_port": port,
+        "allow_agy_slash_commands": False,
         "log_dir": None,
     }
     target.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")

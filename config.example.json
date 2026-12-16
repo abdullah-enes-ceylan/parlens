@@ -20,5 +20,6 @@
   "viewer_host": "127.0.0.1",
   "viewer_port": 8765,
   "room_claude_strict_mcp": false,
+  "allow_agy_slash_commands": false,
   "log_dir": null
 }

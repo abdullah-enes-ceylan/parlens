@@ -13,7 +13,7 @@
 - **No 60-second MCP Timeout Failures:** Long-running tasks use `ask_agy_start` + `ask_agy_result` + `ask_agy_cancel` + `ask_agy_list` so clients with short MCP call timeouts never drop work.
 - **Quota-Aware Model Fallback:** Configure `fallback_models` and `quota_cooldown_s`; when a model hits rate/quota limits, Parlens places it on cooldown and retries automatically with the next candidate.
 - **Purpose-Built Delegation Tools:** Beyond raw `ask_agy`, expose `analyze_files`, `adversarial_review`, and `deep_search` (all read-only `plan` mode by default) plus `agy_conversations` and `agy_stats` for session resumption and usage visibility.
-- **Security by Default:** Strict `allowed_roots` sandboxing (`resolve(strict=True)` + `is_relative_to`), `shell=False` everywhere, regex validation on models & UUIDs, quota blocklist (`blocked_model_patterns`), and read-only `plan` mode as default.
+- **Security by Default:** Strict `allowed_roots` sandboxing (`resolve(strict=True)` + `is_relative_to`), `shell=False` everywhere, regex validation on models & UUIDs, quota blocklist (`blocked_model_patterns`), prompts starting with `/` can't run agy slash commands, and read-only `plan` mode as default.
 - **Cross-Platform:** Works on Windows, macOS, and Linux with clean process-tree termination (`taskkill /T /F` on Windows, `killpg` on POSIX).
 
 ---
@@ -148,9 +148,12 @@ Copy [`config.example.json`](config.example.json) to `config.json` (in the proje
   "viewer_host": "127.0.0.1",
   "viewer_port": 8765,
   "room_claude_strict_mcp": false,
+  "allow_agy_slash_commands": false,
   "log_dir": null
 }
 ```
+
+`allow_agy_slash_commands`: `false` by default. In print mode agy runs a prompt that starts with `/` as its own command (e.g. `/model`, `/config`) instead of sending it to the model, so Parlens prefixes such prompts with a short line of text and agy treats them as a normal request. (agy's `--disable-slash-commands` is deliberately not used: it also disables `--mode plan`.) Set it to `true` only if you want Claude to run agy slash commands through the bridge.
 
 `room_claude_strict_mcp`: when `true`, Group Room turns run `claude -p` with `--strict-mcp-config`, so your MCP servers are not loaded for room replies (faster start, fewer tokens; the room Claude then has only its built-in tools).
 

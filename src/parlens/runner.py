@@ -388,7 +388,7 @@ class AgyRunner:
             cmd += ["--model", model]
         if conversation_id:
             cmd += ["--conversation", conversation_id]
-        cmd += ["--print", prompt]
+        cmd += ["--print", self._literal_prompt(prompt)]
 
         log.info(
             "%s folder=%s mode=%s model=%s conv=%s timeout=%ss",
@@ -509,6 +509,22 @@ class AgyRunner:
             raise exc_cls(f"{header}\n{body}")
 
         return f"{header}\n{body}"
+
+    # Prepended to prompts that start with "/" so agy treats them as text for the model.
+    SLASH_GUARD_PREFIX = "Request (literal text, not a command):\n"
+
+    def _literal_prompt(self, prompt: str) -> str:
+        """Stop a prompt that starts with "/" from running as an agy slash command.
+
+        In print mode agy executes a leading "/command" itself (e.g. /model, /config)
+        instead of sending it to the model. agy's --disable-slash-commands would prevent
+        that, but it also silently disables --mode plan (agy warns: "--mode plan has no
+        effect while slash command expansion is disabled"), which would drop the bridge's
+        read-only default. A short text prefix keeps plan mode intact.
+        """
+        if self.config.allow_agy_slash_commands or not prompt.lstrip().startswith("/"):
+            return prompt
+        return self.SLASH_GUARD_PREFIX + prompt
 
     # --- Async job management -----------------------------------------------
 

@@ -102,6 +102,39 @@ class TestConfigAndValidation(unittest.TestCase):
         self.assertTrue(runner._is_cooling_down("primary-model"))
         runner.cleanup_all()
 
+    def _capture_agy_cmd(self, cfg: BridgeConfig, prompt: str) -> list[str]:
+        runner = AgyRunner(cfg)
+        seen: list[list[str]] = []
+
+        def fake_exec(cmd, cwd, timeout_s, job=None):
+            seen.append(list(cmd))
+            return 0, json.dumps({"status": "SUCCESS", "response": "ok", "usage": {}}), ""
+
+        with mock.patch.object(runner, "_exec_process", side_effect=fake_exec):
+            runner.ask_sync(prompt, str(self.proj), mode="plan")
+        runner.cleanup_all()
+        return seen[0]
+
+    def test_leading_slash_prompt_is_neutralized_by_default(self) -> None:
+        cmd = self._capture_agy_cmd(self.cfg, "  /model gemini-pro")
+        sent = cmd[cmd.index("--print") + 1]
+        self.assertFalse(sent.lstrip().startswith("/"))  # agy won't run it as a command
+        self.assertTrue(sent.endswith("  /model gemini-pro"))  # original text preserved
+        # --disable-slash-commands must NOT be used: agy then ignores --mode plan.
+        self.assertNotIn("--disable-slash-commands", cmd)
+        self.assertEqual(cmd[cmd.index("--mode") + 1], "plan")
+
+    def test_normal_prompt_is_unchanged(self) -> None:
+        cmd = self._capture_agy_cmd(self.cfg, "Review src/a.py (see /tmp/x)")
+        self.assertEqual(cmd[cmd.index("--print") + 1], "Review src/a.py (see /tmp/x)")
+
+    def test_slash_commands_can_be_allowed_explicitly(self) -> None:
+        import dataclasses
+
+        cfg = dataclasses.replace(self.cfg, allow_agy_slash_commands=True)
+        cmd = self._capture_agy_cmd(cfg, "/help")
+        self.assertEqual(cmd[cmd.index("--print") + 1], "/help")
+
     def test_prompt_mentioning_quota_does_not_trigger_fallback(self) -> None:
         runner = AgyRunner(self.cfg)
         calls: list[str] = []

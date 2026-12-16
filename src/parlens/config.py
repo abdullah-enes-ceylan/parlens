@@ -138,6 +138,9 @@ class BridgeConfig:
     viewer_host: str = "127.0.0.1"
     viewer_port: int = 8765
     room_claude_strict_mcp: bool = False
+    # Security: when False (default) a prompt starting with "/" gets a short text prefix
+    # so agy sends it to the model instead of executing it as an agy slash command.
+    allow_agy_slash_commands: bool = False
     log_dir: Path = field(default_factory=lambda: default_config_home() / "logs")
     config_file: Path | None = None
 
@@ -248,6 +251,10 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         ),
         viewer_host=viewer_host,
         viewer_port=viewer_port,
+        allow_agy_slash_commands=_parse_bool(
+            env("ALLOW_AGY_SLASH_COMMANDS"),
+            bool(raw.get("allow_agy_slash_commands", False)),
+        ),
         room_claude_strict_mcp=_parse_bool(
             env("ROOM_CLAUDE_STRICT_MCP"),
             bool(raw.get("room_claude_strict_mcp", False)),
