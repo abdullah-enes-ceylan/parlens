@@ -468,6 +468,7 @@ def run_mcp_server(config: BridgeConfig | None = None) -> None:
             runner=runner,
             npm_mgr=npm_mgr,
             room_mgr=room_mgr,
+            retry_s=10,  # take over the viewer if the process that owns the port exits
         )
 
     mcp.run(transport="stdio")

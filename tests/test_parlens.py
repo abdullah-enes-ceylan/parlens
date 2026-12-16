@@ -152,6 +152,192 @@ class TestEffortAndCompact(unittest.TestCase):
         self.assertNotEqual(self._flag(seen[0], "--print"), "/compact")
 
 
+def _wait_for(pred, timeout=6.0, step=0.1):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        value = pred()
+        if value:
+            return value
+        time.sleep(step)
+    return pred()
+
+
+class TestMultiProcessLive(unittest.TestCase):
+    """Several bridge processes share one viewer: live state, jobs and cancel go through files."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        fake_agy = self.root / "agy.exe"
+        fake_agy.write_text("stub", encoding="utf-8")
+        self.cfg = BridgeConfig(agy_path=str(fake_agy), allowed_roots=[self.root], log_dir=self.root / "logs")
+        self.runners: list[AgyRunner] = []
+        self.servers: list = []
+
+    def tearDown(self) -> None:
+        for srv in self.servers:
+            srv.shutdown()
+            srv.server_close()
+        for r in self.runners:
+            r.cleanup_all()
+        self.tmp.cleanup()
+
+    def _runner(self) -> AgyRunner:
+        r = AgyRunner(self.cfg)
+        self.runners.append(r)
+        return r
+
+    def _viewer(self, runner: AgyRunner):
+        srv = start_viewer_in_background(ViewerStore(self.cfg.log_dir), host="127.0.0.1", port=0, runner=runner)
+        self.servers.append(srv)
+        return srv, f"http://127.0.0.1:{srv.server_address[1]}"
+
+    def test_board_publish_stale_and_cancel_markers(self) -> None:
+        from parlens.live import DELETE_AFTER_S, LiveBoard
+
+        board = LiveBoard(self.root / "live")
+        board.publish("a-1", [{"turn_id": "t1"}], [])
+        board.publish("b-2", [{"turn_id": "t2"}], [])
+        self.assertEqual({s["instance"] for s in board.snapshots()}, {"a-1", "b-2"})
+        self.assertEqual([s["instance"] for s in board.snapshots(exclude="a-1")], ["b-2"])
+        # A long-dead process's file is ignored and removed.
+        dead = json.loads((board.dir / "b-2.json").read_text(encoding="utf-8"))
+        dead["heartbeat"] = time.time() - DELETE_AFTER_S - 1
+        (board.dir / "b-2.json").write_text(json.dumps(dead), encoding="utf-8")
+        self.assertEqual([s["instance"] for s in board.snapshots()], ["a-1"])
+        self.assertFalse((board.dir / "b-2.json").exists())
+        # Cancel markers accept job ids only (no path traversal).
+        self.assertFalse(board.request_cancel("../../evil"))
+        self.assertTrue(board.request_cancel("0123456789ab"))
+        self.assertTrue(board.cancel_requested("0123456789ab"))
+        board.clear_cancel("0123456789ab")
+        self.assertFalse(board.cancel_requested("0123456789ab"))
+
+    def test_viewer_shows_runs_and_jobs_of_another_process_and_cancels_them(self) -> None:
+        worker = self._runner()  # the process Claude's tool call landed in
+        viewer_runner = self._runner()  # the process that owns the viewer port
+        _, base = self._viewer(viewer_runner)
+
+        def slow_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+            on_line(json.dumps({"event": "step_update", "step_update": {
+                "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file",
+                "tool_info": {"parameters": {"Path": "main.py"}}}}) + "\n")
+            for _ in range(200):
+                if job is not None and job.cancelled:
+                    raise BridgeError("Job was cancelled by user.")
+                time.sleep(0.05)
+            return 0, json.dumps({"status": "SUCCESS", "response": "late"}), ""
+
+        with mock.patch.object(worker, "_exec_stream", side_effect=slow_stream):
+            job_id = worker.start_job("look", str(self.root), mode="plan")
+
+            def get(path):
+                with urllib.request.urlopen(base + path, timeout=3) as r:
+                    return json.loads(r.read())
+
+            runs = _wait_for(lambda: get("/api/live")["runs"])
+            self.assertEqual(runs[0]["current"], "read_file: main.py")
+            jobs = get("/api/jobs")
+            self.assertEqual([(j["job_id"], j["status"]) for j in jobs], [(job_id, "RUNNING")])
+
+            req = urllib.request.Request(base + f"/api/jobs/{job_id}/cancel", data=b"{}", method="POST",
+                                         headers={"Content-Type": "application/json"})
+            with urllib.request.urlopen(req, timeout=3) as r:
+                self.assertTrue(json.loads(r.read())["ok"])
+            # The worker process picks up the cancel marker within about a second.
+            self.assertTrue(_wait_for(lambda: worker.list_jobs()[0]["status"] == "CANCELLED"))
+            with self.assertRaises(BridgeError) as ctx:
+                worker.get_job_result(job_id, 5)
+            self.assertIn("CANCELLED", str(ctx.exception))
+            self.assertFalse(worker.live_board.cancel_requested(job_id))  # marker consumed
+            # Once nothing runs, the run disappears from the merged live view.
+            self.assertTrue(_wait_for(lambda: not get("/api/live")["runs"]))
+
+    @unittest.skipUnless(sys.platform == "win32", "exclusive bind is Windows-specific")
+    def test_viewer_port_is_exclusive_on_windows(self) -> None:
+        from parlens.viewer import _BridgeHTTPServer, _ViewerHandler
+
+        first, _ = self._viewer(self._runner())
+        with self.assertRaises(OSError):
+            _BridgeHTTPServer(("127.0.0.1", first.server_address[1]), _ViewerHandler, store=ViewerStore(self.cfg.log_dir))
+
+    def test_second_process_takes_over_the_viewer_when_the_owner_exits(self) -> None:
+        first, base = self._viewer(self._runner())
+        port = first.server_address[1]
+        self.assertIsNone(start_viewer_in_background(
+            ViewerStore(self.cfg.log_dir), host="127.0.0.1", port=port, runner=self._runner(), retry_s=0.2))
+        self.servers.remove(first)
+        first.shutdown()
+        first.server_close()
+
+        def health():
+            try:
+                with urllib.request.urlopen(base + "/api/health", timeout=1) as r:
+                    return r.status == 200
+            except OSError:
+                return False
+
+        self.assertTrue(_wait_for(health, timeout=8))
+
+
+class TestEmptyReply(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        fake_agy = self.root / "agy.exe"
+        fake_agy.write_text("stub", encoding="utf-8")
+        self.runner = AgyRunner(BridgeConfig(agy_path=str(fake_agy), allowed_roots=[self.root], log_dir=self.root / "logs"))
+        self.runner.agy_brain_dir = self.root / "brain"
+        self.conv = "0a12deb8-cf70-48fb-bf55-05698d5bdc8a"
+
+    def tearDown(self) -> None:
+        self.runner.cleanup_all()
+        self.tmp.cleanup()
+
+    def _ask(self, lines: list[str]) -> str:
+        def fake(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+            for line in lines:
+                on_line(line)
+            return 0, "".join(lines), ""
+
+        with mock.patch.object(self.runner, "_exec_stream", side_effect=fake):
+            return self.runner.ask_sync("q", str(self.root), mode="plan")
+
+    def _result(self) -> str:
+        return json.dumps({"event": "result", "result": {"conversation_id": self.conv, "status": "SUCCESS",
+                                                         "response": "", "usage": {}}}) + "\n"
+
+    def test_error_step_in_stream_explains_the_empty_reply(self) -> None:
+        err = json.dumps({"event": "step_update", "step_update": {"step_index": 4, "state": "ERROR", "step_type": "tool",
+                                                                  "error": "user denied permission to run command"}}) + "\n"
+        out = self._ask([err, self._result()])
+        self.assertIn("without a reply", out)
+        self.assertIn("user denied permission", out)
+
+    def test_falls_back_to_agy_transcript(self) -> None:
+        logs = self.root / "brain" / self.conv / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_text(
+            json.dumps({"step_index": 1, "status": "DONE"}) + "\n"
+            + json.dumps({"step_index": 4, "source": "MODEL", "status": "ERROR",
+                          "error": "permission check failed for unsandboxed Get-ChildItem"}) + "\n",
+            encoding="utf-8",
+        )
+        out = self._ask([self._result()])
+        self.assertIn("permission check failed", out)
+
+    def test_old_errors_from_earlier_turns_are_not_reported(self) -> None:
+        logs = self.root / "brain" / self.conv / ".system_generated" / "logs"
+        logs.mkdir(parents=True)
+        (logs / "transcript.jsonl").write_text(
+            json.dumps({"status": "ERROR", "error": "old failure"}) + "\n" + json.dumps({"status": "DONE"}) + "\n",
+            encoding="utf-8",
+        )
+        out = self._ask([self._result()])
+        self.assertIn("without a reply", out)
+        self.assertNotIn("old failure", out)
+
+
 class TestWatchdog(unittest.TestCase):
     """The inactivity watchdog, exercised with real child processes."""
 

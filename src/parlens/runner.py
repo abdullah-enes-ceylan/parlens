@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .config import IS_WINDOWS, BridgeConfig
+from .live import HEARTBEAT_S, LiveBoard
 
 log = logging.getLogger("parlens.runner")
 
@@ -155,6 +156,7 @@ class _StreamState:
         self.result: dict[str, Any] | None = None
         self.steps = 0
         self.step_types: set[str] = set()
+        self.last_error: str | None = None  # error text of the most recent failed step
         self._text: list[str] = []
 
     def feed(self, raw: str) -> tuple[str | None, bool]:
@@ -178,6 +180,10 @@ class _StreamState:
         if kind == "step_update" and isinstance(obj.get("step_update"), dict):
             step = obj["step_update"]
             self.step_types.add(str(step.get("step_type") or ""))
+            if isinstance(step.get("error"), str) and step["error"].strip():
+                self.last_error = step["error"].strip()
+            elif str(step.get("state") or "").upper() in ("ERROR", "FAILED"):
+                self.last_error = f"{describe_step(step)} failed"
             if step.get("step_type") == "agent_response" and isinstance(step.get("text_delta"), str):
                 self._text.append(step["text_delta"])
             done = step.get("state") == "DONE"
@@ -206,15 +212,25 @@ class AgyRunner:
         self._cooldowns_lock = threading.Lock()
         self._models_cache: tuple[float, str] | None = None
         self._models_cache_ttl_s = 300.0
-        # turn_id -> live progress of a running agy call (for the viewer; in memory only)
+        # turn_id -> live progress of a running agy call (for the viewer)
         self._live: dict[str, dict[str, Any]] = {}
         self._live_lock = threading.Lock()
+        # Shared with other bridge processes: only one of them owns the viewer port.
+        self.live_board = LiveBoard(config.log_dir / "live")
+        self.live_instance = LiveBoard.new_instance_id()
+        self._live_dirty = False
+        # Where agy keeps per-conversation transcripts (used to explain an empty reply).
+        self.agy_brain_dir = Path.home() / ".gemini" / "antigravity-cli" / "brain"
+        self._publisher: threading.Thread | None = None
+        self._publisher_stop = threading.Event()
 
     # --- Live progress (watchdog life signals) --------------------------------
 
     def _live_start(self, turn_id: str, job: JobRecord | None, folder: str) -> None:
+        self._ensure_publisher()
         now = time.time()
         with self._live_lock:
+            self._live_dirty = True
             self._live[turn_id] = {
                 "turn_id": turn_id,
                 "job_id": job.job_id if job else None,
@@ -232,6 +248,7 @@ class AgyRunner:
             if entry is None:
                 return
             entry["last_signal"] = time.time()
+            self._live_dirty = True
             if current:
                 entry["current"] = current
             if step_done:
@@ -240,6 +257,52 @@ class AgyRunner:
     def _live_end(self, turn_id: str) -> None:
         with self._live_lock:
             self._live.pop(turn_id, None)
+            self._live_dirty = True
+
+    def _ensure_publisher(self) -> None:
+        if self._publisher is not None or self._publisher_stop.is_set():
+            return
+        with self._live_lock:
+            if self._publisher is None:
+                self._publisher = threading.Thread(target=self._publish_loop, name="parlens-live", daemon=True)
+                self._publisher.start()
+
+    def _publish_loop(self) -> None:
+        """Once a second: honour cross-process cancel requests, then publish live state.
+
+        Writes happen at most once a second (agy emits many lines per second while it
+        streams text) and at least every HEARTBEAT_S while there is anything to report,
+        so other processes can tell a live bridge from a dead one even while agy is
+        silently thinking.
+        """
+        last_write = 0.0
+        published = False
+        while not self._publisher_stop.wait(1.0):
+            try:
+                self._apply_cancel_requests()
+                with self._live_lock:
+                    dirty, self._live_dirty = self._live_dirty, False
+                runs = self.live_status()
+                jobs = self.list_jobs()
+                now = time.monotonic()
+                if runs or jobs:
+                    if dirty or not published or now - last_write >= HEARTBEAT_S:
+                        self.live_board.publish(self.live_instance, runs, jobs)
+                        last_write, published = now, True
+                elif published:
+                    self.live_board.withdraw(self.live_instance)
+                    published = False
+            except Exception as e:  # live state is best effort; never disturb agy runs
+                log.debug("live publish failed: %s", e)
+
+    def _apply_cancel_requests(self) -> None:
+        with self._jobs_lock:
+            running = [j for j in self._jobs.values() if not (j.future and j.future.done()) and not j.cancelled]
+        for job in running:
+            if self.live_board.cancel_requested(job.job_id):
+                log.info("cancel requested by another bridge process for job=%s", job.job_id)
+                self.cancel_job(job.job_id)
+                self.live_board.clear_cancel(job.job_id)
 
     def live_status(self) -> list[dict[str, Any]]:
         """Snapshot of running agy calls: current step and seconds since the last life signal."""
@@ -837,6 +900,14 @@ class AgyRunner:
         conv = data.get("conversation_id")
         response = str(data.get("response") or "").strip()
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        if not response:
+            # agy ended its turn without writing a reply, typically because a step failed
+            # (e.g. a shell command was denied in plan mode). Say why instead of "(empty output)".
+            reason = stream.last_error or self._transcript_last_error(conv or conversation_id)
+            response = (
+                "[bridge] agy ended its turn without a reply."
+                + (f" Last step error: {truncate(reason, 600)}" if reason else "")
+            )
 
         self._emit({
             "event": "response",
@@ -878,6 +949,31 @@ class AgyRunner:
             raise exc_cls(f"{header}\n{body}")
 
         return f"{header}\n{body}"
+
+    def _transcript_last_error(self, conversation_id: str | None) -> str | None:
+        """Error of the conversation's last step, read from agy's own transcript log (best effort)."""
+        if not conversation_id or not CONVERSATION_RE.fullmatch(conversation_id):
+            return None
+        path = self.agy_brain_dir / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+        try:
+            with path.open("rb") as f:
+                f.seek(0, os.SEEK_END)
+                f.seek(max(0, f.tell() - 65536))
+                tail = f.read().decode("utf-8", errors="replace")
+        except OSError:
+            return None
+        for line in reversed(tail.splitlines()):
+            try:
+                rec = json.loads(line)
+            except ValueError:
+                continue  # first line of the tail may be cut
+            if not isinstance(rec, dict):
+                return None
+            # Only the very last step counts: an older error belongs to an earlier turn.
+            if str(rec.get("status") or "").upper() == "ERROR" and isinstance(rec.get("error"), str):
+                return rec["error"].strip()
+            return None
+        return None
 
     # Prepended to prompts that start with "/" so agy treats them as text for the model.
     SLASH_GUARD_PREFIX = "Request (literal text, not a command):\n"
@@ -944,6 +1040,7 @@ class AgyRunner:
         cwd = self.validate_request(prompt, folder, model, eff_mode, conversation_id)
         self.normalize_effort(effort)  # fail fast on an invalid level
         self._prune_jobs()
+        self._ensure_publisher()
 
         job_id = uuid.uuid4().hex[:12]
         turn_id = uuid.uuid4().hex[:12]
@@ -1070,3 +1167,8 @@ class AgyRunner:
             if proc is not None:
                 kill_process_tree(proc)
         self._executor.shutdown(wait=False, cancel_futures=True)
+        self._publisher_stop.set()
+        try:
+            self.live_board.withdraw(self.live_instance)
+        except OSError:
+            pass

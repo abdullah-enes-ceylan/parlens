@@ -5,6 +5,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import logging
+import socket
 import sys
 import threading
 import time
@@ -14,7 +15,8 @@ from pathlib import Path
 from typing import Any
 
 from . import __version__
-from .config import load_config
+from .config import IS_WINDOWS, load_config
+from .live import LiveBoard
 
 log = logging.getLogger("parlens.viewer")
 
@@ -1261,6 +1263,7 @@ const state = {
   collapsedCards: new Set(),
   runningJobsCount: 0,
   live: { available: false, byTurn: new Map(), fetchedAt: 0 },  // /api/live snapshot
+  liveSeen: new Map(),  // turn_id -> last time /api/live reported it running
   npmLogs: [],
   selectedLog: null,
   rooms: [],
@@ -1732,10 +1735,8 @@ function render() {
     `);
 
     if (isReq && ev.turn_id && !completedTurns.has(ev.turn_id)) {
-      const run = state.live.byTurn.get(ev.turn_id);
-      const ageS = (Date.now() - new Date(ev.ts).getTime()) / 1000;
-      if (state.live.available && !run && ageS > 15) {
-        // The bridge that owns the runner doesn't know this call: it ended without a reply.
+      if (isNoReply(ev)) {
+        // No bridge process is running this call any more, yet no reply was recorded.
         parts.push(`
           <article class="card">
             <div class="card-body" style="color:var(--muted)">${t("noReply")}</div>
@@ -1773,7 +1774,21 @@ function fmtDur(sec) {
   return m < 60 ? `${m}m ${s}s` : `${Math.floor(m / 60)}h ${m % 60}m`;
 }
 
+// A pending request counts as "no reply" only when no bridge process reports it running:
+// never seen running and older than 15s, or gone from the live list for 6s (grace period
+// for the reply line to reach the viewer after the run ends).
+function isNoReply(ev) {
+  if (!state.live.available || !state.live.fetchedAt || state.live.byTurn.has(ev.turn_id)) return false;
+  const seenAt = state.liveSeen.get(ev.turn_id);
+  if (seenAt !== undefined) return Date.now() - seenAt > 6000;
+  return (Date.now() - new Date(ev.ts).getTime()) / 1000 > 15;
+}
+
 function updatePendingTimers() {
+  // A pending card whose run has ended without a reply: switch it to the "no reply" card.
+  for (const card of document.querySelectorAll(".card.pending")) {
+    if (isNoReply({ turn_id: card.dataset.turn, ts: card.dataset.pendingTs })) { render(); return; }
+  }
   const sinceFetch = state.live.fetchedAt ? (Date.now() - state.live.fetchedAt) / 1000 : 0;
   document.querySelectorAll(".card.pending").forEach(card => {
     const t0 = new Date(card.dataset.pendingTs).getTime();
@@ -1802,14 +1817,16 @@ async function pollLive() {
     const r = await fetch("/api/live");
     if (!r.ok) return;
     const data = await r.json();
-    const before = state.live.byTurn.size;
+    const before = [...state.live.byTurn.keys()].sort().join(",");
     state.live = {
       available: Boolean(data.available),
       byTurn: new Map((data.runs || []).map(x => [x.turn_id, x])),
       fetchedAt: Date.now(),
     };
-    // A run appeared/disappeared: re-render so pending vs. "no reply" cards are right.
-    if (state.live.byTurn.size !== before) render();
+    for (const id of state.live.byTurn.keys()) state.liveSeen.set(id, state.live.fetchedAt);
+    if (state.liveSeen.size > 500) state.liveSeen = new Map([...state.liveSeen].slice(-200));
+    // The set of running calls changed (compare ids, not counts: one may end as another starts).
+    if ([...state.live.byTurn.keys()].sort().join(",") !== before) render();
     else updatePendingTimers();
   } catch (_) {}
 }
@@ -2246,8 +2263,15 @@ pollJobs();
 
 
 class _BridgeHTTPServer(ThreadingHTTPServer):
-    allow_reuse_address = True
+    # On Windows SO_REUSEADDR lets a second process bind the same port as well, and requests
+    # are then split between them at random. There the port is bound exclusively instead.
+    allow_reuse_address = not IS_WINDOWS
     daemon_threads = True
+
+    def server_bind(self) -> None:
+        if IS_WINDOWS and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        super().server_bind()
 
     def __init__(
         self,
@@ -2262,12 +2286,44 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
         self.runner = runner
         self.npm_mgr = npm_mgr
         self.room_mgr = room_mgr
+        self.live_board = LiveBoard(store.log_dir / "live")
         super().__init__(server_address, handler_cls)
         # Host names a browser may legitimately use to reach this viewer (DNS-rebinding guard).
         bound = str(server_address[0]).strip().lower()
         self.allowed_hosts = set(_LOOPBACK_HOSTS)
         if bound not in _WILDCARD_HOSTS:
             self.allowed_hosts.add(bound.strip("[]"))
+
+    # --- Live state merged across bridge processes ------------------------------
+
+    def _other_snapshots(self) -> list[dict[str, Any]]:
+        own = getattr(self.runner, "live_instance", None)
+        return self.live_board.snapshots(exclude=own)
+
+    def merged_live(self) -> list[dict[str, Any]]:
+        runner = self.runner
+        runs = list(runner.live_status()) if runner and hasattr(runner, "live_status") else []
+        for snap in self._other_snapshots():
+            runs.extend(r for r in snap.get("runs", []) if isinstance(r, dict))
+        return runs
+
+    def merged_jobs(self) -> list[dict[str, Any]]:
+        jobs = list(self.runner.list_jobs()) if self.runner else []
+        for snap in self._other_snapshots():
+            jobs.extend(j for j in snap.get("jobs", []) if isinstance(j, dict))
+        return jobs
+
+    def cancel_any_job(self, job_id: str) -> bool:
+        """Cancel a job here, or ask the bridge process that runs it to cancel it."""
+        if self.runner and self.runner.cancel_job(job_id):
+            return True
+        running_elsewhere = any(
+            j.get("job_id") == job_id and j.get("status") == "RUNNING"
+            for snap in self._other_snapshots()
+            for j in snap.get("jobs", [])
+            if isinstance(j, dict)
+        )
+        return running_elsewhere and self.live_board.request_cancel(job_id)
 
     def handle_error(self, request: Any, client_address: Any) -> None:
         exc = sys.exc_info()[1]
@@ -2408,15 +2464,12 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             self._send_json(store.compute_stats())
             return
         if path == "/api/jobs":
-            jobs = self.server.runner.list_jobs() if self.server.runner else []
-            self._send_json(jobs)
+            self._send_json(self.server.merged_jobs())
             return
         if path == "/api/live":
-            # Live progress of running agy calls (current step, seconds since last life signal).
-            # Only known when the viewer runs inside the bridge process that owns the runner.
-            runner = self.server.runner
-            runs = runner.live_status() if runner and hasattr(runner, "live_status") else []
-            self._send_json({"available": bool(runner), "runs": runs})
+            # Running agy calls of every bridge process (current step, seconds since last signal).
+            self.server.live_board.prune_cancel_markers()
+            self._send_json({"available": bool(self.server.runner), "runs": self.server.merged_live()})
             return
         if path == "/api/rooms":
             rm = self.server.room_mgr
@@ -2468,7 +2521,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         path = parsed.path
         if path.startswith("/api/jobs/") and path.endswith("/cancel"):
             job_id = urllib.parse.unquote(path[len("/api/jobs/") : -len("/cancel")])
-            ok = bool(self.server.runner and self.server.runner.cancel_job(job_id))
+            ok = self.server.cancel_any_job(job_id)
             self._send_json({"ok": ok, "job_id": job_id}, status=200 if ok else 404)
             return
         if path == "/api/rooms":
@@ -2576,24 +2629,39 @@ def start_viewer_in_background(
     runner: Any = None,
     npm_mgr: Any = None,
     room_mgr: Any = None,
+    retry_s: float = 0,
 ) -> _BridgeHTTPServer | None:
-    """Start the live viewer in a daemon thread; skip silently if port is already bound."""
-    try:
-        server = _BridgeHTTPServer(
-            (host, port),
-            _ViewerHandler,
-            store=store,
-            runner=runner,
-            npm_mgr=npm_mgr,
-            room_mgr=room_mgr,
-        )
-    except OSError as e:
-        log.info("viewer port (%s:%s) already in use: %s", host, port, e)
-        return None
+    """Start the live viewer in a daemon thread.
 
-    thread = threading.Thread(target=server.serve_forever, name="parlens-viewer", daemon=True)
-    thread.start()
-    log.info("live viewer started: http://%s:%s", host, port)
+    If the port is taken (usually by another Parlens process of the same client), keep
+    retrying in the background, so this process takes over the viewer when that one exits.
+    """
+
+    def _try_start() -> _BridgeHTTPServer | None:
+        try:
+            server = _BridgeHTTPServer(
+                (host, port),
+                _ViewerHandler,
+                store=store,
+                runner=runner,
+                npm_mgr=npm_mgr,
+                room_mgr=room_mgr,
+            )
+        except OSError:
+            return None
+        threading.Thread(target=server.serve_forever, name="parlens-viewer", daemon=True).start()
+        log.info("live viewer started: http://%s:%s", host, port)
+        return server
+
+    server = _try_start()
+    if server is None and retry_s > 0:
+        log.info("viewer port %s:%s is in use; will take over when it frees up", host, port)
+
+        def _retry() -> None:
+            while _try_start() is None:
+                time.sleep(retry_s)
+
+        threading.Thread(target=_retry, name="parlens-viewer-retry", daemon=True).start()
     return server
 
 
