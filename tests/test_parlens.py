@@ -338,6 +338,68 @@ class TestEmptyReply(unittest.TestCase):
         self.assertNotIn("old failure", out)
 
 
+class TestRoomClaudeTurn(unittest.TestCase):
+    """Claude CLI room turns: permission mode, prompt via stdin, clean env, atomic index."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        fake = self.root / "agy.exe"
+        fake.write_text("stub", encoding="utf-8")
+        self.cfg = BridgeConfig(agy_path=str(fake), allowed_roots=[self.root], log_dir=self.root / "logs")
+        self.rm = RoomManager(self.cfg, AgyRunner(self.cfg))
+        self.rm.claude_path = str(fake)
+
+    def tearDown(self) -> None:
+        self.rm.cleanup_all()
+        self.tmp.cleanup()
+
+    def _turn(self, mode: str) -> dict:
+        seen: dict = {}
+
+        class FakeProc:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                seen["input"] = input
+                return json.dumps({"result": "ok", "session_id": "s1"}), ""
+
+        def fake_popen(cmd, **kw):
+            seen["cmd"], seen["kw"] = list(cmd), kw
+            return FakeProc()
+
+        room = self.rm.create_room("t", str(self.root), mode=mode)
+        self.rm._append_message(room["room_id"], {"sender": "user", "text": "secret task text"})
+        with mock.patch.dict("os.environ", {"CLAUDECODE": "1"}), \
+                mock.patch("parlens.room.subprocess.Popen", side_effect=fake_popen):
+            self.rm._run_claude_cli_turn(room["room_id"], self.rm.get_room(room["room_id"]))
+        seen["last"] = self.rm.get_messages(room["room_id"])[-1]
+        return seen
+
+    def test_room_mode_is_passed_as_permission_mode(self) -> None:
+        for mode, expected in (("plan", "plan"), ("accept-edits", "acceptEdits"), ("auto", "auto")):
+            cmd = self._turn(mode)["cmd"]
+            self.assertEqual(cmd[cmd.index("--permission-mode") + 1], expected, mode)
+
+    def test_prompt_goes_through_stdin_and_env_is_clean(self) -> None:
+        seen = self._turn("plan")
+        self.assertNotIn("secret task text", " ".join(seen["cmd"]))  # not on the command line
+        self.assertIn("secret task text", seen["input"])
+        self.assertIs(seen["kw"]["stdin"], __import__("subprocess").PIPE)
+        self.assertNotIn("CLAUDECODE", seen["kw"]["env"])
+        self.assertEqual((seen["last"]["sender"], seen["last"]["text"]), ("claude", "ok"))
+
+    def test_room_index_is_written_atomically(self) -> None:
+        self.rm.create_room("a", str(self.root))
+        rooms_dir = self.rm.index_path.parent
+        self.assertEqual([p.name for p in rooms_dir.glob(".*.tmp")], [])  # no leftovers
+        with mock.patch("parlens.room._replace_with_retry", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.rm.create_room("b", str(self.root))
+        # The failed write never touched the real index: room "a" is still readable.
+        self.assertEqual([r["name"] for r in self.rm.list_rooms()], ["a"])
+
+
 class TestWatchdog(unittest.TestCase):
     """The inactivity watchdog, exercised with real child processes."""
 

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import IS_WINDOWS, BridgeConfig
+from .live import _replace_with_retry
 from .runner import ALLOWED_MODES, AgyRunner, BridgeError, kill_process_tree, popen_platform_kwargs, truncate
 
 log = logging.getLogger("parlens.room")
@@ -31,6 +32,22 @@ SYSTEM_NOTE_CHARS = 300
 # itself (expired/unknown id), not the actual work; it is retried once with a fresh
 # session and the full transcript. Slower failures are not retried (would double cost).
 RESUME_RETRY_MAX_S = 60.0
+
+
+# Room mode -> `claude --permission-mode`. Without it a Claude turn ignored the room's mode,
+# so a read-only (plan) room could still let Claude edit files.
+CLAUDE_PERMISSION_MODES = {"plan": "plan", "accept-edits": "acceptEdits", "auto": "auto"}
+
+
+def claude_turn_env() -> dict[str, str]:
+    """Environment for a `claude -p` room turn.
+
+    CLAUDECODE is set inside Claude Code sessions; if the bridge was started from one,
+    a child `claude` would refuse to run ("cannot be launched inside another session").
+    """
+    env = dict(os.environ)
+    env.pop("CLAUDECODE", None)
+    return env
 
 
 def discover_claude_path(configured: str | None = None) -> str | None:
@@ -135,7 +152,10 @@ class RoomManager:
             return {}
 
     def _save_index(self, data: dict[str, dict[str, Any]]) -> None:
-        self.index_path.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        # Atomic: a crash or a concurrent reader never sees a half-written index.
+        tmp = self.index_path.with_name(f".{self.index_path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+        _replace_with_retry(tmp, self.index_path)
 
     def _room_file(self, room_id: str) -> Path:
         if not re.fullmatch(r"[A-Za-z0-9_-]{4,40}", room_id):
@@ -439,7 +459,10 @@ class RoomManager:
             prompt, included_seq = self._build_room_context(
                 room_id, for_agent="Claude", own_sender="claude", since_seq=since_seq
             )
-            cmd = [self.claude_path, "-p", prompt, "--output-format", "json"]
+            # The prompt goes through stdin: the room context can exceed the Windows
+            # command-line limit (~32 KB; 8 KB through a .cmd shim, which also expands % & | ^).
+            cmd = [self.claude_path, "-p", "--output-format", "json"]
+            cmd += ["--permission-mode", CLAUDE_PERMISSION_MODES.get(str(meta.get("mode") or "plan"), "plan")]
             if meta.get("claude_model"):
                 cmd += ["--model", str(meta["claude_model"])]
             if session:
@@ -450,20 +473,21 @@ class RoomManager:
             proc = subprocess.Popen(
                 cmd,
                 cwd=meta["folder"],
-                stdin=subprocess.DEVNULL,
+                stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
                 stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 shell=False,
+                env=claude_turn_env(),
                 **popen_platform_kwargs(),
             )
             with self._lock:
                 self._claude_procs.setdefault(room_id, []).append(proc)
             try:
                 try:
-                    out, err = proc.communicate(timeout=300)
+                    out, err = proc.communicate(input=prompt, timeout=300)
                 except subprocess.TimeoutExpired:
                     kill_process_tree(proc)
                     raise BridgeError("claude did not finish within 300s") from None
