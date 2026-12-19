@@ -59,7 +59,7 @@ FAILURE_HELP = {
 }
 SERVICE_DOWN = (
     "The Parlens service is not running, and rooms run only there. "
-    "Start it with Parlens-Service.bat or `parlens service start`."
+    "Start it with `parlens service start --open` (or Parlens-Service.bat on Windows)."
 )
 
 

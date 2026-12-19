@@ -9,7 +9,7 @@
 ## Why Parlens?
 
 - **Zero-dependency Live Web Viewer (`http://127.0.0.1:8765`):** Shadcn-inspired Dark/Light UI with real-time SSE, collapsible & resizable sidebar, EN/TR toggle, per-session KPI cards, folder/error/fallback filters, in-UI job cancellation, filtered Markdown export, and a live `npm` log viewer tab.
-- **3-Way Group Room Mode (You + Claude + Antigravity):** Optional shared room tab, run by the Parlens service (`Parlens-Service.bat`), where Antigravity replies on the **left**, **your messages** sit in the **center**, and **Claude** replies on the **right** — automatically using `claude` CLI when installed, or seamlessly bridging Claude Desktop via `room_list` / `room_read` / `room_post` MCP tools.
+- **3-Way Group Room Mode (You + Claude + Antigravity):** Optional shared room tab, run by the Parlens service (`parlens service start --open`), where Antigravity replies on the **left**, **your messages** sit in the **center**, and **Claude** replies on the **right** — automatically using `claude` CLI when installed, or seamlessly bridging Claude Desktop via `room_list` / `room_read` / `room_post` MCP tools.
 - **No 60-second MCP Timeout Failures:** Long-running tasks use `ask_agy_start` + `ask_agy_result` + `ask_agy_cancel` + `ask_agy_list` so clients with short MCP call timeouts never drop work.
 - **Quota-Aware Model Fallback:** Configure `fallback_models` and `quota_cooldown_s`; when a model hits rate/quota limits, Parlens places it on cooldown and retries automatically with the next candidate.
 - **Purpose-Built Delegation Tools:** Beyond raw `ask_agy`, expose `analyze_files`, `adversarial_review`, and `deep_search` (all read-only `plan` mode by default) plus `agy_conversations` and `agy_stats` for session resumption and usage visibility.
@@ -97,18 +97,20 @@ parlens service stop
 parlens service run            # run it in this console instead (same as `parlens viewer`)
 ```
 
-### Parlens-Service.bat (Windows)
+### Starter Scripts (Windows, macOS & Linux)
 
-`Parlens-Service.bat` is a one-click starter for the service, so you don't need a console. Put it in your Parlens install folder, next to the `.venv` folder (and the `config.json`, if you use one), and make a desktop shortcut to it.
+If you installed via `pip install parlens`, you can run `parlens service start --open` directly on **Windows, macOS, and Linux** — no script required.
 
-Double-click it:
+For source / `.venv` installs, the repository also includes interactive one-step starters:
 
-- **Service not running:** it starts the service in the background (no console window stays open) and opens the viewer in your browser. If the service can't start, it shows why and what to do, and waits for a key press.
-- **Service already running:** it shows the service's address and offers a short menu: open the viewer, restart the service (e.g. after updating Parlens), stop it, or close the window.
+- **Windows (`Parlens-Service.bat`):** Put it next to `.venv` (and `config.json`, if used) and double-click it (or create a desktop shortcut).
+  - **Service not running:** starts the service hidden in the background (`pythonw.exe`) and opens the viewer in your browser.
+  - **Service already running:** shows the address and a short menu (open viewer, restart, stop, or close).
+  - Console usage: `Parlens-Service.bat start | stop | restart | status`.
+- **macOS & Linux (`parlens-service.sh`):** Same interactive menu and CLI actions (`./parlens-service.sh start | stop | restart | status`). Uses `.venv/bin/python` if present, otherwise falls back to `parlens` on `PATH`.
+  - On macOS, you can rename/copy it to `Parlens-Service.command` (`chmod +x Parlens-Service.command`) to double-click it from Finder.
 
-From a console it takes the same actions as `parlens service`: `Parlens-Service.bat start`, `stop`, `restart` or `status`. It uses the Python in `.venv` and, unless `PARLENS_CONFIG` is already set, the `config.json` next to it. The service writes its log to `service.log` in `log_dir`.
-
-On macOS and Linux, use `parlens service start --open` instead.
+In all cases, the service writes its log to `service.log` in `log_dir`.
 
 How the service fits with your MCP client:
 

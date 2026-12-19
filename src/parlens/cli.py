@@ -109,7 +109,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     elif health:
         print(f"Parlens service: not running; a bridge's fallback viewer answers at {client.base} (no rooms)")
     else:
-        print(f"Parlens service: not running (configured for {client.base}); start it with Parlens-Service.bat")
+        print(f"Parlens service: not running (configured for {client.base}); start it with `parlens service start --open` (or Parlens-Service.bat on Windows)")
 
     return 0 if ok else 1
 
