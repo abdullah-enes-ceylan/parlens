@@ -58,6 +58,17 @@ def _is_error_event(ev: dict[str, Any]) -> bool:
     return kind == "response" and bool(ev.get("status")) and ev.get("status") != "SUCCESS"
 
 
+def _is_room_item(item: dict[str, Any]) -> bool:
+    """True for log events, live runs and jobs that belong to a room turn (tool "room_*").
+
+    Room turns go through the same runner and chat.jsonl as MCP calls, but their prompt is
+    the room transcript, not a message from Claude. They are shown only in the Room tab;
+    the stream panel (conversation list, SSE, live runs, job count) leaves them out.
+    Stats still count them, so total usage stays complete.
+    """
+    return str(item.get("tool") or "").startswith("room_")
+
+
 class _ConvIndex:
     """Incremental in-memory index over chat.jsonl.
 
@@ -107,7 +118,7 @@ class _ConvIndex:
         return {
             "key": key, "conversation_id": None, "folder": "", "first_ts": "", "last_ts": "",
             "first_seq": 0, "last_seq": 0, "count": 0, "preview": "", "errors": 0,
-            "fallbacks": 0, "tokens": 0, "cache_tokens": 0, "spans": [],
+            "fallbacks": 0, "tokens": 0, "cache_tokens": 0, "room": False, "spans": [],
         }
 
     def _merge(self, src_key: str, dst_key: str) -> None:
@@ -127,6 +138,7 @@ class _ConvIndex:
             dst["last_seq"], dst["last_ts"] = src["last_seq"], src["last_ts"]
         for k in ("count", "errors", "fallbacks", "tokens", "cache_tokens"):
             dst[k] += src[k]
+        dst["room"] = bool(src.get("room") or dst.get("room"))
         dst["spans"] = sorted(src["spans"] + dst["spans"])
 
     def ingest(self, ev: dict[str, Any], seq: int, start: int, length: int) -> None:
@@ -153,6 +165,8 @@ class _ConvIndex:
             g["folder"] = folder
         if folder:
             self.folders.add(folder)
+        if _is_room_item(ev):
+            g["room"] = True
         g["count"] += 1
         g["last_seq"] = seq
         g["last_ts"] = str(ev.get("ts") or g["last_ts"])
@@ -311,8 +325,8 @@ class ViewerStore:
         with self._index_lock:
             self._refresh_index_locked()
             idx = self._index
-            groups = list(idx.groups.values())
-            folders = sorted({_folder_basename(f) for f in idx.folders if _folder_basename(f)})
+            groups = [g for g in idx.groups.values() if not g.get("room")]
+            folders = sorted({_folder_basename(g["folder"]) for g in groups if _folder_basename(g["folder"])})
             last = idx.seq
         if folder and folder != "ALL":
             groups = [g for g in groups if _folder_basename(g["folder"]) == folder]
@@ -2513,7 +2527,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/events":
             # Legacy: full history. The UI no longer uses this (see /api/conversations).
-            self._send_json(store.read_all_events())
+            self._send_json([ev for ev in store.read_all_events() if not _is_room_item(ev)])
             return
         if path == "/api/conversations":
             qs = urllib.parse.parse_qs(parsed.query)
@@ -2542,12 +2556,13 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             self._send_json(store.compute_stats())
             return
         if path == "/api/jobs":
-            self._send_json(self.server.merged_jobs())
+            self._send_json([j for j in self.server.merged_jobs() if not _is_room_item(j)])
             return
         if path == "/api/live":
             # Running agy calls of every bridge process (current step, seconds since last signal).
             self.server.live_board.prune_cancel_markers()
-            self._send_json({"available": bool(self.server.runner), "runs": self.server.merged_live()})
+            runs = [r for r in self.server.merged_live() if not _is_room_item(r)]
+            self._send_json({"available": bool(self.server.runner), "runs": runs})
             return
         if path == "/api/models":
             runner = self.server.runner
@@ -2700,7 +2715,11 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 new_events, offset, file_seq = store.read_events_from_offset(offset, file_seq)
                 if file_seq < sent_seq:
                     sent_seq = 0
-                to_send = [ev for ev in new_events if ev.get("_seq", 0) > sent_seq]
+                fresh = [ev for ev in new_events if ev.get("_seq", 0) > sent_seq]
+                # Room turns belong to the Room tab only: skip them, but move past them.
+                to_send = [ev for ev in fresh if not _is_room_item(ev)]
+                if fresh and not to_send:
+                    sent_seq = max(int(ev.get("_seq", 0)) for ev in fresh)
                 if to_send:
                     store.refresh_index()
                     for ev in to_send:

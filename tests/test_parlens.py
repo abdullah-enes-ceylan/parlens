@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sys
 import tempfile
+import threading
 import time
 import unittest
 import urllib.parse
@@ -252,6 +253,32 @@ class TestMultiProcessLive(unittest.TestCase):
             self.assertFalse(worker.live_board.cancel_requested(job_id))  # marker consumed
             # Once nothing runs, the run disappears from the merged live view.
             self.assertTrue(_wait_for(lambda: not get("/api/live")["runs"]))
+
+    def test_room_runs_and_jobs_are_hidden_from_the_stream_panel(self) -> None:
+        runner = self._runner()
+        _, base = self._viewer(runner)
+        release = threading.Event()
+
+        def slow_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+            release.wait(5)
+            return 0, json.dumps({"status": "SUCCESS", "response": "ok"}), ""
+
+        def get(path):
+            with urllib.request.urlopen(base + path, timeout=3) as r:
+                return json.loads(r.read())
+
+        with mock.patch.object(runner, "_exec_stream", side_effect=slow_stream):
+            room_job = runner.start_job("room ctx", str(self.root), mode="plan", tool_name="room_agy")
+            mcp_job = runner.start_job("mcp ask", str(self.root), mode="plan")
+            try:
+                self.assertTrue(_wait_for(lambda: len(runner.live_status()) == 2))
+                self.assertEqual({r["tool"] for r in runner.live_status()}, {"room_agy", "ask_agy_start"})
+                self.assertEqual(len(get("/api/live")["runs"]), 1)
+                self.assertEqual([j["job_id"] for j in get("/api/jobs")], [mcp_job])
+                # The runner itself still lists both (MCP tools and the room manager use it).
+                self.assertEqual({j["job_id"] for j in runner.list_jobs()}, {room_job, mcp_job})
+            finally:
+                release.set()
 
     @unittest.skipUnless(sys.platform == "win32", "exclusive bind is Windows-specific")
     def test_viewer_port_is_exclusive_on_windows(self) -> None:
@@ -898,6 +925,46 @@ class TestViewerStoreAndHTTP(unittest.TestCase):
             self.assertEqual(ev["text"], "live one")
             self.assertEqual(ev["_seq"], page["last_seq"] + 1)
             self.assertEqual(ev["_conv"], "turn:t7")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_room_turns_stay_out_of_the_stream_panel(self) -> None:
+        self._seed_two_conversations()
+        room_conv = "cccccccc-0000-0000-0000-000000000003"
+        self.store.append_event({"event": "request", "turn_id": "r1", "tool": "room_agy",
+                                 "folder": "C:/p/roomdir", "text": "(Shared room) [USER]: hi"})
+        self.store.append_event({"event": "response", "turn_id": "r1", "tool": "room_agy",
+                                 "conversation_id": room_conv, "folder": "C:/p/roomdir",
+                                 "status": "SUCCESS", "tokens": 7, "text": "room answer"})
+        page = self.store.conversation_page(limit=10)
+        self.assertNotIn(room_conv, [c["key"] for c in page["items"]])
+        self.assertEqual(page["total"], 3)
+        self.assertNotIn("roomdir", page["folders"])
+        # Usage stats still count room turns.
+        stats = self.store.compute_stats()
+        self.assertEqual(stats["requests"], 3)
+        self.assertEqual(stats["total_tokens"], 117)
+
+        srv = start_viewer_in_background(self.store, host="127.0.0.1", port=0)
+        assert srv is not None
+        port = srv.server_address[1]
+        try:
+            import http.client
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", f"/events?since={page['last_seq']}", headers={"Host": f"127.0.0.1:{port}"})
+            resp = conn.getresponse()
+            self.store.append_event({"event": "request", "turn_id": "r2", "tool": "room_agy",
+                                     "folder": "C:/p/roomdir", "text": "room live"})
+            self.store.append_event({"event": "request", "turn_id": "t8", "tool": "ask_agy",
+                                     "folder": "C:/p/gamma", "text": "mcp live"})
+            buf = b""
+            deadline = time.monotonic() + 5
+            while b"\n\n" not in buf and time.monotonic() < deadline:
+                buf += resp.fp.readline()
+            conn.close()
+            data_line = next(l for l in buf.decode("utf-8").splitlines() if l.startswith("data: "))
+            self.assertEqual(json.loads(data_line[len("data: "):])["text"], "mcp live")
         finally:
             srv.shutdown()
             srv.server_close()

@@ -143,6 +143,7 @@ class JobRecord:
     proc: subprocess.Popen[str] | None = None
     cancelled: bool = False
     status: str = "RUNNING"  # RUNNING | DONE | ERROR | CANCELLED
+    tool: str = "ask_agy_start"  # tool_name of the call; "room_*" = a room turn
     lock: threading.Lock = field(default_factory=threading.Lock)
 
 
@@ -226,7 +227,7 @@ class AgyRunner:
 
     # --- Live progress (watchdog life signals) --------------------------------
 
-    def _live_start(self, turn_id: str, job: JobRecord | None, folder: str) -> None:
+    def _live_start(self, turn_id: str, job: JobRecord | None, folder: str, tool: str = "") -> None:
         self._ensure_publisher()
         now = time.time()
         with self._live_lock:
@@ -235,6 +236,7 @@ class AgyRunner:
                 "turn_id": turn_id,
                 "job_id": job.job_id if job else None,
                 "folder": folder,
+                "tool": tool,
                 "started": now,
                 "last_signal": now,
                 "steps": 0,
@@ -676,7 +678,7 @@ class AgyRunner:
 
         # Register live progress before the request event, so the viewer never sees a
         # request whose run is not yet known.
-        self._live_start(turn_id, job, str(cwd))
+        self._live_start(turn_id, job, str(cwd), tool_name)
         try:
             return self._ask_candidates(
                 prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
@@ -1053,6 +1055,7 @@ class AgyRunner:
             prompt_preview=prompt.strip().replace("\n", " ")[:100],
             started_monotonic=time.monotonic(),
             started_wall=time.time(),
+            tool=tool_name,
         )
 
         def _worker() -> str:
@@ -1137,6 +1140,7 @@ class AgyRunner:
                 "mode": job.mode,
                 "elapsed_s": round(now - job.started_monotonic, 1),
                 "preview": job.prompt_preview,
+                "tool": job.tool,
             })
         return result
 
