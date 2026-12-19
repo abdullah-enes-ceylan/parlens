@@ -150,6 +150,10 @@ Copy [`config.example.json`](config.example.json) to `config.json` (in the proje
   "viewer_host": "127.0.0.1",
   "viewer_port": 8765,
   "room_claude_strict_mcp": false,
+  "room_agy_model": "helium",
+  "room_claude_model": "sonnet",
+  "room_effort": "medium",
+  "room_claude_models": ["fable", "opus", "sonnet"],
   "allow_agy_slash_commands": false,
   "log_dir": null
 }
@@ -164,6 +168,8 @@ Copy [`config.example.json`](config.example.json) to `config.json` (in the proje
 `allow_agy_slash_commands`: `false` by default. In print mode agy runs a prompt that starts with `/` as its own command (e.g. `/model`, `/config`) instead of sending it to the model, so Parlens prefixes such prompts with a short line of text and agy treats them as a normal request. (agy's `--disable-slash-commands` is deliberately not used: it also disables `--mode plan`.) Set it to `true` only if you want Claude to run agy slash commands through the bridge.
 
 `room_claude_strict_mcp`: when `true`, Group Room turns run `claude -p` with `--strict-mcp-config`, so your MCP servers are not loaded for room replies (faster start, fewer tokens; the room Claude then has only its built-in tools).
+
+Room settings: each agent in a room has its own model, reasoning effort and mode (`plan`, `accept-edits`, `auto`), set from the settings bar above the room's message box. A change applies from that agent's next turn (a running turn keeps its settings) and posts a short note to the room, so both agents see it. A new room starts with `room_agy_model`, `room_claude_model` and `room_effort` for both agents and `default_mode`. These are not model ids on purpose, because model lists change often: `room_agy_model` is matched against `agy models` (`"helium"` picks a `gemini-helium-*` model; if no model matches, the first available one is used and the room says so), and `room_claude_model` / `room_claude_models` are Claude CLI aliases (`sonnet`, `opus`, ...) that always point to the latest model of that family; full model ids also work (e.g. `claude-haiku-5-5`: the CLI does not resolve the `haiku` alias and silently runs its default model instead). If the CLI runs another model than the one picked, the room posts a warning. Claude's settings apply only when rooms run the `claude` CLI; through Claude Desktop (MCP) Desktop decides.
 
 Group Rooms resume each agent's own session and send only the messages that arrived since that agent's last reply. If resuming fails quickly (expired/unknown session), the turn is retried once with a fresh session and the full recent transcript.
 

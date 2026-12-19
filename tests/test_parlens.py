@@ -8,6 +8,7 @@ import tempfile
 import threading
 import time
 import unittest
+import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
@@ -1155,8 +1156,10 @@ class TestRoomManager(unittest.TestCase):
     def test_viewer_models_api_and_dropdown_html(self) -> None:
         from parlens.viewer import HTML_PAGE
 
-        self.assertIn('id="roomModelSelect"', HTML_PAGE)
-        self.assertNotIn('id="roomModelInput"', HTML_PAGE)
+        # Models are picked per agent in the room's settings bar, not in the create form.
+        self.assertIn('id="roomSettings"', HTML_PAGE)
+        self.assertNotIn('id="roomModelSelect"', HTML_PAGE)
+        self.assertNotIn('id="roomModeSelect"', HTML_PAGE)
 
         store = ViewerStore(self.runner.config.log_dir)
         srv = start_viewer_in_background(
@@ -1175,6 +1178,214 @@ class TestRoomManager(unittest.TestCase):
             self.assertEqual(payload["models"][0]["id"], "gemini-4-hydrogen-medium")
             self.assertFalse(payload["models"][0]["blocked"])
             self.assertTrue(payload["models"][1]["blocked"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+AGY_MODELS_RAW = (
+    "Fetching available models...\n"
+    "gemini-4-neon-high\tGemini Neon (High)\n"
+    "gemini-4-neon-low\tGemini Neon (Low)\n"
+    "gemini-helium-high\tGemini Helium (High)\n"
+    "gemini-helium-medium\tGemini Helium (Medium)\n"
+    "gemini-helium-low\tGemini Helium (Low)\n"
+    "gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n"
+    "gemini-pro-orchestrator-neon\tOrchestrator (Neon)\n"
+)
+
+
+class TestRoomAgentSettings(unittest.TestCase):
+    """Per-agent model / effort / mode in rooms, defaults from config, live changes."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        fake = self.root / "agy.exe"
+        fake.write_text("stub", encoding="utf-8")
+        self.cfg = BridgeConfig(agy_path=str(fake), allowed_roots=[self.root], log_dir=self.root / "logs")
+        self.runner = AgyRunner(self.cfg)
+        self.rm = RoomManager(self.cfg, self.runner)
+        self.rm.claude_path = str(fake)
+        patcher = mock.patch.object(self.runner, "list_models", return_value=AGY_MODELS_RAW)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def tearDown(self) -> None:
+        self.rm.cleanup_all()
+        self.runner.cleanup_all()
+        self.tmp.cleanup()
+
+    def test_model_families_group_levels(self) -> None:
+        fams = {f["base"]: f for f in self.rm.agy_model_families()}
+        self.assertEqual(fams["gemini-helium"]["label"], "Gemini Helium")
+        self.assertEqual(fams["gemini-helium"]["levels"], ["low", "medium", "high"])
+        self.assertEqual(fams["gemini-4-neon"]["levels"], ["low", "high"])
+        self.assertEqual(fams["gemini-pro-orchestrator-neon"]["levels"], [])
+        self.assertTrue(fams["gemini-pro-orchestrator-argon"]["blocked"])
+
+    def test_new_room_uses_config_defaults(self) -> None:
+        room = self.rm.create_room("r", str(self.root))
+        self.assertEqual(room["agents"]["agy"], {"model": "gemini-helium-medium", "effort": "medium", "mode": "plan"})
+        self.assertEqual(room["agents"]["claude"], {"model": "sonnet", "effort": "medium", "mode": "plan"})
+        self.assertEqual(self.rm.get_messages(room["room_id"]), [])  # no fallback note
+
+    def test_missing_default_model_falls_back_with_a_note(self) -> None:
+        self.cfg.room_agy_model = "hydrogen"
+        self.cfg.room_effort = "high"
+        room = self.rm.create_room("r", str(self.root))
+        self.assertEqual(room["agents"]["agy"]["model"], "gemini-4-neon-high")
+        note = self.rm.get_messages(room["room_id"])[0]
+        self.assertEqual((note["sender"], note["status"]), ("system", "SETTINGS"))
+        self.assertIn("'hydrogen' was not found", note["text"])
+
+    def test_old_rooms_read_their_single_mode(self) -> None:
+        legacy = {"mode": "accept-edits", "agy_model": "gemini-4-neon-low", "claude_model": None}
+        agents = self.rm._agents_from_meta(legacy)
+        self.assertEqual(agents["agy"], {"model": "gemini-4-neon-low", "effort": "low", "mode": "accept-edits"})
+        self.assertEqual(agents["claude"]["mode"], "accept-edits")
+        self.assertEqual(agents["claude"]["model"], "sonnet")
+        self.assertEqual(agents["claude"]["effort"], "medium")
+
+    def test_changing_settings_posts_a_note_agents_see(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        res = self.rm.update_agent_settings(rid, "agy", model="gemini-4-neon-high", mode="accept-edits")
+        self.assertTrue(res["changed"])
+        agy = self.rm.get_room(rid)["agents"]["agy"]
+        self.assertEqual(agy, {"model": "gemini-4-neon-high", "effort": "high", "mode": "accept-edits"})
+        # Effort alone swaps the level in the agy model id.
+        self.rm.update_agent_settings(rid, "agy", effort="low")
+        self.assertEqual(self.rm.get_room(rid)["agents"]["agy"]["model"], "gemini-4-neon-low")
+        # Claude is untouched; an unchanged value posts nothing.
+        self.assertEqual(self.rm.get_room(rid)["agents"]["claude"]["mode"], "plan")
+        self.assertFalse(self.rm.update_agent_settings(rid, "claude", mode="plan")["changed"])
+        # Changing Claude's model keeps its effort.
+        self.rm.update_agent_settings(rid, "claude", model="haiku")
+        self.assertEqual(self.rm.get_room(rid)["agents"]["claude"], {"model": "haiku", "effort": "medium", "mode": "plan"})
+        notes = [m for m in self.rm.get_messages(rid) if m.get("status") == "SETTINGS"]
+        self.assertEqual(len(notes), 3)
+        self.assertNotIn("effort", notes[2]["text"])
+        self.assertIn("mode plan → accept-edits", notes[0]["text"])
+        ctx, _ = self.rm._build_room_context(rid, for_agent="Claude", own_sender="claude")
+        self.assertIn("Antigravity settings", ctx)
+
+    def test_invalid_settings_are_refused(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        for kwargs, msg in (
+            ({"agent": "agy", "model": "gemini-nope-high"}, "Unknown Antigravity model"),
+            ({"agent": "agy", "model": "gemini-pro-orchestrator-argon"}, "blocked"),
+            ({"agent": "agy", "effort": "xhigh"}, "no 'xhigh'"),
+            ({"agent": "agy", "mode": "yolo"}, "Invalid mode"),
+            ({"agent": "claude", "effort": "none"}, "Invalid effort"),
+            ({"agent": "claude", "model": "bad model;"}, "Invalid Claude model"),
+            ({"agent": "gpt"}, "Invalid agent"),
+        ):
+            with self.assertRaises(BridgeError) as ctx:
+                self.rm.update_agent_settings(rid, **kwargs)
+            self.assertIn(msg, str(ctx.exception), kwargs)
+        self.rm.claude_path = None  # Claude through Claude Desktop (MCP)
+        with self.assertRaises(BridgeError):
+            self.rm.update_agent_settings(rid, "claude", model="opus")
+
+    def test_turns_use_each_agents_settings(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        self.rm.update_agent_settings(rid, "agy", model="gemini-4-neon-low", mode="auto")
+        self.rm.update_agent_settings(rid, "claude", model="opus", effort="high", mode="accept-edits")
+        self.rm._append_message(rid, {"sender": "user", "text": "go"})
+
+        with mock.patch.object(self.runner, "start_job", return_value="job1") as start, \
+                mock.patch.object(self.runner, "get_job_result",
+                                  return_value=("DONE", "<<< Antigravity response:\nfine")):
+            self.rm._run_agy_turn(rid, self.rm.get_room(rid))
+        kw = start.call_args.kwargs
+        self.assertEqual((kw["model"], kw["mode"], kw["effort"]), ("gemini-4-neon-low", "auto", "low"))
+
+        seen: dict = {}
+
+        class FakeProc:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                # A helper call can write more than the reply; the main model read the context.
+                return json.dumps({"result": "ok", "session_id": "s1", "modelUsage": {
+                    "claude-haiku-5-5": {"inputTokens": 300, "outputTokens": 400},
+                    "claude-opus-5-5": {"inputTokens": 2, "cacheReadInputTokens": 25000,
+                                        "cacheCreationInputTokens": 13000, "outputTokens": 40}}}), ""
+
+        def fake_popen(cmd, **kw):
+            seen["cmd"] = list(cmd)
+            return FakeProc()
+
+        with mock.patch("parlens.room.subprocess.Popen", side_effect=fake_popen):
+            self.rm._run_claude_cli_turn(rid, self.rm.get_room(rid))
+        cmd = seen["cmd"]
+        self.assertEqual(cmd[cmd.index("--model") + 1], "opus")
+        self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "acceptEdits")
+        self.assertEqual(self.rm.get_messages(rid)[-1]["model"], "claude-opus-5-5")
+        self.assertEqual(self.rm.get_messages(rid)[-1]["sender"], "claude")  # no mismatch warning
+
+    def test_model_the_cli_did_not_honour_is_reported(self) -> None:
+        from parlens.room import claude_model_mismatch, main_model_from_usage
+
+        self.assertIsNone(claude_model_mismatch("sonnet", "claude-sonnet-5-5"))
+        self.assertIsNone(claude_model_mismatch("claude-haiku-5-5", "claude-haiku-5-5"))
+        self.assertIsNone(claude_model_mismatch("claude-opus-5-5[1m]", "claude-opus-5-5"))
+        self.assertIn("ran claude-sonnet-5-5", claude_model_mismatch("haiku", "claude-sonnet-5-5"))
+        self.assertEqual(main_model_from_usage({"m": {"canonicalModel": "claude-x", "inputTokens": 1}}), "claude-x")
+        self.assertIsNone(main_model_from_usage(None))
+
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        self.rm.update_agent_settings(rid, "claude", model="haiku")
+        self.rm._append_message(rid, {"sender": "user", "text": "go"})
+
+        class FakeProc:
+            returncode = 0
+
+            def communicate(self, input=None, timeout=None):
+                return json.dumps({"result": "I am Sonnet", "session_id": "s1", "modelUsage": {
+                    "claude-sonnet-5-5": {"inputTokens": 2, "cacheReadInputTokens": 9000, "outputTokens": 5}}}), ""
+
+        with mock.patch("parlens.room.subprocess.Popen", return_value=FakeProc()):
+            self.rm._run_claude_cli_turn(rid, self.rm.get_room(rid))
+        reply, warn = self.rm.get_messages(rid)[-2:]
+        self.assertEqual((reply["sender"], reply["model"]), ("claude", "claude-sonnet-5-5"))
+        self.assertEqual((warn["sender"], warn["status"]), ("system", "WARNING"))
+        self.assertIn("'haiku'", warn["text"])
+
+    def test_settings_http_api(self) -> None:
+        store = ViewerStore(self.cfg.log_dir)
+        srv = start_viewer_in_background(store, host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rm)
+        assert srv is not None
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            with urllib.request.urlopen(base + "/api/room-options", timeout=5) as r:
+                opts = json.loads(r.read())
+            self.assertEqual(opts["modes"], ["plan", "accept-edits", "auto"])
+            self.assertIn("gemini-helium", [f["base"] for f in opts["agy"]["families"]])
+            self.assertTrue(opts["claude"]["available"])
+            self.assertIn("sonnet", opts["claude"]["models"])
+
+            rid = self.rm.create_room("r", str(self.root))["room_id"]
+
+            def post(body):
+                req = urllib.request.Request(base + f"/api/rooms/{rid}/settings", data=json.dumps(body).encode(),
+                                             method="POST", headers={"Content-Type": "application/json"})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, json.loads(r.read())
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read())
+
+            status, res = post({"agent": "claude", "model": "fable", "effort": "max"})
+            self.assertEqual(status, 200)
+            self.assertEqual(res["settings"]["model"], "fable")
+            status, res = post({"agent": "agy", "mode": "nope"})
+            self.assertEqual(status, 400)
+            self.assertIn("Invalid mode", res["error"])
+            with urllib.request.urlopen(base + f"/api/rooms/{rid}/messages", timeout=5) as r:
+                room = json.loads(r.read())["room"]
+            self.assertEqual(room["agents"]["claude"]["effort"], "max")
         finally:
             srv.shutdown()
             srv.server_close()

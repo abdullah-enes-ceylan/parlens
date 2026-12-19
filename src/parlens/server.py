@@ -373,7 +373,12 @@ def create_server(
         """Read messages from a shared 3-way room (optionally only messages after since_seq)."""
         meta = _wrap(room_mgr.get_room, room_id)
         msgs = _wrap(room_mgr.get_messages, room_id, since_seq)
-        header = f"[room={meta['room_id']} | name={meta['name']} | folder={meta['folder']} | mode={meta['mode']}]"
+        ag = meta["agents"]
+        header = (
+            f"[room={meta['room_id']} | name={meta['name']} | folder={meta['folder']} | "
+            f"antigravity={ag['agy'].get('model') or 'default'} {ag['agy'].get('mode')} | "
+            f"claude mode={ag['claude'].get('mode')}]"
+        )
         if not msgs:
             return f"{header}\n(no new messages)"
         lines = [header]

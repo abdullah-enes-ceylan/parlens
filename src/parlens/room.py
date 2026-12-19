@@ -18,7 +18,17 @@ from typing import Any
 
 from .config import IS_WINDOWS, BridgeConfig
 from .live import _replace_with_retry
-from .runner import ALLOWED_MODES, AgyRunner, BridgeError, kill_process_tree, popen_platform_kwargs, truncate
+from .runner import (
+    ALLOWED_MODES,
+    EFFORT_LEVELS,
+    EFFORT_SUFFIX_RE,
+    MODEL_RE,
+    AgyRunner,
+    BridgeError,
+    kill_process_tree,
+    popen_platform_kwargs,
+    truncate,
+)
 
 log = logging.getLogger("parlens.room")
 
@@ -37,6 +47,15 @@ RESUME_RETRY_MAX_S = 60.0
 # Room mode -> `claude --permission-mode`. Without it a Claude turn ignored the room's mode,
 # so a read-only (plan) room could still let Claude edit files.
 CLAUDE_PERMISSION_MODES = {"plan": "plan", "accept-edits": "acceptEdits", "auto": "auto"}
+# Levels `claude --effort` accepts.
+CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+ROOM_AGENTS = ("agy", "claude")
+AGENT_NAMES = {"agy": "Antigravity", "claude": "Claude"}
+MODE_ORDER = ("plan", "accept-edits", "auto")
+# Claude CLI model: an alias (sonnet) or a full id, optionally with a suffix like [1m].
+CLAUDE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,79}$")
+# Room system notes kept in agent context (others are UI-only).
+CONTEXT_NOTE_STATUSES = ("ERROR", "SETTINGS", "WARNING")
 
 
 def claude_turn_env() -> dict[str, str]:
@@ -48,6 +67,51 @@ def claude_turn_env() -> dict[str, str]:
     env = dict(os.environ)
     env.pop("CLAUDECODE", None)
     return env
+
+
+def main_model_from_usage(usage: Any) -> str | None:
+    """The model that ran the turn, from `claude -p` JSON `modelUsage`.
+
+    Several models can appear (Claude Code makes small helper calls with a cheaper
+    model). The main model is the one that read the whole system prompt and room
+    context, so it has by far the most input tokens (including cache reads/writes);
+    output tokens are no guide, a helper call can write more than a short reply.
+    """
+    if not isinstance(usage, dict):
+        return None
+
+    def total_in(v: Any) -> int:
+        if not isinstance(v, dict):
+            return 0
+        return sum(int(v.get(k) or 0) for k in ("inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"))
+
+    entries = [(k, v) for k, v in usage.items() if k]
+    if not entries:
+        return None
+    key, val = max(entries, key=lambda kv: total_in(kv[1]))
+    return str((val or {}).get("canonicalModel") or key) if isinstance(val, dict) else str(key)
+
+
+def claude_model_mismatch(requested: str | None, used: str | None) -> str | None:
+    """A note when the CLI ran another model than the room asked for.
+
+    The CLI does not fail on an alias it can't resolve: it falls back to its default
+    model without a word (seen with "haiku" in claude 2.1.350).
+    """
+    if not requested or not used:
+        return None
+    req = requested.strip().lower()
+    req_base = re.sub(r"\[.*\]$", "", req)  # claude-x[1m] -> claude-x
+    got = used.strip().lower()
+    if req_base.startswith("claude-"):
+        if got == req_base or got.startswith(req_base):
+            return None
+    elif req_base in got:
+        return None
+    return (
+        f"Claude was asked to use '{requested}' but the Claude CLI ran {used}. "
+        "The CLI may not know that name; pick a full model id (e.g. claude-haiku-5-5) or another model."
+    )
 
 
 def discover_claude_path(configured: str | None = None) -> str | None:
@@ -177,20 +241,217 @@ class RoomManager:
         for r in rooms:
             rid = r["room_id"]
             r["busy"] = dict(self._busy.get(rid, {"agy": False, "claude": False}))
+            r["agents"] = self._agents_from_meta(r)
         rooms.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
         return rooms
+
+    # --- Per-agent room settings (model, effort, mode) --------------------------
+
+    def agy_model_families(self, refresh: bool = False) -> list[dict[str, Any]]:
+        """`agy models` grouped into families: gemini-helium-{low,medium,...} -> one entry."""
+        families: dict[str, dict[str, Any]] = {}
+        for e in self.runner.list_model_entries(refresh=refresh):
+            m = EFFORT_SUFFIX_RE.match(e["id"])
+            base = m["base"] if m else e["id"]
+            label = re.sub(r"\s*\([^)]*\)\s*$", "", e["label"]) if m else e["label"]
+            fam = families.setdefault(base, {"base": base, "label": label or base, "levels": [], "blocked": True})
+            if m and m["level"] not in fam["levels"]:
+                fam["levels"].append(m["level"])
+            fam["blocked"] = fam["blocked"] and bool(e["blocked"])
+        for fam in families.values():
+            fam["levels"].sort(key=EFFORT_LEVELS.index)
+        return list(families.values())
+
+    @staticmethod
+    def _pick_level(levels: list[str], wanted: str | None) -> str | None:
+        if not levels:
+            return None
+        if wanted in levels:
+            return wanted
+        if "medium" in levels:
+            return "medium"
+        return levels[len(levels) // 2]
+
+    def _default_mode(self) -> str:
+        mode = str(self.config.default_mode or "plan")
+        return mode if mode in ALLOWED_MODES else "plan"
+
+    def _default_agy_settings(self) -> tuple[dict[str, Any], str | None]:
+        """Resolve config.room_agy_model (a name fragment) against `agy models`.
+
+        Returns (settings, note); note says why another model was picked.
+        """
+        wanted = str(getattr(self.config, "room_agy_model", "") or "").strip()
+        effort = str(getattr(self.config, "room_effort", "") or "").strip().lower() or None
+        settings: dict[str, Any] = {"model": self.config.default_model, "effort": effort, "mode": self._default_mode()}
+        try:
+            usable = [f for f in self.agy_model_families() if not f["blocked"]]
+        except (BridgeError, OSError):
+            return settings, None  # agy unavailable: keep agy's own default model
+        if not usable:
+            return settings, None
+        w = wanted.lower()
+        pick = None
+        if w:
+            pick = next((f for f in usable if w == f["base"].lower()), None) or next(
+                (f for f in usable if w in f["base"].lower() or w in f["label"].lower()), None
+            )
+        note = None
+        if pick is None:
+            pick = usable[0]
+            if w:
+                note = f"Antigravity default model '{wanted}' was not found; using {pick['label']}."
+        level = self._pick_level(pick["levels"], effort)
+        settings["model"] = f"{pick['base']}-{level}" if level else pick["base"]
+        settings["effort"] = level
+        return settings, note
+
+    def _default_claude_settings(self) -> dict[str, Any]:
+        effort = str(getattr(self.config, "room_effort", "") or "").strip().lower()
+        return {
+            "model": str(getattr(self.config, "room_claude_model", "") or "sonnet"),
+            "effort": effort if effort in CLAUDE_EFFORT_LEVELS else "medium",
+            "mode": self._default_mode(),
+        }
+
+    def _agents_from_meta(self, meta: dict[str, Any]) -> dict[str, dict[str, Any]]:
+        """Each agent's settings; rooms created before per-agent settings are read from
+        their old single `mode` / `agy_model` / `claude_model` fields."""
+        agents = meta.get("agents")
+        if isinstance(agents, dict) and all(isinstance(agents.get(a), dict) for a in ROOM_AGENTS):
+            return {a: dict(agents[a]) for a in ROOM_AGENTS}
+        mode = str(meta.get("mode") or "plan")
+        agy_model = meta.get("agy_model") or None
+        m = EFFORT_SUFFIX_RE.match(agy_model) if agy_model else None
+        return {
+            "agy": {"model": agy_model, "effort": m["level"] if m else None, "mode": mode},
+            "claude": {
+                "model": meta.get("claude_model") or self._default_claude_settings()["model"],
+                "effort": self._default_claude_settings()["effort"],
+                "mode": mode,
+            },
+        }
+
+    def room_options(self, refresh: bool = False) -> dict[str, Any]:
+        """Choices for the room settings bar."""
+        agy: dict[str, Any] = {"available": False, "families": [], "error": None}
+        try:
+            agy["families"] = self.agy_model_families(refresh=refresh)
+            agy["available"] = True
+        except (BridgeError, OSError) as e:
+            agy["error"] = str(e)
+        return {
+            "modes": [m for m in MODE_ORDER if m in ALLOWED_MODES],
+            "agy": agy,
+            "claude": {
+                "available": bool(self.claude_path),
+                "models": list(getattr(self.config, "room_claude_models", []) or []),
+                "efforts": list(CLAUDE_EFFORT_LEVELS),
+            },
+        }
+
+    def update_agent_settings(
+        self,
+        room_id: str,
+        agent: str,
+        model: str | None = None,
+        effort: str | None = None,
+        mode: str | None = None,
+    ) -> dict[str, Any]:
+        """Change one agent's model / effort / mode. Applies from that agent's next turn
+        (a running turn keeps its settings) and posts a note both agents will see."""
+        if agent not in ROOM_AGENTS:
+            raise BridgeError(f"Invalid agent: {agent!r}. Allowed: {', '.join(ROOM_AGENTS)}")
+        if agent == "claude" and not self.claude_path and (model is not None or effort is not None):
+            raise BridgeError("Claude runs through Claude Desktop (MCP) here; Desktop decides its model.")
+        if mode is not None and mode not in ALLOWED_MODES:
+            raise BridgeError(f"Invalid mode: {mode}. Allowed: {', '.join(MODE_ORDER)}")
+
+        model = model.strip() if isinstance(model, str) else None
+        effort = (effort.strip().lower() or None) if isinstance(effort, str) else None
+        ids = self.runner._available_model_ids() if agent == "agy" and (model or effort) else None
+        if agent == "agy" and model:
+            if not MODEL_RE.match(model):
+                raise BridgeError(f"Invalid model id: {model!r}")
+            if self.runner.is_model_blocked(model):
+                raise BridgeError(f"Model is blocked by bridge policy: {model}")
+            if ids is not None and model not in ids:
+                raise BridgeError(f"Unknown Antigravity model: {model} (see agy models).")
+        if agent == "agy" and effort and effort not in EFFORT_LEVELS:
+            raise BridgeError(f"Invalid effort: {effort}. Allowed: {', '.join(EFFORT_LEVELS)}")
+        if agent == "claude" and model and not CLAUDE_MODEL_RE.match(model):
+            raise BridgeError(f"Invalid Claude model: {model!r}")
+        if agent == "claude" and effort and effort not in CLAUDE_EFFORT_LEVELS:
+            raise BridgeError(f"Invalid effort: {effort}. Allowed: {', '.join(CLAUDE_EFFORT_LEVELS)}")
+
+        with self._lock:
+            index = self._load_index()
+            meta = index.get(room_id)
+            if not meta:
+                raise BridgeError(f"Room not found: {room_id!r}")
+            agents = self._agents_from_meta(meta)
+            cur = agents[agent]
+            new = dict(cur)
+            if model:
+                new["model"] = model
+            if effort is not None:
+                new["effort"] = effort
+            elif model and agent == "agy":
+                new["effort"] = None  # set from the new id's level below, if it has one
+            if agent == "agy" and new.get("model"):
+                # The level is part of agy model ids (gemini-helium-medium): keep them in step.
+                m = EFFORT_SUFFIX_RE.match(str(new["model"]))
+                if m and effort and not model and effort != m["level"]:
+                    target = f"{m['base']}-{effort}"
+                    if ids is not None and target not in ids:
+                        raise BridgeError(f"{m['base']} has no '{effort}' effort level.")
+                    new["model"], m = target, EFFORT_SUFFIX_RE.match(target)
+                if m:
+                    new["effort"] = m["level"]
+            if mode is not None:
+                new["mode"] = mode
+            changes = [
+                f"{k} {cur.get(k) or 'default'} → {new.get(k) or 'default'}"
+                for k in ("model", "effort", "mode")
+                if cur.get(k) != new.get(k)
+            ]
+            if changes:
+                agents[agent] = new
+                meta["agents"] = agents
+                self._save_index(index)
+        if changes:
+            self._append_message(room_id, {
+                "sender": "system",
+                "status": "SETTINGS",
+                "agent": agent,
+                "text": f"{AGENT_NAMES[agent]} settings: {', '.join(changes)}. Applies from its next turn.",
+            })
+        return {"room_id": room_id, "agent": agent, "settings": new, "changed": bool(changes)}
 
     def create_room(
         self,
         name: str,
         folder: str,
-        mode: str = "plan",
+        mode: str | None = None,
         agy_model: str | None = None,
         claude_model: str | None = None,
     ) -> dict[str, Any]:
+        """Create a room. Both agents start from the room defaults in config; `mode` /
+        `agy_model` / `claude_model` override them (each agent can be changed later)."""
         cwd = self.runner.check_folder(folder)
-        if mode not in ALLOWED_MODES:
+        if mode is not None and mode not in ALLOWED_MODES:
             raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}")
+        agy, note = self._default_agy_settings()
+        claude = self._default_claude_settings()
+        if agy_model:
+            agy["model"] = agy_model
+            m = EFFORT_SUFFIX_RE.match(agy_model)
+            agy["effort"] = m["level"] if m else agy["effort"]
+            note = None
+        if claude_model:
+            claude["model"] = claude_model
+        if mode:
+            agy["mode"] = claude["mode"] = mode
         clean_name = (name or cwd.name).strip()[:80] or cwd.name
         room_id = uuid.uuid4().hex[:10]
         now = _now_iso()
@@ -198,9 +459,7 @@ class RoomManager:
             "room_id": room_id,
             "name": clean_name,
             "folder": str(cwd),
-            "mode": mode,
-            "agy_model": agy_model or self.config.default_model,
-            "claude_model": claude_model or self.config.caller_model,
+            "agents": {"agy": agy, "claude": claude},
             "agy_conversation_id": None,
             "claude_session_id": None,
             "created_at": now,
@@ -213,6 +472,8 @@ class RoomManager:
             self._save_index(index)
             self._room_file(room_id).touch(exist_ok=True)
         self._notify()
+        if note:
+            self._append_message(room_id, {"sender": "system", "status": "SETTINGS", "agent": "agy", "text": note})
         return meta
 
     def get_room(self, room_id: str) -> dict[str, Any]:
@@ -223,6 +484,7 @@ class RoomManager:
             raise BridgeError(f"Room not found: {room_id!r}")
         meta = dict(meta)
         meta["busy"] = dict(self._busy.get(room_id, {"agy": False, "claude": False}))
+        meta["agents"] = self._agents_from_meta(meta)
         return meta
 
     def get_messages(self, room_id: str, since_seq: int = 0) -> list[dict[str, Any]]:
@@ -297,7 +559,7 @@ class RoomManager:
         # so an agent still knows that a previous turn failed.
         convo = [
             m for m in all_msgs
-            if m.get("sender") != "system" or m.get("status") == "ERROR"
+            if m.get("sender") != "system" or m.get("status") in CONTEXT_NOTE_STATUSES
         ]
 
         if since_seq > 0:
@@ -367,7 +629,7 @@ class RoomManager:
         meta = self.get_room(room_id)
         rec = self._append_message(room_id, {
             "sender": sender if sender in ("claude", "antigravity", "user") else "claude",
-            "model": model or meta.get("claude_model"),
+            "model": model or None,
             "text": text.strip(),
         })
         if trigger_agy:
@@ -378,6 +640,7 @@ class RoomManager:
         self._set_busy(room_id, "agy", True)
         # Re-read meta: a previous turn may have stored a new conversation_id / last_seq.
         meta = self.get_room(room_id)
+        agy = meta["agents"]["agy"]
         conv_id = meta.get("agy_conversation_id")
         since = int(meta.get("agy_last_seq") or 0) if conv_id else 0
         started = time.monotonic()
@@ -389,8 +652,9 @@ class RoomManager:
             job_id = self.runner.start_job(
                 prompt=prompt,
                 folder=meta["folder"],
-                model=meta.get("agy_model"),
-                mode=meta.get("mode", "plan"),
+                model=agy.get("model"),
+                mode=agy.get("mode") or "plan",
+                effort=agy.get("effort"),
                 conversation_id=conv,
                 tool_name="room_agy",
             )
@@ -431,7 +695,7 @@ class RoomManager:
             clean = output.split(marker, 1)[1].strip() if marker in output else output.strip()
             self._append_message(room_id, {
                 "sender": "antigravity",
-                "model": meta.get("agy_model") or "default",
+                "model": agy.get("model") or "default",
                 "elapsed_s": elapsed,
                 "text": clean,
             })
@@ -450,6 +714,7 @@ class RoomManager:
         assert self.claude_path is not None
         self._set_busy(room_id, "claude", True)
         meta = self.get_room(room_id)
+        claude = meta["agents"]["claude"]
         session_id = meta.get("claude_session_id")
         since = int(meta.get("claude_last_seq") or 0) if session_id else 0
         started = time.monotonic()
@@ -462,9 +727,11 @@ class RoomManager:
             # The prompt goes through stdin: the room context can exceed the Windows
             # command-line limit (~32 KB; 8 KB through a .cmd shim, which also expands % & | ^).
             cmd = [self.claude_path, "-p", "--output-format", "json"]
-            cmd += ["--permission-mode", CLAUDE_PERMISSION_MODES.get(str(meta.get("mode") or "plan"), "plan")]
-            if meta.get("claude_model"):
-                cmd += ["--model", str(meta["claude_model"])]
+            cmd += ["--permission-mode", CLAUDE_PERMISSION_MODES.get(str(claude.get("mode") or "plan"), "plan")]
+            if claude.get("model"):
+                cmd += ["--model", str(claude["model"])]
+            if claude.get("effort"):
+                cmd += ["--effort", str(claude["effort"])]
             if session:
                 cmd += ["--resume", str(session)]
             if getattr(self.config, "room_claude_strict_mcp", False):
@@ -517,10 +784,14 @@ class RoomManager:
                 stdout, last_seq = _attempt(None, 0)
             elapsed = round(time.monotonic() - started, 1)
             text = stdout.strip()
-            model_used = meta.get("claude_model")
+            model_used = claude.get("model")
             try:
                 data = json.loads(text)
                 if isinstance(data, dict):
+                    # The id actually used (an alias like "sonnet" resolves to the latest model).
+                    used = main_model_from_usage(data.get("modelUsage"))
+                    if used:
+                        model_used = used
                     text = str(data.get("result") or data.get("response") or text).strip()
                     if data.get("session_id"):
                         self._update_room_meta(
@@ -530,12 +801,15 @@ class RoomManager:
                         )
             except ValueError:
                 pass
+            mismatch = claude_model_mismatch(claude.get("model"), model_used)
             self._append_message(room_id, {
                 "sender": "claude",
                 "model": model_used or "claude-cli",
                 "elapsed_s": elapsed,
                 "text": text or "(empty output)",
             })
+            if mismatch:
+                self._append_message(room_id, {"sender": "system", "status": "WARNING", "text": mismatch})
         except Exception as e:
             elapsed = round(time.monotonic() - started, 1)
             self._append_message(room_id, {

@@ -143,6 +143,15 @@ class BridgeConfig:
     viewer_host: str = "127.0.0.1"
     viewer_port: int = 8765
     room_claude_strict_mcp: bool = False
+    # Room defaults for a new room (each agent's settings can then be changed live in the room).
+    # Not model ids on purpose: model lists change often. The agy default is a name fragment
+    # matched against `agy models` ("helium" -> gemini-helium-*); Claude takes CLI aliases,
+    # which always point to the latest model of that family.
+    room_agy_model: str = "helium"
+    room_claude_model: str = "sonnet"
+    room_effort: str = "medium"
+    # "haiku" is not here on purpose: claude 2.1.350 silently runs its default model for it.
+    room_claude_models: list[str] = field(default_factory=lambda: ["fable", "opus", "sonnet"])
     # Security: when False (default) a prompt starting with "/" gets a short text prefix
     # so agy sends it to the model instead of executing it as an agy slash command.
     allow_agy_slash_commands: bool = False
@@ -266,6 +275,14 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
             env("ROOM_CLAUDE_STRICT_MCP"),
             bool(raw.get("room_claude_strict_mcp", False)),
         ),
+        room_agy_model=str(env("ROOM_AGY_MODEL") or raw.get("room_agy_model") or "helium").strip(),
+        room_claude_model=str(env("ROOM_CLAUDE_MODEL") or raw.get("room_claude_model") or "sonnet").strip(),
+        room_effort=str(env("ROOM_EFFORT") or raw.get("room_effort") or "medium").strip().lower(),
+        room_claude_models=(
+            _parse_csv(env("ROOM_CLAUDE_MODELS"))
+            if env("ROOM_CLAUDE_MODELS") is not None
+            else [str(m).strip() for m in raw.get("room_claude_models") or [] if str(m).strip()]
+        ) or ["fable", "opus", "sonnet"],
         log_dir=log_dir,
         config_file=cfg_file,
     )

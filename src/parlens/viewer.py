@@ -876,6 +876,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .seg button.active { background: var(--card); color: var(--text); box-shadow: var(--shadow); }
   .composer-row { display: flex; gap: 8px; align-items: flex-end; }
+  .room-settings {
+    display: flex; align-items: center; gap: 6px 18px; flex-wrap: wrap;
+    padding-bottom: 8px; border-bottom: 1px solid var(--border); font-size: 12px;
+  }
+  .room-settings .rs-agent { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .room-settings .rs-name { font-weight: 600; display: inline-flex; align-items: center; gap: 6px; }
+  .room-settings .select { height: 26px; font-size: 12px; padding: 0 6px; }
+  .room-settings .select:disabled { opacity: .55; cursor: not-allowed; }
+  .room-settings .rs-hint { color: var(--muted); font-size: 11px; margin-left: auto; }
   .composer textarea {
     flex: 1; min-height: 44px; max-height: 140px; resize: vertical;
     padding: 8px 10px; border-radius: 6px;
@@ -1080,26 +1089,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <label id="roomFolderLbl">Project folder</label>
               <input id="roomFolderInput" class="room-input" placeholder="C:\path\to\project">
             </div>
-            <div class="field">
-              <label id="roomModeLbl">Mode</label>
-              <select id="roomModeSelect" class="select">
-                <option value="plan">plan (read-only)</option>
-                <option value="accept-edits">accept-edits</option>
-                <option value="auto">auto</option>
-              </select>
-            </div>
-            <div class="field">
-              <label id="roomModelLbl">Antigravity model</label>
-              <select id="roomModelSelect" class="select">
-                <option value="">Default (agy)</option>
-              </select>
-            </div>
             <button id="createRoomBtn" class="btn primary sm">Create</button>
           </div>
 
           <div id="roomFeed" class="room-feed"></div>
 
           <div class="composer">
+            <div id="roomSettings" class="room-settings"></div>
             <div class="composer-top">
               <div class="seg" id="roomTargetSeg">
                 <button data-target="agy" class="active">@agy</button>
@@ -1142,11 +1138,12 @@ const I18N = {
     newRoom: "+ New Room",
     roomName: "Room name",
     roomFolder: "Project folder",
-    roomMode: "Mode",
-    roomModel: "Antigravity model",
-    roomModelDefault: "Default (agy)",
-    roomModelLoading: "Loading models...",
     roomModelBlocked: "blocked",
+    roomSettingsHint: "Changes apply from the agent's next turn",
+    roomSettingsLoading: "Loading models...",
+    roomSettingsDesktop: "Claude runs through Claude Desktop here; Desktop decides its model.",
+    roomRefreshModels: "Reload model lists",
+    roomModeLabels: { "plan": "plan (read-only)", "accept-edits": "accept-edits", "auto": "auto" },
     create: "Create",
     send: "Send",
     stop: "Stop",
@@ -1215,11 +1212,12 @@ const I18N = {
     newRoom: "+ Yeni Oda",
     roomName: "Oda adı",
     roomFolder: "Proje klasörü",
-    roomMode: "Mod",
-    roomModel: "Antigravity modeli",
-    roomModelDefault: "Varsayılan (agy)",
-    roomModelLoading: "Modeller yükleniyor...",
     roomModelBlocked: "engelli",
+    roomSettingsHint: "Değişiklik ajanın bir sonraki turundan itibaren geçerli",
+    roomSettingsLoading: "Modeller yükleniyor...",
+    roomSettingsDesktop: "Claude burada Claude Desktop üzerinden çalışıyor; modelini Desktop belirler.",
+    roomRefreshModels: "Model listelerini yenile",
+    roomModeLabels: { "plan": "plan (salt okunur)", "accept-edits": "accept-edits", "auto": "auto" },
     create: "Oluştur",
     send: "Gönder",
     stop: "Durdur",
@@ -1311,10 +1309,9 @@ const state = {
   roomMessages: [],
   roomTarget: "agy",
   roomBusy: { agy: false, claude: false },
-  agyModels: [],
-  agyModelsLoaded: false,
-  agyModelsLoading: false,
-  agyDefaultModel: null,
+  roomMeta: null,         // selected room, incl. per-agent settings
+  roomOptions: null,      // /api/room-options
+  roomOptionsLoading: false,
 };
 
 function t(k) { return (I18N[state.lang] || I18N.en)[k] || k; }
@@ -1361,12 +1358,9 @@ const els = {
   newRoomForm: document.getElementById("newRoomForm"),
   roomNameLbl: document.getElementById("roomNameLbl"),
   roomFolderLbl: document.getElementById("roomFolderLbl"),
-  roomModeLbl: document.getElementById("roomModeLbl"),
-  roomModelLbl: document.getElementById("roomModelLbl"),
   roomNameInput: document.getElementById("roomNameInput"),
   roomFolderInput: document.getElementById("roomFolderInput"),
-  roomModeSelect: document.getElementById("roomModeSelect"),
-  roomModelSelect: document.getElementById("roomModelSelect"),
+  roomSettings: document.getElementById("roomSettings"),
   createRoomBtn: document.getElementById("createRoomBtn"),
   roomCapBadge: document.getElementById("roomCapBadge"),
   roomStopBtn: document.getElementById("roomStopBtn"),
@@ -1560,9 +1554,8 @@ function updateLabels() {
   els.newRoomToggleBtn.textContent = t("newRoom");
   els.roomNameLbl.textContent = t("roomName");
   els.roomFolderLbl.textContent = t("roomFolder");
-  els.roomModeLbl.textContent = t("roomMode");
-  els.roomModelLbl.textContent = t("roomModel");
-  renderRoomModelSelect();
+  roomSettingsSig = "";
+  renderRoomSettings();
   els.createRoomBtn.textContent = t("create");
   els.roomSendBtn.textContent = t("send");
   els.roomStopBtn.textContent = t("stop");
@@ -1941,52 +1934,142 @@ function switchTab(tab) {
   }
 }
 
-function renderRoomModelSelect() {
-  const sel = els.roomModelSelect;
-  if (!sel) return;
-  const prev = sel.value;
-  const opts = [];
-  if (state.agyModelsLoading && !state.agyModelsLoaded) {
-    opts.push(`<option value="">${escHtml(t("roomModelLoading"))}</option>`);
-  } else {
-    const defLabel = state.agyDefaultModel
-      ? `${t("roomModelDefault")} · ${state.agyDefaultModel}`
-      : t("roomModelDefault");
-    opts.push(`<option value="">${escHtml(defLabel)}</option>`);
-    for (const m of state.agyModels) {
-      const text = m.blocked ? `${m.label} (${t("roomModelBlocked")})` : m.label;
-      const dis = m.blocked ? " disabled" : "";
-      opts.push(`<option value="${escHtml(m.id)}"${dis}>${escHtml(text)}</option>`);
-    }
-  }
-  sel.innerHTML = opts.join("");
-  if (prev && state.agyModels.some(m => m.id === prev && !m.blocked)) {
-    sel.value = prev;
+// --- Room settings bar (per-agent model, effort, mode) ------------------------
+
+const AGY_LEVEL_RE = /^(.+)-(none|low|medium|high|xhigh|max)$/;
+const LEVEL_ORDER = ["none", "low", "medium", "high", "xhigh", "max"];
+
+function agyBase(model) {
+  const m = AGY_LEVEL_RE.exec(String(model || ""));
+  return m ? m[1] : String(model || "");
+}
+
+function pickLevel(levels, wanted) {
+  if (!levels.length) return null;
+  if (levels.includes(wanted)) return wanted;
+  if (levels.includes("medium")) return "medium";
+  return levels[Math.floor(levels.length / 2)];
+}
+
+function optionTags(items, current) {
+  // items: [{value, label, disabled}]; the current value is kept even if the list lost it.
+  const list = items.slice();
+  if (current && !list.some(i => i.value === current)) list.unshift({ value: current, label: current });
+  return list.map(i =>
+    `<option value="${escHtml(i.value)}"${i.value === current ? " selected" : ""}${i.disabled ? " disabled" : ""}>${escHtml(i.label)}</option>`
+  ).join("");
+}
+
+async function loadRoomOptions(refresh = false) {
+  if (state.roomOptionsLoading) return;
+  if (state.roomOptions && !refresh) return;
+  state.roomOptionsLoading = true;
+  roomSettingsSig = "";
+  renderRoomSettings();
+  try {
+    const r = await fetch(refresh ? "/api/room-options?refresh=1" : "/api/room-options");
+    if (r.ok) state.roomOptions = await r.json();
+  } catch (_) {
+  } finally {
+    state.roomOptionsLoading = false;
+    roomSettingsSig = "";
+    renderRoomSettings();
   }
 }
 
-async function loadAgyModels(refresh = false) {
-  if (state.agyModelsLoading) return;
-  if (state.agyModelsLoaded && !refresh) return;
-  state.agyModelsLoading = true;
-  renderRoomModelSelect();
-  try {
-    const url = refresh ? "/api/models?refresh=1" : "/api/models";
-    const r = await fetch(url);
-    if (!r.ok) return;
-    const data = await r.json();
-    state.agyModels = Array.isArray(data.models) ? data.models : [];
-    state.agyDefaultModel = data.default_model || null;
-    if (data.available) state.agyModelsLoaded = true;
-  } catch (_) {
-  } finally {
-    state.agyModelsLoading = false;
-    renderRoomModelSelect();
+let roomSettingsSig = "";
+function renderRoomSettings() {
+  const box = els.roomSettings;
+  if (!box) return;
+  const meta = state.roomMeta;
+  const opts = state.roomOptions;
+  const sig = JSON.stringify([state.lang, meta && meta.room_id, meta && meta.agents, !!opts, state.roomOptionsLoading]);
+  if (sig === roomSettingsSig) return;
+  // Don't rebuild while the user has a menu open.
+  if (box.contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
+  roomSettingsSig = sig;
+  if (!meta || !meta.agents) { box.style.display = "none"; box.innerHTML = ""; return; }
+  box.style.display = "flex";
+  if (!opts) {
+    box.innerHTML = `<span class="rs-hint" style="margin-left:0">${escHtml(t("roomSettingsLoading"))}</span>`;
+    return;
   }
+  const modeLabels = t("roomModeLabels");
+  const modeItems = (opts.modes || []).map(m => ({ value: m, label: (modeLabels && modeLabels[m]) || m }));
+
+  // Antigravity
+  const agy = meta.agents.agy || {};
+  const fams = (opts.agy && opts.agy.families) || [];
+  const base = agyBase(agy.model);
+  const fam = fams.find(f => f.base === base);
+  const famItems = fams.map(f => ({
+    value: f.base, label: f.blocked ? `${f.label} (${t("roomModelBlocked")})` : f.label, disabled: f.blocked,
+  }));
+  const levels = fam ? fam.levels : [];
+  const levelItems = levels.map(l => ({ value: l, label: l }));
+  const agyLevel = levels.length ? (agy.effort || pickLevel(levels, null)) : "";
+
+  // Claude
+  const cl = meta.agents.claude || {};
+  const clOn = !!(opts.claude && opts.claude.available);
+  const clModels = ((opts.claude && opts.claude.models) || []).map(m => ({ value: m, label: m }));
+  const clEfforts = ((opts.claude && opts.claude.efforts) || []).map(e => ({ value: e, label: e }));
+  const clDis = clOn ? "" : ` disabled title="${escHtml(t("roomSettingsDesktop"))}"`;
+
+  box.innerHTML = `
+    <span class="rs-agent">
+      <span class="rs-name"><span class="role-dot antigravity"></span>Antigravity</span>
+      <select class="select" data-agent="agy" data-field="model"${opts.agy && opts.agy.available ? "" : " disabled"}>${optionTags(famItems, base)}</select>
+      <select class="select" data-agent="agy" data-field="effort"${levels.length ? "" : " disabled"}>${levels.length ? optionTags(levelItems, agyLevel) : `<option>—</option>`}</select>
+      <select class="select" data-agent="agy" data-field="mode">${optionTags(modeItems, agy.mode)}</select>
+    </span>
+    <span class="rs-agent">
+      <span class="rs-name"><span class="role-dot claude"></span>Claude</span>
+      <select class="select" data-agent="claude" data-field="model"${clDis}>${optionTags(clModels, cl.model)}</select>
+      <select class="select" data-agent="claude" data-field="effort"${clDis}>${optionTags(clEfforts, cl.effort || "")}</select>
+      <select class="select" data-agent="claude" data-field="mode"${clDis}>${optionTags(modeItems, cl.mode)}</select>
+    </span>
+    <button class="btn sm ghost" id="roomOptsRefresh" title="${escHtml(t("roomRefreshModels"))}" style="height:26px;padding:0 7px">↻</button>
+    <span class="rs-hint">${escHtml(t("roomSettingsHint"))}</span>`;
+  box.querySelectorAll("select[data-agent]").forEach(sel => { sel.onchange = () => onRoomSettingChange(sel); });
+  const rb = document.getElementById("roomOptsRefresh");
+  if (rb) rb.onclick = () => loadRoomOptions(true);
+}
+
+async function onRoomSettingChange(sel) {
+  const meta = state.roomMeta;
+  if (!meta) return;
+  const agent = sel.dataset.agent;
+  const field = sel.dataset.field;
+  const body = { agent };
+  if (agent === "agy" && (field === "model" || field === "effort")) {
+    const fams = (state.roomOptions && state.roomOptions.agy && state.roomOptions.agy.families) || [];
+    const cur = meta.agents.agy || {};
+    const base = field === "model" ? sel.value : agyBase(cur.model);
+    const fam = fams.find(f => f.base === base);
+    const levels = fam ? fam.levels : [];
+    const level = field === "effort" ? sel.value : pickLevel(levels, cur.effort);
+    body.model = level ? `${base}-${level}` : base;
+  } else {
+    body[field] = sel.value;
+  }
+  sel.blur();
+  try {
+    const r = await fetch(`/api/rooms/${encodeURIComponent(meta.room_id)}/settings`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+    });
+    const data = await r.json();
+    if (!r.ok) alert(data.error || "Failed to change settings");
+  } catch (_) {}
+  roomSettingsSig = "";
+  await loadRoomMessages();
+  renderRoomFeed(true);
 }
 
 async function loadRooms() {
-  loadAgyModels();
+  loadRoomOptions();
   try {
     const r = await fetch("/api/rooms");
     if (!r.ok) return;
@@ -2001,6 +2084,8 @@ async function loadRooms() {
       els.roomSelect.innerHTML = `<option value="">—</option>`;
       state.selectedRoom = null;
       state.roomMessages = [];
+      state.roomMeta = null;
+      renderRoomSettings();
       renderRoomFeed();
       return;
     }
@@ -2023,6 +2108,8 @@ async function loadRoomMessages() {
     const data = await r.json();
     state.roomMessages = data.messages || [];
     state.roomBusy = (data.room && data.room.busy) || { agy: false, claude: false };
+    state.roomMeta = data.room || null;
+    renderRoomSettings();
     renderRoomFeed();
   } catch (_) {}
 }
@@ -2204,10 +2291,7 @@ els.tabStream.onclick = () => switchTab("stream");
 els.tabRoom.onclick = () => switchTab("room");
 els.tabLogs.onclick = () => switchTab("logs");
 
-els.newRoomToggleBtn.onclick = () => {
-  const opened = els.newRoomForm.classList.toggle("open");
-  if (opened) loadAgyModels();
-};
+els.newRoomToggleBtn.onclick = () => els.newRoomForm.classList.toggle("open");
 els.roomSelect.onchange = async (e) => {
   state.selectedRoom = e.target.value;
   await loadRoomMessages();
@@ -2222,8 +2306,6 @@ els.createRoomBtn.onclick = async () => {
     body: JSON.stringify({
       name: els.roomNameInput.value.trim(),
       folder,
-      mode: els.roomModeSelect.value,
-      agy_model: els.roomModelSelect.value || null,
     }),
   });
   const data = await r.json();
@@ -2586,6 +2668,15 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     "error": str(e),
                 })
             return
+        if path == "/api/room-options":
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_json({"error": "Room manager unavailable"}, status=503)
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+            self._send_json(rm.room_options(refresh=refresh))
+            return
         if path == "/api/rooms":
             rm = self.server.room_mgr
             if not rm:
@@ -2649,7 +2740,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 room = rm.create_room(
                     name=str(body.get("name") or ""),
                     folder=str(body.get("folder") or ""),
-                    mode=str(body.get("mode") or "plan"),
+                    mode=body.get("mode") or None,
                     agy_model=body.get("agy_model") or None,
                     claude_model=body.get("claude_model") or None,
                 )
@@ -2671,6 +2762,25 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     target=body.get("target"),
                 )
                 self._send_json(rec, status=201)
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=400)
+            return
+        if path.startswith("/api/rooms/") and path.endswith("/settings"):
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_json({"error": "Room manager unavailable"}, status=503)
+                return
+            room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/settings")])
+            body = self._read_json_body()
+            try:
+                res = rm.update_agent_settings(
+                    room_id,
+                    agent=str(body.get("agent") or ""),
+                    model=body.get("model") if isinstance(body.get("model"), str) else None,
+                    effort=body.get("effort") if isinstance(body.get("effort"), str) else None,
+                    mode=body.get("mode") if isinstance(body.get("mode"), str) else None,
+                )
+                self._send_json(res)
             except Exception as e:
                 self._send_json({"error": str(e)}, status=400)
             return
