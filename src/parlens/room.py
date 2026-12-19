@@ -88,6 +88,14 @@ def speaker_label(msg: dict[str, Any]) -> str:
 CONTEXT_NOTE_STATUSES = ("ERROR", "SETTINGS", "WARNING")
 
 
+IN_ROOM_TURN_ENV = "PARLENS_IN_ROOM_TURN"
+
+
+def in_room_turn() -> bool:
+    """True inside a process started by a room turn (see claude_turn_env)."""
+    return os.environ.get(IN_ROOM_TURN_ENV) == "1"
+
+
 def claude_turn_env() -> dict[str, str]:
     """Environment for a `claude -p` room turn.
 
@@ -96,6 +104,9 @@ def claude_turn_env() -> dict[str, str]:
     """
     env = dict(os.environ)
     env.pop("CLAUDECODE", None)
+    # A Parlens bridge started inside this turn (if the user's MCP servers are loaded after all)
+    # sees this and stays out of the way: no viewer, no room tools, so no loop.
+    env[IN_ROOM_TURN_ENV] = "1"
     return env
 
 

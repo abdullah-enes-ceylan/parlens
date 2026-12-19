@@ -434,6 +434,37 @@ class TestRoomClaudeTurn(unittest.TestCase):
         self.assertIn("--verbose", seen["cmd"])
         self.assertEqual((seen["last"]["sender"], seen["last"]["text"]), ("claude", "ok"))
 
+    def test_room_turn_is_isolated_from_the_users_mcp_servers(self) -> None:
+        seen = self._turn("plan")
+        self.assertIn("--strict-mcp-config", seen["cmd"])  # on by default
+        self.assertEqual(seen["kw"]["env"]["PARLENS_IN_ROOM_TURN"], "1")
+        self.cfg.room_claude_strict_mcp = False
+        self.assertNotIn("--strict-mcp-config", self._turn("plan")["cmd"])
+
+    def test_bridge_started_inside_a_room_turn_has_no_room_tools(self) -> None:
+        import asyncio
+
+        from parlens.server import create_server
+
+        def tool_names() -> set[str]:
+            mcp = create_server(self.cfg)[0]
+            return {t.name for t in asyncio.run(mcp.list_tools())}
+
+        self.assertIn("room_post", tool_names())
+        with mock.patch.dict("os.environ", {"PARLENS_IN_ROOM_TURN": "1"}):
+            names = tool_names()
+        self.assertFalse({"room_list", "room_read", "room_post"} & names)
+        self.assertIn("ask_agy", names)
+
+    def test_strict_mcp_default_and_override(self) -> None:
+        self.assertTrue(BridgeConfig().room_claude_strict_mcp)
+        cfg_file = self.root / "cfg.json"
+        cfg_file.write_text(json.dumps({"room_claude_strict_mcp": False, "log_dir": str(self.root / "l")}),
+                            encoding="utf-8")
+        self.assertFalse(load_config(cfg_file).room_claude_strict_mcp)
+        cfg_file.write_text(json.dumps({"log_dir": str(self.root / "l")}), encoding="utf-8")
+        self.assertTrue(load_config(cfg_file).room_claude_strict_mcp)
+
     def test_room_index_is_written_atomically(self) -> None:
         self.rm.create_room("a", str(self.root))
         rooms_dir = self.rm.index_path.parent

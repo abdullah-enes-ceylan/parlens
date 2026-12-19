@@ -14,7 +14,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from . import __version__
 from .config import BridgeConfig, load_config
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
-from .room import ADDRESSING_RULE, RoomManager, speaker_label
+from .room import ADDRESSING_RULE, RoomManager, in_room_turn, speaker_label
 from .runner import AgyRunner, BridgeError
 from .viewer import ViewerStore, start_viewer_in_background
 
@@ -355,62 +355,63 @@ def create_server(
         return "\n".join(lines)
 
     # --- Shared 3-Way Room tools (User + Claude + Antigravity) --------------
+    # Not inside a room turn: a room agent posting into rooms itself could loop.
+    if not in_room_turn():
+        @mcp.tool()
+        def room_list() -> str:
+            """List shared 3-way chat rooms (User + Claude + Antigravity)."""
+            rooms = room_mgr.list_rooms()
+            if not rooms:
+                return "No rooms created yet. Create one from the parlens web UI (Group Room tab)."
+            lines = [
+                f"{r['room_id']} | {r['name']} | {r['folder']} | {r.get('message_count', 0)} msgs | updated={r.get('updated_at', '')}"
+                for r in rooms
+            ]
+            return "\n".join(lines)
 
-    @mcp.tool()
-    def room_list() -> str:
-        """List shared 3-way chat rooms (User + Claude + Antigravity)."""
-        rooms = room_mgr.list_rooms()
-        if not rooms:
-            return "No rooms created yet. Create one from the parlens web UI (Group Room tab)."
-        lines = [
-            f"{r['room_id']} | {r['name']} | {r['folder']} | {r.get('message_count', 0)} msgs | updated={r.get('updated_at', '')}"
-            for r in rooms
-        ]
-        return "\n".join(lines)
+        @mcp.tool()
+        def room_read(room_id: str, since_seq: int = 0) -> str:
+            """Read messages from a shared 3-way room (optionally only messages after since_seq)."""
+            meta = _wrap(room_mgr.get_room, room_id)
+            msgs = _wrap(room_mgr.get_messages, room_id, since_seq)
+            ag = meta["agents"]
+            header = (
+                f"[room={meta['room_id']} | name={meta['name']} | folder={meta['folder']} | "
+                f"antigravity={ag['agy'].get('model') or 'default'} {ag['agy'].get('mode')} | "
+                f"claude mode={ag['claude'].get('mode')}]"
+            )
+            if not msgs:
+                return f"{header}\n(no new messages)"
+            lines = [header, ADDRESSING_RULE]
+            for m in msgs:
+                lines.append(f"\n#{m['_seq']} [{speaker_label(m)} | {m.get('ts', '')}]\n{m.get('text', '')}")
+            return "\n".join(lines)
 
-    @mcp.tool()
-    def room_read(room_id: str, since_seq: int = 0) -> str:
-        """Read messages from a shared 3-way room (optionally only messages after since_seq)."""
-        meta = _wrap(room_mgr.get_room, room_id)
-        msgs = _wrap(room_mgr.get_messages, room_id, since_seq)
-        ag = meta["agents"]
-        header = (
-            f"[room={meta['room_id']} | name={meta['name']} | folder={meta['folder']} | "
-            f"antigravity={ag['agy'].get('model') or 'default'} {ag['agy'].get('mode')} | "
-            f"claude mode={ag['claude'].get('mode')}]"
-        )
-        if not msgs:
-            return f"{header}\n(no new messages)"
-        lines = [header, ADDRESSING_RULE]
-        for m in msgs:
-            lines.append(f"\n#{m['_seq']} [{speaker_label(m)} | {m.get('ts', '')}]\n{m.get('text', '')}")
-        return "\n".join(lines)
+        @mcp.tool()
+        def room_post(
+            room_id: str,
+            text: str,
+            caller_model: str | None = None,
+            trigger_agy: bool = False,
+        ) -> str:
+            """Post Claude's reply into a shared 3-way room.
 
-    @mcp.tool()
-    def room_post(
-        room_id: str,
-        text: str,
-        caller_model: str | None = None,
-        trigger_agy: bool = False,
-    ) -> str:
-        """Post Claude's reply into a shared 3-way room.
-
-        Args:
-            room_id: Target room ID from room_list.
-            text: Message content to post as Claude.
-            caller_model: Optional calling model label (e.g. 'claude-opus-4-6').
-            trigger_agy: Set True to also prompt Antigravity to respond in the room.
-        """
-        rec = _wrap(
-            room_mgr.post_agent_message_from_mcp,
-            room_id=room_id,
-            text=text,
-            sender="claude",
-            model=caller_model,
-            trigger_agy=trigger_agy,
-        )
-        note = " | Antigravity triggered" if trigger_agy else ""
-        return f"Posted to room={room_id} (id={rec['id']}{note})"
+            Args:
+                room_id: Target room ID from room_list.
+                text: Message content to post as Claude.
+                caller_model: Optional calling model label (e.g. 'claude-opus-4-6').
+                trigger_agy: Set True to also prompt Antigravity to respond in the room.
+            """
+            rec = _wrap(
+                room_mgr.post_agent_message_from_mcp,
+                room_id=room_id,
+                text=text,
+                sender="claude",
+                model=caller_model,
+                trigger_agy=trigger_agy,
+            )
+            note = " | Antigravity triggered" if trigger_agy else ""
+            return f"Posted to room={room_id} (id={rec['id']}{note})"
 
     # --- Optional allowlisted npm tools -------------------------------------
 
@@ -465,7 +466,9 @@ def run_mcp_server(config: BridgeConfig | None = None) -> None:
             except (OSError, ValueError):
                 pass
 
-    if cfg.viewer_enabled:
+    if in_room_turn():
+        log.info("started inside a room turn: no live viewer and no room tools")
+    elif cfg.viewer_enabled:
         start_viewer_in_background(
             store=store,
             host=cfg.viewer_host,

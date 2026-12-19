@@ -142,7 +142,9 @@ class BridgeConfig:
     viewer_enabled: bool = True
     viewer_host: str = "127.0.0.1"
     viewer_port: int = 8765
-    room_claude_strict_mcp: bool = False
+    # Room Claude turns ignore the user's MCP servers (--strict-mcp-config): a room turn that
+    # started Parlens again could call back into the rooms; it also starts faster.
+    room_claude_strict_mcp: bool = True
     # Room defaults for a new room (each agent's settings can then be changed live in the room).
     # Not model ids on purpose: model lists change often. The agy default is a name fragment
     # matched against `agy models` ("helium" -> gemini-helium-*); Claude takes CLI aliases,
@@ -276,7 +278,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         ),
         room_claude_strict_mcp=_parse_bool(
             env("ROOM_CLAUDE_STRICT_MCP"),
-            bool(raw.get("room_claude_strict_mcp", False)),
+            bool(raw.get("room_claude_strict_mcp", True)),
         ),
         room_agy_model=str(env("ROOM_AGY_MODEL") or raw.get("room_agy_model") or "helium").strip(),
         room_claude_model=str(env("ROOM_CLAUDE_MODEL") or raw.get("room_claude_model") or "sonnet").strip(),
