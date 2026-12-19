@@ -152,6 +152,9 @@ class BridgeConfig:
     room_effort: str = "medium"
     # "haiku" is not here on purpose: claude 2.1.350 silently runs its default model for it.
     room_claude_models: list[str] = field(default_factory=lambda: ["fable", "opus", "sonnet"])
+    # @all to two agents that can both write (accept-edits/auto) runs one after the other:
+    # this one does the work first ("agy" or "claude"), the other then reviews it.
+    room_all_first: str = "agy"
     # Security: when False (default) a prompt starting with "/" gets a short text prefix
     # so agy sends it to the model instead of executing it as an agy slash command.
     allow_agy_slash_commands: bool = False
@@ -283,6 +286,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
             if env("ROOM_CLAUDE_MODELS") is not None
             else [str(m).strip() for m in raw.get("room_claude_models") or [] if str(m).strip()]
         ) or ["fable", "opus", "sonnet"],
+        room_all_first=str(env("ROOM_ALL_FIRST") or raw.get("room_all_first") or "agy").strip().lower(),
         log_dir=log_dir,
         config_file=cfg_file,
     )

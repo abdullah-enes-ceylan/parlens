@@ -1444,6 +1444,103 @@ class TestRoomAgentSettings(unittest.TestCase):
         self.assertIn(ADDRESSING_RULE, delta)
         self.assertIn("[USER → Claude]: next", delta)
 
+    def _record_starts(self) -> list[str]:
+        """Patch turn submission: note the turn like the real one does, but don't run it."""
+        started: list[str] = []
+
+        def fake_submit(room_id, agent):
+            self.rm._note_running(room_id, agent)
+            started.append(agent)
+
+        patcher = mock.patch.object(self.rm, "_submit_turn", side_effect=fake_submit)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return started
+
+    def _writers_room(self) -> str:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        self.rm.update_agent_settings(rid, "agy", mode="accept-edits")
+        self.rm.update_agent_settings(rid, "claude", mode="auto")
+        return rid
+
+    def test_all_with_two_writers_runs_one_after_the_other(self) -> None:
+        rid = self._writers_room()
+        started = self._record_starts()
+        msg = self.rm.post_user_message(rid, "@all fix the login bug")
+        self.assertEqual(started, ["agy"])  # Claude waits although it is free
+        self.assertEqual(self.rm.get_room(rid)["queued"]["claude"], [msg["id"]])
+        self.assertFalse(self.rm.get_room(rid)["busy"]["claude"])
+
+        self.rm._append_message(rid, {"sender": "antigravity", "text": "fixed in auth.py"})
+        self.rm._finish_turn(rid, "agy")
+        self.assertEqual(started, ["agy", "claude"])
+        ctx, _ = self.rm._build_room_context(rid, for_agent="Claude", own_sender="claude")
+        self.assertIn("fixed in auth.py", ctx)
+        self.assertIn("Antigravity went first", ctx)
+        self.assertIn("Do not redo that work", ctx)
+        # Antigravity is not told that it went first.
+        agy_ctx, _ = self.rm._build_room_context(rid, for_agent="Antigravity", own_sender="antigravity")
+        self.assertNotIn("went first", agy_ctx)
+        self.rm._finish_turn(rid, "claude")
+        ctx, _ = self.rm._build_room_context(rid, for_agent="Claude", own_sender="claude")
+        self.assertNotIn("went first", ctx)  # told once
+
+    def test_all_runs_both_at_once_when_one_agent_only_reads(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        self.rm.update_agent_settings(rid, "agy", mode="accept-edits")  # Claude stays in plan
+        started = self._record_starts()
+        self.rm.post_user_message(rid, "@all look at this")
+        self.assertEqual(started, ["agy", "claude"])
+
+    def test_separate_messages_to_two_writers_run_in_parallel(self) -> None:
+        rid = self._writers_room()
+        started = self._record_starts()
+        self.rm.post_user_message(rid, "task A", target="claude")
+        self.rm.post_user_message(rid, "task B", target="agy")
+        self.assertEqual(started, ["claude", "agy"])
+
+    def test_who_goes_first_on_a_sequential_all(self) -> None:
+        self.cfg.room_all_first = "claude"
+        rid = self._writers_room()
+        started = self._record_starts()
+        self.rm.post_user_message(rid, "@all go")
+        self.assertEqual(started, ["claude"])
+
+        # The preferred agent is busy and the other is free: the free one starts now.
+        self.cfg.room_all_first = "agy"
+        rid2 = self._writers_room()
+        self.rm._busy[rid2] = {"agy": True, "claude": False}
+        self.rm.post_user_message(rid2, "@all go")
+        self.assertEqual(started, ["claude", "claude"])
+        # Antigravity's unrelated turn ends: it still waits for Claude on that message...
+        self.rm._finish_turn(rid2, "agy")
+        self.assertEqual(started, ["claude", "claude"])
+        self.assertFalse(self.rm.get_room(rid2)["busy"]["agy"])
+        # ...and starts once Claude is done.
+        self.rm._finish_turn(rid2, "claude")
+        self.assertEqual(started, ["claude", "claude", "agy"])
+
+    def test_status_line_says_what_the_other_agent_is_doing(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        started = self._record_starts()
+        self.rm.post_user_message(rid, "refactor the parser module", target="claude")
+        self.assertEqual(started, ["claude"])
+        ctx, _ = self.rm._build_room_context(rid, for_agent="Antigravity", own_sender="antigravity")
+        self.assertIn("Claude is working right now", ctx)
+        self.assertIn("refactor the parser module", ctx)
+        self.rm._finish_turn(rid, "claude")
+        ctx, _ = self.rm._build_room_context(rid, for_agent="Antigravity", own_sender="antigravity")
+        self.assertNotIn("is working right now", ctx)
+
+    def test_stop_drops_a_waiting_sequential_turn(self) -> None:
+        rid = self._writers_room()
+        started = self._record_starts()
+        self.rm.post_user_message(rid, "@all go")
+        self.rm.cancel_room(rid)
+        self.rm._finish_turn(rid, "agy")
+        self.assertEqual(started, ["agy"])
+        self.assertEqual(self.rm.get_room(rid)["busy"], {"agy": False, "claude": False})
+
     def test_settings_http_api(self) -> None:
         store = ViewerStore(self.cfg.log_dir)
         srv = start_viewer_in_background(store, host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rm)

@@ -26,6 +26,7 @@
   "room_claude_model": "sonnet",
   "room_effort": "medium",
   "room_claude_models": ["fable", "opus", "sonnet"],
+  "room_all_first": "agy",
   "allow_agy_slash_commands": false,
   "log_dir": null
 }
