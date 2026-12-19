@@ -560,6 +560,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Geist:wght@400;500;600;700&display=swap">
 <style>
   :root, [data-theme="dark"] {
+    color-scheme: dark;
     --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
     /* shadcn/ui Neutral (OKLCH) – Dark */
@@ -598,6 +599,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --radius-pill: 9999px;
   }
   [data-theme="light"] {
+    color-scheme: light;
     /* shadcn/ui Neutral (OKLCH) – Light */
     --bg: #ffffff;
     --sidebar: #fafafa;
@@ -810,6 +812,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .select:hover { background: var(--input-bg-hover); }
   .select:focus { border-color: var(--border-strong); box-shadow: 0 0 0 3px var(--ring); }
+  .select option, .select optgroup { background: var(--popover); color: var(--text); }
 
   /* Content scroll */
   .content { flex: 1; overflow-y: auto; padding: 20px 24px 48px; }
