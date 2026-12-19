@@ -1141,6 +1141,8 @@ const I18N = {
     roomModelBlocked: "blocked",
     roomSettingsHint: "Changes apply from the agent's next turn",
     roomQueued: "queued for",
+    roomPartial: "partial",
+    roomPartialTip: "The turn was stopped (watchdog or Stop); this is what was written until then.",
     roomQueuedTip: "The agent is still working; it gets this message in its next turn.",
     roomSettingsLoading: "Loading models...",
     roomSettingsDesktop: "Claude runs through Claude Desktop here; Desktop decides its model.",
@@ -1217,6 +1219,8 @@ const I18N = {
     roomModelBlocked: "engelli",
     roomSettingsHint: "Değişiklik ajanın bir sonraki turundan itibaren geçerli",
     roomQueued: "sırada:",
+    roomPartial: "yarım",
+    roomPartialTip: "Tur durduruldu (sessizlik bekçisi ya da Durdur); bu, o ana kadar yazılan kısım.",
     roomQueuedTip: "Ajan hâlâ çalışıyor; bu mesajı bir sonraki turunda alacak.",
     roomSettingsLoading: "Modeller yükleniyor...",
     roomSettingsDesktop: "Claude burada Claude Desktop üzerinden çalışıyor; modelini Desktop belirler.",
@@ -2115,6 +2119,7 @@ async function loadRoomMessages() {
     state.roomMeta = data.room || null;
     renderRoomSettings();
     renderRoomFeed();
+    updateRoomLive();
   } catch (_) {}
 }
 
@@ -2170,6 +2175,7 @@ function renderRoomFeedDom() {
       if (who.length) badges.push(`<span class="badge" title="${escHtml(t("roomQueuedTip"))}" style="border-color:rgba(245,158,11,.45);color:#f59e0b">⏳ ${escHtml(t("roomQueued"))} ${escHtml(who.join(", "))}</span>`);
     }
     if (m.model) badges.push(`<span class="badge">${escHtml(m.model)}</span>`);
+    if (m.partial) badges.push(`<span class="badge err" title="${escHtml(t("roomPartialTip"))}">${escHtml(t("roomPartial"))}</span>`);
     if (typeof m.elapsed_s === "number") badges.push(`<span class="badge">${m.elapsed_s.toFixed(1)}s</span>`);
     const enc = encodeURIComponent(String(m.text || ""));
     parts.push(`
@@ -2186,13 +2192,34 @@ function renderRoomFeedDom() {
       </article>
     `);
   }
+  const liveLine = (agent) =>
+    `<div class="card-body room-live" data-agent="${agent}" style="padding:6px 12px;font-size:12px;color:var(--muted)"></div>`;
   if (state.roomBusy.agy) {
-    parts.push(`<article class="card pending msg-agy"><div class="card-head"><span class="spinner"></span><span class="role">${t("working")}</span></div></article>`);
+    parts.push(`<article class="card pending msg-agy"><div class="card-head"><span class="spinner"></span><span class="role">${t("working")}</span></div>${liveLine("agy")}</article>`);
   }
   if (state.roomBusy.claude) {
-    parts.push(`<article class="card pending msg-claude"><div class="card-head"><span class="spinner"></span><span class="role">${t("claudeWorking")}</span></div></article>`);
+    parts.push(`<article class="card pending msg-claude"><div class="card-head"><span class="spinner"></span><span class="role">${t("claudeWorking")}</span></div>${liveLine("claude")}</article>`);
   }
   els.roomFeed.innerHTML = parts.join("\n");
+  updateRoomLive();
+}
+
+// Live step of a running room turn, updated in place on every poll (no re-render, so
+// text selection and scrolling are left alone).
+function updateRoomLive() {
+  const live = (state.roomMeta && state.roomMeta.live) || {};
+  els.roomFeed.querySelectorAll(".room-live").forEach(el => {
+    const run = live[el.dataset.agent];
+    if (!run) { el.textContent = ""; el.style.display = "none"; return; }
+    el.style.display = "";
+    const limit = run.watchdog_idle_s || 0;
+    const idle = run.idle_s || 0;
+    const parts = [run.current || t("waiting"), `${run.steps || 0} ${t("stepsDone")}`, fmtDur(run.elapsed_s || 0)];
+    if (idle >= 10) parts.push(`${t("lastSignal")}: ${fmtDur(idle)} ${t("ago")}`);
+    el.textContent = parts.join(" · ");
+    // Amber once half of the watchdog window has passed in silence (e.g. long thinking).
+    el.style.color = limit && idle > limit / 2 ? "#f59e0b" : "var(--muted)";
+  });
 }
 
 setInterval(() => {

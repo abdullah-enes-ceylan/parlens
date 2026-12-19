@@ -8,7 +8,6 @@ import logging
 import os
 import re
 import shutil
-import subprocess
 import threading
 import time
 import uuid
@@ -25,8 +24,8 @@ from .runner import (
     MODEL_RE,
     AgyRunner,
     BridgeError,
-    kill_process_tree,
-    popen_platform_kwargs,
+    WatchdogError,
+    exec_stream,
     truncate,
 )
 
@@ -98,6 +97,77 @@ def claude_turn_env() -> dict[str, str]:
     env = dict(os.environ)
     env.pop("CLAUDECODE", None)
     return env
+
+
+def describe_claude_tool(name: str, args: Any) -> str:
+    """Short live-step text for a Claude tool call: "Read: src/app.py"."""
+    if isinstance(args, dict):
+        for key in ("file_path", "path", "pattern", "command", "url", "query", "description", "prompt"):
+            val = args.get(key)
+            if val:
+                return f"{name}: {truncate(' '.join(str(val).split()), 80)}"
+    return str(name or "tool")
+
+
+class ClaudeStream:
+    """Incremental parser for `claude -p --output-format stream-json --verbose`.
+
+    Events (one JSON object per line, field `type`): system/init (session_id, model),
+    assistant (message.model, message.content[]: thinking / tool_use / text), user
+    (tool results), result (result, is_error, subtype, session_id, modelUsage) and other
+    system notices. Keeps the live step for the viewer and the text written so far, so a
+    turn stopped by the watchdog or the user still leaves its partial reply.
+    """
+
+    def __init__(self) -> None:
+        self.session_id: str | None = None
+        self.model: str | None = None
+        self.texts: list[str] = []
+        self.steps = 0
+        self.current = "starting claude"
+        self.result: dict[str, Any] | None = None
+
+    def feed(self, line: str) -> None:
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return
+        if not isinstance(ev, dict):
+            return
+        kind = ev.get("type")
+        if kind == "system" and ev.get("subtype") == "init":
+            self.session_id = ev.get("session_id") or self.session_id
+            self.current = "thinking"
+        elif kind == "assistant":
+            msg = ev.get("message") or {}
+            if msg.get("model"):
+                self.model = str(msg["model"])  # the model that actually wrote this
+            for block in msg.get("content") or []:
+                if not isinstance(block, dict):
+                    continue
+                btype = block.get("type")
+                if btype == "thinking":
+                    self.current = "thinking"
+                elif btype == "tool_use":
+                    self.steps += 1
+                    self.current = describe_claude_tool(str(block.get("name") or "tool"), block.get("input"))
+                elif btype == "text" and block.get("text"):
+                    self.texts.append(str(block["text"]))
+                    self.current = "writing the reply"
+        elif kind == "user":
+            self.current = "reading the tool result"
+        elif kind == "result":
+            self.result = ev
+            self.session_id = ev.get("session_id") or self.session_id
+
+    @property
+    def partial_text(self) -> str:
+        return "\n\n".join(t.strip() for t in self.texts if t.strip())
+
+
+def claude_session_missing(error_text: str) -> bool:
+    """The resumed session does not exist (any more): only then start a fresh one."""
+    return "no conversation found" in (error_text or "").lower()
 
 
 def main_model_from_usage(usage: Any) -> str | None:
@@ -231,8 +301,10 @@ class RoomManager:
         self._handoffs: dict[str, dict[str, list[tuple[int, str]]]] = {}
         # room_id -> agent -> the running turn: start time, last seq it covers, what it's on.
         self._running: dict[str, dict[str, dict[str, Any]]] = {}
-        # room_id -> list of active claude Popen procs
-        self._claude_procs: dict[str, list[subprocess.Popen[str]]] = {}
+        # room_id -> cancel signal of the running Claude turn
+        self._claude_cancel: dict[str, threading.Event] = {}
+        # room_id -> live progress of the running Claude turn (agy's comes from the runner)
+        self._claude_live: dict[str, dict[str, Any]] = {}
         # room_id -> list of active agy job_ids
         self._agy_jobs: dict[str, list[str]] = {}
 
@@ -527,6 +599,7 @@ class RoomManager:
         meta = dict(meta)
         meta["busy"] = dict(self._busy.get(room_id, {"agy": False, "claude": False}))
         meta["queued"] = self._queued_snapshot(room_id)
+        meta["live"] = self.live_snapshot(room_id)
         meta["agents"] = self._agents_from_meta(meta)
         return meta
 
@@ -918,6 +991,11 @@ class RoomManager:
             self._finish_turn(room_id, "agy")
 
     def _run_claude_cli_turn(self, room_id: str, meta: dict[str, Any] | None = None) -> None:
+        """One Claude turn via `claude -p` with streaming output.
+
+        No total time limit: like agy, the turn is stopped only after `watchdog_idle_s` of
+        silence (no event at all) or by the user; either way the text written so far is kept.
+        """
         assert self.claude_path is not None
         self._set_busy(room_id, "claude", True)
         meta = self.get_room(room_id)
@@ -925,15 +1003,26 @@ class RoomManager:
         session_id = meta.get("claude_session_id")
         since = int(meta.get("claude_last_seq") or 0) if session_id else 0
         started = time.monotonic()
+        cancel_ev = threading.Event()
+        with self._lock:
+            self._claude_cancel[room_id] = cancel_ev
+        streams: list[ClaudeStream] = []
 
-        def _attempt(session: str | None, since_seq: int) -> tuple[str, int]:
+        def _on_line(st: ClaudeStream, line: str) -> None:
+            st.feed(line)
+            with self._lock:
+                live = self._claude_live.get(room_id)
+                if live is not None:
+                    live.update(last_signal=time.time(), steps=st.steps, current=st.current)
+
+        def _attempt(session: str | None, since_seq: int) -> tuple[ClaudeStream, int]:
             assert self.claude_path is not None
             prompt, included_seq = self._build_room_context(
                 room_id, for_agent="Claude", own_sender="claude", since_seq=since_seq
             )
             # The prompt goes through stdin: the room context can exceed the Windows
             # command-line limit (~32 KB; 8 KB through a .cmd shim, which also expands % & | ^).
-            cmd = [self.claude_path, "-p", "--output-format", "json"]
+            cmd = [self.claude_path, "-p", "--output-format", "stream-json", "--verbose"]
             cmd += ["--permission-mode", CLAUDE_PERMISSION_MODES.get(str(claude.get("mode") or "plan"), "plan")]
             if claude.get("model"):
                 cmd += ["--model", str(claude["model"])]
@@ -944,72 +1033,51 @@ class RoomManager:
             if getattr(self.config, "room_claude_strict_mcp", False):
                 # Skip loading the user's MCP servers for room turns (faster, fewer tokens).
                 cmd += ["--strict-mcp-config"]
-            proc = subprocess.Popen(
-                cmd,
-                cwd=meta["folder"],
-                stdin=subprocess.PIPE,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                shell=False,
-                env=claude_turn_env(),
-                **popen_platform_kwargs(),
-            )
+            st = ClaudeStream()
+            streams.append(st)
+            now = time.time()
             with self._lock:
-                self._claude_procs.setdefault(room_id, []).append(proc)
-            try:
-                try:
-                    out, err = proc.communicate(input=prompt, timeout=300)
-                except subprocess.TimeoutExpired:
-                    kill_process_tree(proc)
-                    raise BridgeError("claude did not finish within 300s") from None
-            finally:
-                with self._lock:
-                    lst = self._claude_procs.get(room_id, [])
-                    # cancel_room() pops the list, so a missing proc means the user cancelled.
-                    was_cancelled = proc not in lst
-                    if not was_cancelled:
-                        lst.remove(proc)
-            if was_cancelled:
-                raise BridgeError("status=CANCELLED: Claude turn cancelled by user.")
-            if proc.returncode != 0:
-                raise BridgeError(f"claude exited {proc.returncode}: {truncate(err.strip(), 1500)}")
-            return out, included_seq
+                self._claude_live[room_id] = {
+                    "started": now, "last_signal": now, "steps": 0, "current": st.current,
+                    "watchdog_idle_s": self.config.watchdog_idle_s,
+                }
+            rc, out, err = exec_stream(
+                cmd, meta["folder"], label="claude",
+                idle_s=self.config.watchdog_idle_s or None,
+                stdin_text=prompt, env=claude_turn_env(), cancel=cancel_ev,
+                on_line=lambda line: _on_line(st, line),
+            )
+            res = st.result
+            if res is None:
+                raise BridgeError(
+                    f"claude exited {rc} without a result: {truncate((err or out[-800:]).strip(), 1500)}"
+                )
+            if res.get("is_error") or res.get("subtype") != "success":
+                detail = str(res.get("result") or "").strip() or err.strip() or "no details"
+                raise BridgeError(f"claude reported {res.get('subtype') or 'an error'}: {truncate(detail, 1500)}")
+            return st, included_seq
 
         try:
             if session_id and not self._has_news_for(room_id, "claude", since):
                 return  # a queued message was already read by the turn that just ended
             try:
-                stdout, last_seq = _attempt(session_id, since)
+                st, last_seq = _attempt(session_id, since)
             except BridgeError as first_err:
-                quick = (time.monotonic() - started) < RESUME_RETRY_MAX_S
-                if not session_id or not quick or "status=CANCELLED" in str(first_err):
+                if not session_id or not claude_session_missing(str(first_err)):
                     raise
-                # Resume failed: drop the stale session and retry once with the full transcript.
-                log.warning("room %s: claude resume failed, retrying with fresh session: %s", room_id, first_err)
+                # The saved session is gone: start a fresh one with the recent transcript.
+                # (Other quick failures keep the session; resetting it would lose its memory.)
+                log.warning("room %s: claude session %s not found, starting a fresh one", room_id, session_id)
                 self._update_room_meta(room_id, claude_session_id=None, claude_last_seq=0)
-                stdout, last_seq = _attempt(None, 0)
+                st, last_seq = _attempt(None, 0)
             elapsed = round(time.monotonic() - started, 1)
-            text = stdout.strip()
-            model_used = claude.get("model")
-            try:
-                data = json.loads(text)
-                if isinstance(data, dict):
-                    # The id actually used (an alias like "sonnet" resolves to the latest model).
-                    used = main_model_from_usage(data.get("modelUsage"))
-                    if used:
-                        model_used = used
-                    text = str(data.get("result") or data.get("response") or text).strip()
-                    if data.get("session_id"):
-                        self._update_room_meta(
-                            room_id,
-                            claude_session_id=str(data["session_id"]),
-                            claude_last_seq=last_seq,
-                        )
-            except ValueError:
-                pass
+            res = st.result or {}
+            text = str(res.get("result") or "").strip() or st.partial_text
+            # The model that actually wrote the reply (an alias like "sonnet" resolves to the
+            # latest model; an alias the CLI doesn't know silently falls back to its default).
+            model_used = st.model or main_model_from_usage(res.get("modelUsage")) or claude.get("model")
+            if st.session_id:
+                self._update_room_meta(room_id, claude_session_id=st.session_id, claude_last_seq=last_seq)
             mismatch = claude_model_mismatch(claude.get("model"), model_used)
             self._append_message(room_id, {
                 "sender": "claude",
@@ -1021,13 +1089,28 @@ class RoomManager:
                 self._append_message(room_id, {"sender": "system", "status": "WARNING", "text": mismatch})
         except Exception as e:
             elapsed = round(time.monotonic() - started, 1)
+            st = streams[-1] if streams else None
+            partial = st.partial_text if st else ""
+            if partial and isinstance(e, BridgeError):
+                # Watchdog or Stop: keep what Claude had written so far.
+                self._append_message(room_id, {
+                    "sender": "claude",
+                    "model": (st.model if st else None) or claude.get("model") or "claude-cli",
+                    "elapsed_s": elapsed,
+                    "partial": True,
+                    "text": partial,
+                })
             self._append_message(room_id, {
                 "sender": "system",
                 "status": "ERROR",
                 "elapsed_s": elapsed,
-                "text": f"Claude CLI error: {e}",
+                "text": f"Claude CLI error: {e}" + (" (its partial reply is above)" if partial else ""),
             })
         finally:
+            with self._lock:
+                self._claude_live.pop(room_id, None)
+                if self._claude_cancel.get(room_id) is cancel_ev:
+                    self._claude_cancel.pop(room_id, None)
             self._finish_turn(room_id, "claude")
 
     def cancel_room(self, room_id: str) -> None:
@@ -1037,15 +1120,39 @@ class RoomManager:
             self._holds.pop(room_id, None)
             self._handoffs.pop(room_id, None)
             agy_ids = list(self._agy_jobs.pop(room_id, []))
-            c_procs = list(self._claude_procs.pop(room_id, []))
+            claude_cancel = self._claude_cancel.get(room_id)
         for jid in agy_ids:
             self.runner.cancel_job(jid)
-        for proc in c_procs:
-            kill_process_tree(proc)
+        if claude_cancel is not None:
+            claude_cancel.set()  # the turn kills its process within a second
+
+    def live_snapshot(self, room_id: str) -> dict[str, Any]:
+        """Live progress of the room's running turns, for the room view."""
+        now = time.time()
+        out: dict[str, Any] = {"agy": None, "claude": None}
+        with self._lock:
+            c = dict(self._claude_live.get(room_id) or {})
+            job_ids = set(self._agy_jobs.get(room_id, []))
+        if c:
+            out["claude"] = {
+                "current": c.get("current"), "steps": c.get("steps", 0),
+                "elapsed_s": round(now - float(c["started"]), 1),
+                "idle_s": round(now - float(c["last_signal"]), 1),
+                "watchdog_idle_s": c.get("watchdog_idle_s"),
+            }
+        if job_ids:
+            try:
+                runs = self.runner.live_status()
+            except Exception:
+                runs = []
+            run = next((r for r in runs if r.get("job_id") in job_ids), None)
+            if run:
+                out["agy"] = {k: run.get(k) for k in ("current", "steps", "elapsed_s", "idle_s", "watchdog_idle_s")}
+        return out
 
     def cleanup_all(self) -> None:
         with self._lock:
-            room_ids = list(set(self._agy_jobs.keys()) | set(self._claude_procs.keys()))
+            room_ids = list(set(self._agy_jobs.keys()) | set(self._claude_cancel.keys()))
         for rid in room_ids:
             self.cancel_room(rid)
         self._executor.shutdown(wait=False, cancel_futures=True)

@@ -57,6 +57,121 @@ class WatchdogError(BridgeError):
     """agy produced no output (no "life signal") for watchdog_idle_s and was stopped."""
 
 
+def exec_stream(
+    cmd: list[str],
+    cwd: Path | str,
+    *,
+    label: str,
+    idle_s: int | None = None,
+    timeout_s: int | None = None,
+    on_line: Callable[[str], None] | None = None,
+    stdin_text: str | None = None,
+    env: dict[str, str] | None = None,
+    cancel: threading.Event | None = None,
+    on_start: Callable[[subprocess.Popen[str]], None] | None = None,
+) -> tuple[int, str, str]:
+    """Run a subprocess, reading stdout/stderr line by line, guarded by an inactivity watchdog.
+
+    Shared by agy calls and room Claude turns. Every output line is a life signal. The
+    process is stopped only when it stays silent for `idle_s` seconds (WatchdogError), when
+    an explicit hard `timeout_s` is exceeded, or when `cancel` is set ("status=CANCELLED").
+    `stdin_text` is written after the readers are running (no pipe deadlock), then closed.
+    Returns (returncode, stdout, stderr).
+    """
+    import queue
+
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=cwd,
+            stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            shell=False,
+            env=env,
+            **popen_platform_kwargs(),
+        )
+    except OSError as e:
+        raise BridgeError(f"Failed to launch {label} ({cmd[0] if cmd else '?'}): {e}") from None
+
+    if on_start is not None:
+        on_start(proc)  # may raise (e.g. cancelled before start); it kills proc itself
+
+    lines: queue.Queue[tuple[str, str | None]] = queue.Queue()
+
+    def _pump(stream: Any, tag: str) -> None:
+        try:
+            for raw in iter(stream.readline, ""):
+                lines.put((tag, raw))
+        except (OSError, ValueError):
+            pass
+        finally:
+            lines.put((tag, None))
+
+    for stream, tag in ((proc.stdout, "out"), (proc.stderr, "err")):
+        threading.Thread(target=_pump, args=(stream, tag), daemon=True, name=f"{label}-{tag}").start()
+
+    if stdin_text is not None and proc.stdin is not None:
+        try:
+            proc.stdin.write(stdin_text)
+            proc.stdin.close()
+        except (OSError, ValueError):
+            pass  # the process exited early; its output says why
+
+    out_parts: list[str] = []
+    err_parts: list[str] = []
+    started = last_signal = time.monotonic()
+    open_streams = 2
+    try:
+        while open_streams:
+            if cancel is not None and cancel.is_set():
+                kill_process_tree(proc)
+                raise BridgeError(f"status=CANCELLED: {label} was cancelled by user.")
+            try:
+                tag, raw = lines.get(timeout=1.0)
+            except queue.Empty:
+                tag, raw = "", None
+            now = time.monotonic()
+            # The hard cap must be checked on every iteration: a process that keeps
+            # printing would otherwise never reach the "no output" branch below.
+            if timeout_s and now - started > timeout_s:
+                kill_process_tree(proc)
+                raise BridgeError(f"Timeout: {label} did not finish within {timeout_s}s.")
+            if not tag:  # no output during this second
+                if idle_s and now - last_signal > idle_s:
+                    kill_process_tree(proc)
+                    raise WatchdogError(
+                        f"Watchdog: {label} produced no output for {idle_s}s (last life signal "
+                        f"{now - last_signal:.0f}s ago, {now - started:.0f}s total) and was stopped."
+                    )
+                continue
+            if raw is None:
+                open_streams -= 1
+                continue
+            last_signal = time.monotonic()
+            if tag == "out":
+                out_parts.append(raw)
+                if on_line is not None:
+                    try:
+                        on_line(raw)
+                    except Exception as e:  # a display callback must never break the run
+                        log.debug("on_line callback failed: %s", e)
+            else:
+                err_parts.append(raw)
+        try:
+            proc.wait(timeout=30)
+        except subprocess.TimeoutExpired:
+            kill_process_tree(proc)
+    except BaseException:
+        if proc.poll() is None:
+            kill_process_tree(proc)
+        raise
+    return proc.returncode if proc.returncode is not None else -1, "".join(out_parts), "".join(err_parts)
+
+
 def _short(value: Any, limit: int = 120) -> str:
     text = " ".join(str(value or "").split())
     return text if len(text) <= limit else text[: limit - 1] + "…"
@@ -537,100 +652,29 @@ class AgyRunner:
         idle_s: int | None = None,
         on_line: Callable[[str], None] | None = None,
     ) -> tuple[int, str, str]:
-        """Run a subprocess, reading stdout/stderr line by line, guarded by an inactivity watchdog.
+        """Run agy through exec_stream(); a job's cancel kills the process it registered."""
 
-        Every output line is a life signal. The process is stopped only when it stays silent
-        for `idle_s` seconds (WatchdogError), or when an explicit hard `timeout_s` is given
-        and exceeded. With neither, it may run as long as it keeps producing output.
-        """
-        import queue
-
-        try:
-            proc = subprocess.Popen(
-                cmd,
-                cwd=cwd,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.PIPE,
-                text=True,
-                encoding="utf-8",
-                errors="replace",
-                shell=False,
-                **popen_platform_kwargs(),
-            )
-        except OSError as e:
-            raise BridgeError(f"Failed to launch agy ({self.config.agy_path}): {e}") from None
-
-        if job is not None:
+        def _register(proc: subprocess.Popen[str]) -> None:
+            if job is None:
+                return
             with job.lock:
                 if job.cancelled:
                     kill_process_tree(proc)
                     raise BridgeError("Job was cancelled before start.")
                 job.proc = proc
 
-        lines: queue.Queue[tuple[str, str | None]] = queue.Queue()
-
-        def _pump(stream: Any, tag: str) -> None:
-            try:
-                for raw in iter(stream.readline, ""):
-                    lines.put((tag, raw))
-            except (OSError, ValueError):
-                pass
-            finally:
-                lines.put((tag, None))
-
-        for stream, tag in ((proc.stdout, "out"), (proc.stderr, "err")):
-            threading.Thread(target=_pump, args=(stream, tag), daemon=True, name=f"agy-{tag}").start()
-
-        out_parts: list[str] = []
-        err_parts: list[str] = []
-        started = last_signal = time.monotonic()
-        open_streams = 2
         try:
-            while open_streams:
-                try:
-                    tag, raw = lines.get(timeout=1.0)
-                except queue.Empty:
-                    tag, raw = "", None
-                now = time.monotonic()
-                # The hard cap must be checked on every iteration: a process that keeps
-                # printing would otherwise never reach the "no output" branch below.
-                if timeout_s and now - started > timeout_s:
-                    kill_process_tree(proc)
-                    raise BridgeError(f"Timeout: agy did not finish within {timeout_s}s.")
-                if not tag:  # no output during this second
-                    if idle_s and now - last_signal > idle_s:
-                        kill_process_tree(proc)
-                        raise WatchdogError(
-                            f"Watchdog: agy produced no output for {idle_s}s (last life signal "
-                            f"{now - last_signal:.0f}s ago, {now - started:.0f}s total) and was stopped."
-                        )
-                    continue
-                if raw is None:
-                    open_streams -= 1
-                    continue
-                last_signal = time.monotonic()
-                if tag == "out":
-                    out_parts.append(raw)
-                    if on_line is not None:
-                        try:
-                            on_line(raw)
-                        except Exception as e:  # a display callback must never break the run
-                            log.debug("on_line callback failed: %s", e)
-                else:
-                    err_parts.append(raw)
-            try:
-                proc.wait(timeout=30)
-            except subprocess.TimeoutExpired:
-                kill_process_tree(proc)
+            result = exec_stream(
+                cmd, cwd, label="agy", idle_s=idle_s, timeout_s=timeout_s,
+                on_line=on_line, on_start=_register,
+            )
         finally:
             if job is not None:
                 with job.lock:
                     job.proc = None
-
         if job is not None and job.cancelled:
             raise BridgeError("Job was cancelled by user.")
-        return proc.returncode if proc.returncode is not None else -1, "".join(out_parts), "".join(err_parts)
+        return result
 
     # --- Core ask implementation --------------------------------------------
 

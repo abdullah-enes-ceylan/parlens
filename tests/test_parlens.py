@@ -154,6 +154,34 @@ class TestEffortAndCompact(unittest.TestCase):
         self.assertNotEqual(self._flag(seen[0], "--print"), "/compact")
 
 
+def claude_events(text="ok", session="s1", model=None, usage=None, subtype="success", is_error=False, extra=()):
+    """A `claude -p --output-format stream-json --verbose` run, as parsed events."""
+    evs = [{"type": "system", "subtype": "init", "session_id": session, "model": model}]
+    evs += list(extra)
+    if model:
+        evs.append({"type": "assistant", "message": {"model": model, "content": [{"type": "text", "text": text}]}})
+    evs.append({"type": "result", "subtype": subtype, "is_error": is_error, "result": text,
+                "session_id": session, "modelUsage": usage or {}})
+    return evs
+
+
+def fake_exec_stream(events, seen=None, rc=0, err="", raise_exc=None):
+    """Stand-in for parlens.room.exec_stream: feeds `events` to on_line, records the call."""
+    def _run(cmd, cwd, **kw):
+        if seen is not None:
+            seen["cmd"], seen["kw"] = list(cmd), kw
+            seen.setdefault("calls", []).append(list(cmd))
+        lines = []
+        for ev in events:
+            line = json.dumps(ev) + "\n"
+            lines.append(line)
+            kw["on_line"](line)
+        if raise_exc is not None:
+            raise raise_exc
+        return rc, "".join(lines), err
+    return _run
+
+
 def _wait_for(pred, timeout=6.0, step=0.1):
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
@@ -384,22 +412,10 @@ class TestRoomClaudeTurn(unittest.TestCase):
 
     def _turn(self, mode: str) -> dict:
         seen: dict = {}
-
-        class FakeProc:
-            returncode = 0
-
-            def communicate(self, input=None, timeout=None):
-                seen["input"] = input
-                return json.dumps({"result": "ok", "session_id": "s1"}), ""
-
-        def fake_popen(cmd, **kw):
-            seen["cmd"], seen["kw"] = list(cmd), kw
-            return FakeProc()
-
         room = self.rm.create_room("t", str(self.root), mode=mode)
         self.rm._append_message(room["room_id"], {"sender": "user", "text": "secret task text"})
         with mock.patch.dict("os.environ", {"CLAUDECODE": "1"}), \
-                mock.patch("parlens.room.subprocess.Popen", side_effect=fake_popen):
+                mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(claude_events(), seen)):
             self.rm._run_claude_cli_turn(room["room_id"], self.rm.get_room(room["room_id"]))
         seen["last"] = self.rm.get_messages(room["room_id"])[-1]
         return seen
@@ -412,9 +428,10 @@ class TestRoomClaudeTurn(unittest.TestCase):
     def test_prompt_goes_through_stdin_and_env_is_clean(self) -> None:
         seen = self._turn("plan")
         self.assertNotIn("secret task text", " ".join(seen["cmd"]))  # not on the command line
-        self.assertIn("secret task text", seen["input"])
-        self.assertIs(seen["kw"]["stdin"], __import__("subprocess").PIPE)
+        self.assertIn("secret task text", seen["kw"]["stdin_text"])
         self.assertNotIn("CLAUDECODE", seen["kw"]["env"])
+        self.assertIn("stream-json", seen["cmd"])
+        self.assertIn("--verbose", seen["cmd"])
         self.assertEqual((seen["last"]["sender"], seen["last"]["text"]), ("claude", "ok"))
 
     def test_room_index_is_written_atomically(self) -> None:
@@ -452,6 +469,25 @@ class TestWatchdog(unittest.TestCase):
             self.runner._exec_stream(self._py("import time; time.sleep(60)"), self.root, None, idle_s=1)
         self.assertLess(time.monotonic() - started, 15)
         self.assertIn("no output for 1s", str(ctx.exception))
+
+    def test_shared_exec_stream_stdin_and_cancel(self) -> None:
+        from parlens.runner import exec_stream
+
+        code = "import sys; data = sys.stdin.read(); print('got', len(data))"
+        rc, out, _ = exec_stream(self._py(code), self.root, label="claude", stdin_text="x" * 100_000, idle_s=30)
+        self.assertEqual((rc, out.strip()), (0, "got 100000"))  # big prompt, no pipe deadlock
+
+        cancel = threading.Event()
+        threading.Timer(0.5, cancel.set).start()
+        started = time.monotonic()
+        with self.assertRaises(BridgeError) as ctx:
+            exec_stream(self._py("import time; time.sleep(60)"), self.root, label="claude", cancel=cancel, idle_s=30)
+        self.assertIn("status=CANCELLED", str(ctx.exception))
+        self.assertLess(time.monotonic() - started, 10)
+
+        with self.assertRaises(WatchdogError) as ctx:
+            exec_stream(self._py("import time; time.sleep(60)"), self.root, label="claude", idle_s=1)
+        self.assertIn("claude produced no output", str(ctx.exception))
 
     def test_steady_life_signals_keep_a_long_run_alive(self) -> None:
         # Runs ~3s total, far beyond the 1s idle limit, but prints every 0.3s.
@@ -1301,22 +1337,13 @@ class TestRoomAgentSettings(unittest.TestCase):
         self.assertEqual((kw["model"], kw["mode"], kw["effort"]), ("gemini-4-neon-low", "auto", "low"))
 
         seen: dict = {}
-
-        class FakeProc:
-            returncode = 0
-
-            def communicate(self, input=None, timeout=None):
-                # A helper call can write more than the reply; the main model read the context.
-                return json.dumps({"result": "ok", "session_id": "s1", "modelUsage": {
-                    "claude-haiku-5-5": {"inputTokens": 300, "outputTokens": 400},
-                    "claude-opus-5-5": {"inputTokens": 2, "cacheReadInputTokens": 25000,
-                                        "cacheCreationInputTokens": 13000, "outputTokens": 40}}}), ""
-
-        def fake_popen(cmd, **kw):
-            seen["cmd"] = list(cmd)
-            return FakeProc()
-
-        with mock.patch("parlens.room.subprocess.Popen", side_effect=fake_popen):
+        # No assistant event: the model comes from modelUsage. A helper call can write more
+        # than the reply; the main model is the one that read the context.
+        events = claude_events(usage={
+            "claude-haiku-5-5": {"inputTokens": 300, "outputTokens": 400},
+            "claude-opus-5-5": {"inputTokens": 2, "cacheReadInputTokens": 25000,
+                                "cacheCreationInputTokens": 13000, "outputTokens": 40}})
+        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(events, seen)):
             self.rm._run_claude_cli_turn(rid, self.rm.get_room(rid))
         cmd = seen["cmd"]
         self.assertEqual(cmd[cmd.index("--model") + 1], "opus")
@@ -1339,19 +1366,114 @@ class TestRoomAgentSettings(unittest.TestCase):
         self.rm.update_agent_settings(rid, "claude", model="haiku")
         self.rm._append_message(rid, {"sender": "user", "text": "go"})
 
-        class FakeProc:
-            returncode = 0
-
-            def communicate(self, input=None, timeout=None):
-                return json.dumps({"result": "I am Sonnet", "session_id": "s1", "modelUsage": {
-                    "claude-sonnet-5-5": {"inputTokens": 2, "cacheReadInputTokens": 9000, "outputTokens": 5}}}), ""
-
-        with mock.patch("parlens.room.subprocess.Popen", return_value=FakeProc()):
+        events = claude_events(text="I am Sonnet", model="claude-sonnet-5-5")
+        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(events)):
             self.rm._run_claude_cli_turn(rid, self.rm.get_room(rid))
         reply, warn = self.rm.get_messages(rid)[-2:]
         self.assertEqual((reply["sender"], reply["model"]), ("claude", "claude-sonnet-5-5"))
         self.assertEqual((warn["sender"], warn["status"]), ("system", "WARNING"))
         self.assertIn("'haiku'", warn["text"])
+
+    def test_claude_stream_parsing(self) -> None:
+        from parlens.room import ClaudeStream
+
+        st = ClaudeStream()
+        for ev in [
+            {"type": "system", "subtype": "init", "session_id": "abc", "model": "claude-sonnet-5-5"},
+            {"type": "assistant", "message": {"model": "claude-sonnet-5-5", "content": [{"type": "thinking", "thinking": ""}]}},
+            {"type": "assistant", "message": {"model": "claude-sonnet-5-5", "content": [
+                {"type": "tool_use", "name": "Read", "input": {"file_path": "C:/p/app.py"}}]}},
+            {"type": "user", "message": {"content": [{"type": "tool_result", "content": "..."}]}},
+            {"type": "assistant", "message": {"model": "claude-sonnet-5-5", "content": [{"type": "text", "text": "Half done"}]}},
+        ]:
+            st.feed(json.dumps(ev))
+        st.feed("not json")
+        self.assertEqual((st.session_id, st.model, st.steps), ("abc", "claude-sonnet-5-5", 1))
+        self.assertEqual(st.current, "writing the reply")
+        self.assertEqual(st.partial_text, "Half done")
+        self.assertIsNone(st.result)
+
+    def _claude_room(self) -> str:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        self.rm._append_message(rid, {"sender": "user", "text": "go", "targets": ["claude"]})
+        return rid
+
+    def test_claude_error_result_is_reported(self) -> None:
+        rid = self._claude_room()
+        events = claude_events(text="Reached max turns", subtype="error_max_turns", is_error=True)
+        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(events)):
+            self.rm._run_claude_cli_turn(rid)
+        last = self.rm.get_messages(rid)[-1]
+        self.assertEqual((last["sender"], last["status"]), ("system", "ERROR"))
+        self.assertIn("error_max_turns", last["text"])
+        self.assertFalse(any(m["sender"] == "claude" for m in self.rm.get_messages(rid)))
+
+    def test_claude_watchdog_keeps_the_partial_reply(self) -> None:
+        rid = self._claude_room()
+        events = [{"type": "assistant", "message": {"model": "claude-sonnet-5-5",
+                                                    "content": [{"type": "text", "text": "First half"}]}}]
+        stop = WatchdogError("Watchdog: claude produced no output for 1200s")
+        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(events, raise_exc=stop)):
+            self.rm._run_claude_cli_turn(rid)
+        reply, note = self.rm.get_messages(rid)[-2:]
+        self.assertEqual((reply["sender"], reply["text"], reply["partial"]), ("claude", "First half", True))
+        self.assertEqual(note["status"], "ERROR")
+        self.assertIn("Watchdog", note["text"])
+        self.assertIn("partial reply is above", note["text"])
+        self.assertFalse(self.rm.get_room(rid)["busy"]["claude"])
+
+    def test_claude_session_is_reset_only_when_it_is_missing(self) -> None:
+        rid = self._claude_room()
+        self.rm._update_room_meta(rid, claude_session_id="old-session", claude_last_seq=0)
+        seen: dict = {}
+        calls = {"n": 0}
+
+        def run(cmd, cwd, **kw):
+            calls["n"] += 1
+            seen.setdefault("calls", []).append(list(cmd))
+            if "--resume" in cmd:
+                kw["on_line"](json.dumps({"type": "result", "subtype": "error_during_execution",
+                                          "is_error": True, "result": ""}))
+                return 1, "", "No conversation found with session ID: old-session"
+            return fake_exec_stream(claude_events(session="new-session", model="claude-sonnet-5-5"))(cmd, cwd, **kw)
+
+        with mock.patch("parlens.room.exec_stream", side_effect=run):
+            self.rm._run_claude_cli_turn(rid)
+        self.assertEqual(calls["n"], 2)
+        self.assertNotIn("--resume", seen["calls"][1])
+        self.assertEqual(self.rm.get_room(rid)["claude_session_id"], "new-session")
+
+        # Any other failure keeps the session (it still remembers the conversation).
+        self.rm._append_message(rid, {"sender": "user", "text": "again", "targets": ["claude"]})
+        failing = claude_events(text="API overloaded", subtype="error_during_execution", is_error=True)
+        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(failing)) as ex:
+            self.rm._run_claude_cli_turn(rid)
+        self.assertEqual(ex.call_count, 1)
+        self.assertEqual(self.rm.get_room(rid)["claude_session_id"], "new-session")
+
+    def test_live_step_and_stop_for_a_running_claude_turn(self) -> None:
+        rid = self._claude_room()
+        seen: dict = {}
+
+        def run(cmd, cwd, **kw):
+            kw["on_line"](json.dumps({"type": "assistant", "message": {"model": "m", "content": [
+                {"type": "tool_use", "name": "Bash", "input": {"command": "npm test"}}]}}))
+            seen["live"] = self.rm.get_room(rid)["live"]["claude"]
+            seen["started"] = True
+            if not kw["cancel"].wait(5):
+                return 0, "", ""
+            raise BridgeError("status=CANCELLED: claude was cancelled by user.")
+
+        with mock.patch("parlens.room.exec_stream", side_effect=run):
+            t = threading.Thread(target=self.rm._run_claude_cli_turn, args=(rid,))
+            t.start()
+            self.assertTrue(_wait_for(lambda: seen.get("started")))
+            self.rm.cancel_room(rid)
+            t.join(5)
+        self.assertEqual(seen["live"]["current"], "Bash: npm test")
+        self.assertEqual(seen["live"]["steps"], 1)
+        self.assertIsNone(self.rm.get_room(rid)["live"]["claude"])
+        self.assertIn("CANCELLED", self.rm.get_messages(rid)[-1]["text"])
 
     def test_busy_agent_queues_messages_for_one_more_turn(self) -> None:
         rid = self.rm.create_room("r", str(self.root))["room_id"]
