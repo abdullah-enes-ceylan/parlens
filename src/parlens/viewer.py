@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import datetime as dt
+import hmac
+import html
 import json
 import logging
+import os
 import socket
 import sys
 import threading
@@ -12,7 +15,7 @@ import time
 import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import Any
+from typing import Any, Callable
 
 from . import __version__
 from .config import IS_WINDOWS, load_config
@@ -553,6 +556,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
 <head>
 <meta charset="utf-8">
+<meta name="parlens-token" content="__PARLENS_TOKEN__">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Parlens · Live Viewer</title>
 <style>
@@ -1178,6 +1182,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
 </div>
 
 <script>
+// Write requests carry the token the server embedded in this page (X-Parlens-Token);
+// a page from another site can't read it, so it can't make them.
+const PARLENS_TOKEN = (document.querySelector('meta[name="parlens-token"]') || {}).content || "";
+(() => {
+  const nativeFetch = window.fetch.bind(window);
+  window.fetch = (url, opts = {}) => {
+    const method = String(opts.method || "GET").toUpperCase();
+    if (PARLENS_TOKEN && method !== "GET" && method !== "HEAD") {
+      opts = Object.assign({}, opts, { headers: Object.assign({}, opts.headers || {}, { "X-Parlens-Token": PARLENS_TOKEN }) });
+    }
+    return nativeFetch(url, opts);
+  };
+})();
+
 const I18N = {
   en: {
     live: "Live",
@@ -1204,6 +1222,7 @@ const I18N = {
     stop: "Stop",
     you: "You",
     roomEmpty: "Create or select a room to chat with Antigravity & Claude (left) and you (right).",
+    roomServiceDown: "The Parlens room service is not running. Start it with Parlens-Servis.bat; rooms open here once it runs. (The live stream keeps working.)",
     roomHint: "Left: Antigravity & Claude · Right: You",
     roomInputPh: "Write a message... (Enter sends, Shift+Enter newline)",
     claudeWorking: "Claude is working...",
@@ -1282,6 +1301,7 @@ const I18N = {
     stop: "Durdur",
     you: "Sen",
     roomEmpty: "Solda Antigravity ve Claude, sağda Sen olacak şekilde konuşmak için bir oda oluştur veya seç.",
+    roomServiceDown: "Parlens oda servisi çalışmıyor. Parlens-Servis.bat ile başlat; servis açılınca odalar burada açılır. (Canlı akış çalışmaya devam eder.)",
     roomHint: "Sol: Antigravity & Claude · Sağ: Sen",
     roomInputPh: "Mesaj yaz... (Enter gönderir, Shift+Enter yeni satır)",
     claudeWorking: "Claude çalışıyor...",
@@ -2127,6 +2147,16 @@ async function onRoomSettingChange(sel) {
   renderRoomFeed(true);
 }
 
+// A bridge's fallback viewer has no rooms (they run in the Parlens service).
+function setRoomsAvailable(on) {
+  state.roomsAvailable = on;
+  const composer = document.querySelector("#roomSection .composer");
+  if (composer) composer.style.display = on ? "" : "none";
+  els.newRoomToggleBtn.disabled = !on;
+  els.roomCapBadge.style.display = on ? "" : "none";
+  if (!on) els.newRoomForm.classList.remove("open");
+}
+
 async function loadRooms() {
   loadRoomOptions();
   try {
@@ -2135,6 +2165,7 @@ async function loadRooms() {
     const data = await r.json();
     state.roomCaps = data.capabilities || state.roomCaps;
     state.rooms = data.rooms || [];
+    setRoomsAvailable(data.rooms_available !== false);
     els.roomCapBadge.textContent = state.roomCaps.claude_mode === "cli" ? "Claude: CLI" : "Claude: MCP";
     if (!els.roomFolderInput.value && state.roomCaps.allowed_roots?.length) {
       els.roomFolderInput.value = state.roomCaps.allowed_roots[0];
@@ -2178,7 +2209,7 @@ let roomFeedSig = "";
 function roomFeedSignature() {
   const last = state.roomMessages[state.roomMessages.length - 1];
   return [
-    state.selectedRoom, state.lang, state.roomMessages.length,
+    state.selectedRoom, state.lang, state.roomMessages.length, state.roomsAvailable ? 1 : 0,
     last ? last._seq : 0, state.roomBusy.agy ? 1 : 0, state.roomBusy.claude ? 1 : 0,
     JSON.stringify((state.roomMeta && state.roomMeta.queued) || {}),
   ].join("|");
@@ -2202,7 +2233,8 @@ function renderRoomFeedDom() {
   const anyBusy = !!(state.roomBusy.agy || state.roomBusy.claude);
   els.roomStopBtn.style.display = anyBusy ? "inline-flex" : "none";
   if (!state.selectedRoom || (!state.roomMessages.length && !anyBusy)) {
-    els.roomFeed.innerHTML = `<div class="empty"><h3>${t("tabRoom")}</h3><p>${t("roomEmpty")}</p></div>`;
+    const msg = state.roomsAvailable === false ? t("roomServiceDown") : t("roomEmpty");
+    els.roomFeed.innerHTML = `<div class="empty"><h3>${t("tabRoom")}</h3><p>${escHtml(msg)}</p></div>`;
     return;
   }
   const parts = [];
@@ -2543,11 +2575,20 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
         runner: Any = None,
         npm_mgr: Any = None,
         room_mgr: Any = None,
+        token: str | None = None,
+        is_service: bool = False,
     ) -> None:
         self.store = store
         self.runner = runner
         self.npm_mgr = npm_mgr
         self.room_mgr = room_mgr
+        # Write requests must carry this token (X-Parlens-Token) when it is set; the page gets
+        # it embedded, so the browser UI keeps working. None (tests, old setups) = not checked.
+        self.token = token
+        # The Parlens service owns rooms; a bridge's viewer is only a live-stream fallback.
+        self.is_service = is_service
+        self.on_yield: Callable[[], None] | None = None  # bridge viewer: give the port to the service
+        self.on_shutdown: Callable[[], None] | None = None  # service: stop the process
         self.live_board = LiveBoard(store.log_dir / "live")
         super().__init__(server_address, handler_cls)
         # Host names a browser may legitimately use to reach this viewer (DNS-rebinding guard).
@@ -2690,10 +2731,19 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         store = self.server.store
 
         if path in ("/", "/index.html"):
-            self._send_bytes(HTML_PAGE.encode("utf-8"), "text/html; charset=utf-8")
+            page = HTML_PAGE.replace("__PARLENS_TOKEN__", html.escape(self.server.token or "", quote=True), 1)
+            self._send_bytes(page.encode("utf-8"), "text/html; charset=utf-8")
             return
         if path == "/api/health":
-            self._send_json({"ok": True, "version": __version__, "log": str(store.chat_jsonl)})
+            self._send_json({
+                "ok": True,
+                "version": __version__,
+                "log": str(store.chat_jsonl),
+                "log_dir": str(store.log_dir),
+                "service": bool(self.server.is_service),
+                "rooms": self.server.room_mgr is not None,
+                "pid": os.getpid(),
+            })
             return
         if path == "/api/events":
             # Legacy: full history. The UI no longer uses this (see /api/conversations).
@@ -2768,9 +2818,16 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if path == "/api/rooms":
             rm = self.server.room_mgr
             if not rm:
-                self._send_json({"capabilities": {"claude_mode": "mcp", "allowed_roots": []}, "rooms": []})
+                # A bridge's fallback viewer: rooms live in the Parlens service, which is not running.
+                self._send_json({
+                    "capabilities": {"claude_mode": "mcp", "allowed_roots": []},
+                    "rooms": [], "rooms_available": False, "service": False,
+                })
                 return
-            self._send_json({"capabilities": rm.capabilities(), "rooms": rm.list_rooms()})
+            self._send_json({
+                "capabilities": rm.capabilities(), "rooms": rm.list_rooms(),
+                "rooms_available": True, "service": bool(self.server.is_service),
+            })
             return
         if path.startswith("/api/rooms/") and path.endswith("/messages"):
             rm = self.server.room_mgr
@@ -2778,9 +2835,10 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 self._send_json({"error": "Room manager unavailable"}, status=503)
                 return
             room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/messages")])
+            since_raw = (urllib.parse.parse_qs(parsed.query).get("since_seq") or ["0"])[0]
             try:
                 room = rm.get_room(room_id)
-                msgs = rm.get_messages(room_id)
+                msgs = rm.get_messages(room_id, since_seq=int(since_raw) if since_raw.isdigit() else 0)
                 self._send_json({"room": room, "messages": msgs})
             except Exception as e:
                 self._send_json({"error": str(e)}, status=404)
@@ -2811,8 +2869,48 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             # Forces a CORS preflight for cross-origin browsers, which this server never approves.
             self._reject("Content-Type must be application/json")
             return
+        if self.server.token and not hmac.compare_digest(
+            self.headers.get("X-Parlens-Token", "").encode("utf-8"), self.server.token.encode("utf-8")
+        ):
+            self._reject("missing or wrong X-Parlens-Token")
+            return
         parsed = urllib.parse.urlsplit(self.path)
         path = parsed.path
+        if path == "/api/yield":
+            # The Parlens service is starting and wants the port this bridge's viewer holds.
+            if self.server.is_service or not self.server.token or self.server.on_yield is None:
+                self._send_json({"error": "not a fallback viewer"}, status=409)
+                return
+            self._send_json({"ok": True, "pid": os.getpid()})
+            self.server.on_yield()
+            return
+        if path == "/api/shutdown":
+            if not self.server.is_service or not self.server.token or self.server.on_shutdown is None:
+                self._send_json({"error": "not the Parlens service"}, status=409)
+                return
+            self._send_json({"ok": True, "pid": os.getpid()})
+            self.server.on_shutdown()
+            return
+        if path.startswith("/api/rooms/") and path.endswith("/agent-messages"):
+            # Room tools of a bridge (Claude Desktop) post Claude's reply through here.
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_json({"error": "Room manager unavailable"}, status=503)
+                return
+            room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/agent-messages")])
+            body = self._read_json_body()
+            try:
+                rec = rm.post_agent_message_from_mcp(
+                    room_id=room_id,
+                    text=str(body.get("text") or ""),
+                    sender=str(body.get("sender") or "claude"),
+                    model=body.get("model") if isinstance(body.get("model"), str) else None,
+                    trigger_agy=bool(body.get("trigger_agy")),
+                )
+                self._send_json(rec, status=201)
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=400)
+            return
         if path.startswith("/api/jobs/") and path.endswith("/cancel"):
             job_id = urllib.parse.unquote(path[len("/api/jobs/") : -len("/cancel")])
             ok = self.server.cancel_any_job(job_id)
@@ -2939,6 +3037,10 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             return
 
 
+# After handing the port to the service, a bridge waits this long before trying to take it back.
+YIELD_HOLD_S = 15.0
+
+
 def start_viewer_in_background(
     store: ViewerStore,
     host: str = "127.0.0.1",
@@ -2947,12 +3049,26 @@ def start_viewer_in_background(
     npm_mgr: Any = None,
     room_mgr: Any = None,
     retry_s: float = 0,
+    token: str | None = None,
 ) -> _BridgeHTTPServer | None:
     """Start the live viewer in a daemon thread.
 
-    If the port is taken (usually by another Parlens process of the same client), keep
-    retrying in the background, so this process takes over the viewer when that one exits.
+    With `retry_s`, a bridge keeps watching the port: it takes the viewer over whenever the
+    port is free (the previous owner exited), and gives it up when the Parlens service asks
+    for it (POST /api/yield), then keeps watching so it can come back if the service stops.
     """
+    current: dict[str, Any] = {"server": None, "hold_until": 0.0}
+
+    def _yield(server: _BridgeHTTPServer) -> None:
+        def _stop() -> None:
+            server.shutdown()
+            server.server_close()
+            log.info("live viewer handed over to the Parlens service")
+        if current["server"] is server:
+            current["server"] = None
+        # Leave the freed port to the service that asked for it; come back only if it's gone.
+        current["hold_until"] = time.monotonic() + YIELD_HOLD_S
+        threading.Thread(target=_stop, name="parlens-viewer-yield", daemon=True).start()
 
     def _try_start() -> _BridgeHTTPServer | None:
         try:
@@ -2963,22 +3079,28 @@ def start_viewer_in_background(
                 runner=runner,
                 npm_mgr=npm_mgr,
                 room_mgr=room_mgr,
+                token=token,
             )
         except OSError:
             return None
+        server.on_yield = lambda: _yield(server)
+        current["server"] = server
         threading.Thread(target=server.serve_forever, name="parlens-viewer", daemon=True).start()
         log.info("live viewer started: http://%s:%s", host, port)
         return server
 
     server = _try_start()
-    if server is None and retry_s > 0:
-        log.info("viewer port %s:%s is in use; will take over when it frees up", host, port)
+    if retry_s > 0:
+        if server is None:
+            log.info("viewer port %s:%s is in use; will take over when it frees up", host, port)
 
-        def _retry() -> None:
-            while _try_start() is None:
+        def _watch() -> None:
+            while True:
                 time.sleep(retry_s)
+                if current["server"] is None and time.monotonic() >= current["hold_until"]:
+                    _try_start()
 
-        threading.Thread(target=_retry, name="parlens-viewer-retry", daemon=True).start()
+        threading.Thread(target=_watch, name="parlens-viewer-watch", daemon=True).start()
     return server
 
 
@@ -2987,49 +3109,10 @@ def run_standalone_viewer(
     host: str | None = None,
     port: int | None = None,
 ) -> None:
-    import webbrowser
-    from .room import RoomManager
-    from .runner import AgyRunner
+    """`parlens viewer` / parlens-viewer: the Parlens service, in this console."""
+    from .service import run_service
 
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s parlens-viewer %(levelname)s %(message)s",
-    )
-    cfg = load_config()
-    eff_host = host or cfg.viewer_host
-    eff_port = port or cfg.viewer_port
-    store = ViewerStore(cfg.log_dir)
-    runner = AgyRunner(cfg, on_event=store.append_event)
-    room_mgr = RoomManager(cfg, runner)
-    url = f"http://{eff_host}:{eff_port}"
-
-    try:
-        server = _BridgeHTTPServer(
-            (eff_host, eff_port),
-            _ViewerHandler,
-            store=store,
-            runner=runner,
-            room_mgr=room_mgr,
-        )
-    except OSError as e:
-        print(f"Port {eff_port} already in use — open {url} in your browser. ({e})")
-        if open_browser:
-            webbrowser.open(url)
-        return
-
-    print(f"parlens live viewer running at: {url}")
-    print(f"Logs:\n  JSONL: {store.chat_jsonl}\n  MD   : {store.chat_md}")
-    print("Press Ctrl+C to stop.")
-    if open_browser:
-        webbrowser.open(url)
-    try:
-        server.serve_forever()
-    except KeyboardInterrupt:
-        print("\nStopped.")
-    finally:
-        room_mgr.cleanup_all()
-        runner.cleanup_all()
-        server.server_close()
+    run_service(open_browser=open_browser, host=host, port=port, console=True)
 
 
 def main() -> None:

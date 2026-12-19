@@ -1,4 +1,4 @@
-"""Command-line interface for parlens (serve, viewer, init, doctor)."""
+"""Command-line interface for parlens (serve, service, viewer, init, doctor)."""
 
 from __future__ import annotations
 
@@ -6,7 +6,6 @@ import argparse
 import json
 import shutil
 import sys
-import urllib.request
 from pathlib import Path
 
 from . import __version__
@@ -101,15 +100,16 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     npm_status = f"OK ({npm_path})" if npm_path else "not found"
     print(f"npm tools     : {'enabled' if cfg.enable_npm_tools else 'disabled'} ({npm_status})")
 
-    url = f"http://{cfg.viewer_host}:{cfg.viewer_port}/api/health"
-    try:
-        with urllib.request.urlopen(url, timeout=1.5) as resp:
-            if resp.status == 200:
-                print(f"Live viewer   : RUNNING at http://{cfg.viewer_host}:{cfg.viewer_port}")
-            else:
-                print(f"Live viewer   : HTTP {resp.status} at {url}")
-    except Exception:
-        print(f"Live viewer   : not currently running (configured for http://{cfg.viewer_host}:{cfg.viewer_port})")
+    from .service import ServiceClient
+
+    client = ServiceClient(cfg)
+    health = client.health()
+    if health and health.get("service"):
+        print(f"Parlens service: RUNNING at {client.base} (rooms + live viewer)")
+    elif health:
+        print(f"Parlens service: not running; a bridge's fallback viewer answers at {client.base} (no rooms)")
+    else:
+        print(f"Parlens service: not running (configured for {client.base}); start it with Parlens-Servis.bat")
 
     return 0 if ok else 1
 
@@ -124,7 +124,18 @@ def main(argv: list[str] | None = None) -> int:
 
     sub.add_parser("serve", help="Run the MCP stdio server (default when no subcommand is given).")
 
-    p_viewer = sub.add_parser("viewer", help="Run the standalone live web viewer.")
+    p_service = sub.add_parser(
+        "service",
+        help="The Parlens service (live viewer + shared rooms), independent of Claude Desktop.",
+    )
+    p_service.add_argument(
+        "action", choices=["start", "stop", "restart", "status", "run"],
+        help="start/stop/restart it in the background, show its status, or run it in this console.",
+    )
+    p_service.add_argument("--open", action="store_true", help="Open the viewer in the browser.")
+    p_service.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)
+
+    p_viewer = sub.add_parser("viewer", help="Run the Parlens service in this console (same as `service run`).")
     p_viewer.add_argument("--open", action="store_true", help="Open the viewer in the default browser.")
     p_viewer.add_argument("--host", default=None, help="Bind host (default from config: 127.0.0.1).")
     p_viewer.add_argument("--port", type=int, default=None, help="Bind port (default from config: 8765).")
@@ -144,6 +155,10 @@ def main(argv: list[str] | None = None) -> int:
         from .server import run_mcp_server
         run_mcp_server()
         return 0
+
+    if args.command == "service":
+        from .service import service_command
+        return service_command(args.action, open_browser=args.open, quiet=args.quiet)
 
     if args.command == "viewer":
         from .viewer import run_standalone_viewer

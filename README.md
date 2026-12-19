@@ -9,7 +9,7 @@
 ## Why Parlens?
 
 - **Zero-dependency Live Web Viewer (`http://127.0.0.1:8765`):** Shadcn-inspired Dark/Light UI with real-time SSE, collapsible & resizable sidebar, EN/TR toggle, per-session KPI cards, folder/error/fallback filters, in-UI job cancellation, filtered Markdown export, and a live `npm` log viewer tab.
-- **3-Way Group Room Mode (You + Claude + Antigravity):** Optional shared room tab where Antigravity replies on the **left**, **your messages** sit in the **center**, and **Claude** replies on the **right** — automatically using `claude` CLI when installed, or seamlessly bridging Claude Desktop via `room_list` / `room_read` / `room_post` MCP tools.
+- **3-Way Group Room Mode (You + Claude + Antigravity):** Optional shared room tab, run by the Parlens service (`Parlens-Servis.bat`), where Antigravity replies on the **left**, **your messages** sit in the **center**, and **Claude** replies on the **right** — automatically using `claude` CLI when installed, or seamlessly bridging Claude Desktop via `room_list` / `room_read` / `room_post` MCP tools.
 - **No 60-second MCP Timeout Failures:** Long-running tasks use `ask_agy_start` + `ask_agy_result` + `ask_agy_cancel` + `ask_agy_list` so clients with short MCP call timeouts never drop work.
 - **Quota-Aware Model Fallback:** Configure `fallback_models` and `quota_cooldown_s`; when a model hits rate/quota limits, Parlens places it on cooldown and retries automatically with the next candidate.
 - **Purpose-Built Delegation Tools:** Beyond raw `ask_agy`, expose `analyze_files`, `adversarial_review`, and `deep_search` (all read-only `plan` mode by default) plus `agy_conversations` and `agy_stats` for session resumption and usage visibility.
@@ -79,17 +79,24 @@ claude mcp add -s user parlens -- /path/to/.venv/bin/python -m parlens
 
 ---
 
-## Live Web Viewer
+## Live Web Viewer and the Parlens service
 
-When the MCP server starts, the live viewer launches automatically in a background thread at `http://127.0.0.1:8765`.
-
-You can also run it standalone at any time:
+The viewer at `http://127.0.0.1:8765` and the Group Rooms run in the **Parlens service**, a background process of its own. It does not depend on Claude Desktop: updating it, or restarting Claude Desktop, does not touch the other.
 
 ```bash
-parlens viewer --open
-# or on Windows:
-canli_izle.bat
+parlens service start --open   # start it in the background (no window) and open the viewer
+parlens service status
+parlens service restart        # e.g. after an update
+parlens service stop
+parlens service run            # run it in this console instead (same as `parlens viewer`)
 ```
+
+On Windows, double-click `Parlens-Servis.bat` (keep it next to the `.venv` folder of your Parlens install; it uses the `config.json` beside it): it starts the service if it isn't running, otherwise it offers to open, restart or stop it. Its log is `service.log` in `log_dir`.
+
+- **MCP tools don't need the service.** Claude Desktop / Claude Code start the MCP server (`parlens serve`) as before; `ask_agy`, `analyze_files` and the rest work either way.
+- **While the service is down**, an MCP server keeps a fallback viewer on the same port: the live stream of agy calls, no rooms (the Room tab says the service isn't running). When the service starts, the fallback viewer hands it the port.
+- **Rooms run only in the service.** The `room_list` / `room_read` / `room_post` tools reach it over local HTTP and return a clear error while it is down.
+- **Token:** write requests (posting, settings, stop, shutdown) need the token in `log_dir/service.token`, created on first start. The viewer page carries it for its own requests; reading stays open. Use the same config (`PARLENS_CONFIG`) for the service and for your MCP client so they share `log_dir` and the token.
 
 Features included in the viewer:
 - Instant incremental SSE stream (no full-file re-reads)

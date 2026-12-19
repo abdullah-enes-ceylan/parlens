@@ -1754,5 +1754,187 @@ class TestRoomAgentSettings(unittest.TestCase):
             srv.server_close()
 
 
+def _free_port() -> int:
+    import socket
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+class TestService(unittest.TestCase):
+    """The Parlens service owns the rooms; bridges keep a fallback viewer and talk to it over HTTP."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        fake_agy = self.root / "agy.exe"
+        fake_agy.write_text("stub", encoding="utf-8")
+        self.cfg = BridgeConfig(
+            agy_path=str(fake_agy), allowed_roots=[self.root], log_dir=self.root / "logs",
+            viewer_port=_free_port(),
+        )
+        self.cfg.log_dir.mkdir(parents=True, exist_ok=True)
+        self.runner = AgyRunner(self.cfg)
+        self.rooms = RoomManager(self.cfg, self.runner)
+        self.servers: list = []
+
+    def tearDown(self) -> None:
+        for srv in self.servers:
+            try:
+                srv.shutdown()
+            except Exception:
+                pass
+            srv.server_close()
+        self.rooms.cleanup_all()
+        self.runner.cleanup_all()
+        self.tmp.cleanup()
+
+    def _service(self, token: str):
+        from parlens.viewer import _BridgeHTTPServer, _ViewerHandler
+
+        srv = _BridgeHTTPServer(
+            ("127.0.0.1", self.cfg.viewer_port), _ViewerHandler, store=ViewerStore(self.cfg.log_dir),
+            runner=self.runner, room_mgr=self.rooms, token=token, is_service=True,
+        )
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.servers.append(srv)
+        return srv
+
+    def _post(self, path: str, body: dict, token: str | None) -> tuple[int, dict]:
+        headers = {"Content-Type": "application/json"}
+        if token is not None:
+            headers["X-Parlens-Token"] = token
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{self.cfg.viewer_port}{path}", data=json.dumps(body).encode(), method="POST",
+            headers=headers,
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status, json.loads(r.read() or b"{}")
+        except urllib.error.HTTPError as e:
+            with e:
+                return e.code, json.loads(e.read() or b"{}")
+
+    def test_token_is_created_once_and_shared(self) -> None:
+        from parlens.service import load_or_create_token, read_token, token_path
+
+        self.assertIsNone(read_token(self.cfg.log_dir))
+        tok = load_or_create_token(self.cfg.log_dir)
+        self.assertGreaterEqual(len(tok), 32)
+        self.assertEqual(load_or_create_token(self.cfg.log_dir), tok)
+        self.assertEqual(token_path(self.cfg.log_dir).read_text(encoding="utf-8"), tok)
+
+    def test_write_requests_need_the_token_and_the_page_carries_it(self) -> None:
+        from parlens.service import load_or_create_token
+
+        tok = load_or_create_token(self.cfg.log_dir)
+        self._service(tok)
+        body = {"name": "t", "folder": str(self.root)}
+        self.assertEqual(self._post("/api/rooms", body, None)[0], 403)
+        self.assertEqual(self._post("/api/rooms", body, "wrong")[0], 403)
+        status, room = self._post("/api/rooms", body, tok)
+        self.assertEqual(status, 201, room)
+        # Reads stay open; the page has the token for its own write requests.
+        with urllib.request.urlopen(f"http://127.0.0.1:{self.cfg.viewer_port}/", timeout=5) as r:
+            page = r.read().decode("utf-8")
+        self.assertIn(f'<meta name="parlens-token" content="{tok}">', page)
+        self.assertNotIn("__PARLENS_TOKEN__", page)
+
+    def test_room_tools_say_clearly_when_the_service_is_down(self) -> None:
+        import asyncio
+
+        from parlens.server import create_server
+        from parlens.service import SERVICE_DOWN
+
+        mcp = create_server(self.cfg)[0]
+        with self.assertRaises(Exception) as ctx:
+            asyncio.run(mcp.call_tool("room_list", {}))
+        self.assertIn("not running", str(ctx.exception))
+        self.assertIn("Parlens-Servis.bat", SERVICE_DOWN)
+
+    def test_room_tools_go_through_the_service(self) -> None:
+        import asyncio
+
+        from parlens.server import create_server
+        from parlens.service import load_or_create_token
+
+        self._service(load_or_create_token(self.cfg.log_dir))
+        room_id = self.rooms.create_room("svc", str(self.root))["room_id"]
+        self.rooms._append_message(room_id, {"sender": "user", "text": "first", "targets": ["claude"]})
+        mcp = create_server(self.cfg)[0]
+
+        def call(name: str, args: dict) -> str:
+            res = asyncio.run(mcp.call_tool(name, args))
+            blocks = res[0] if isinstance(res, tuple) else getattr(res, "content", res)
+            return "\n".join(getattr(b, "text", str(b)) for b in blocks)
+
+        self.assertIn(room_id, call("room_list", {}))
+        self.assertIn("first", call("room_read", {"room_id": room_id}))
+        self.assertIn("Posted", call("room_post", {"room_id": room_id, "text": "from desktop"}))
+        msgs = self.rooms.get_messages(room_id)
+        self.assertEqual((msgs[-1]["sender"], msgs[-1]["text"]), ("claude", "from desktop"))
+        # since_seq is passed through: only the newer message comes back.
+        later = call("room_read", {"room_id": room_id, "since_seq": msgs[0]["_seq"]})
+        self.assertIn("from desktop", later)
+        self.assertNotIn("first", later)
+
+    @mock.patch("parlens.viewer.YIELD_HOLD_S", 1.5)
+    def test_bridge_viewer_hands_the_port_to_the_service_and_takes_it_back(self) -> None:
+        from parlens.service import ServiceClient, _bind, load_or_create_token
+        from parlens.viewer import _BridgeHTTPServer, _ViewerHandler
+
+        tok = load_or_create_token(self.cfg.log_dir)
+        bridge = start_viewer_in_background(
+            ViewerStore(self.cfg.log_dir), host="127.0.0.1", port=self.cfg.viewer_port,
+            runner=AgyRunner(self.cfg), retry_s=0.2, token=tok,
+        )
+        self.assertIsNotNone(bridge)
+        client = ServiceClient(self.cfg)
+        health = client.health()
+        self.assertEqual((health["service"], health["rooms"]), (False, False))
+        with urllib.request.urlopen(f"{client.base}/api/rooms", timeout=5) as r:
+            self.assertFalse(json.loads(r.read())["rooms_available"])
+
+        def factory():
+            return _BridgeHTTPServer(
+                ("127.0.0.1", self.cfg.viewer_port), _ViewerHandler, store=ViewerStore(self.cfg.log_dir),
+                runner=self.runner, room_mgr=self.rooms, token=tok, is_service=True,
+            )
+
+        service = _bind(self.cfg, "127.0.0.1", self.cfg.viewer_port, factory)
+        self.assertIsNotNone(service)
+        threading.Thread(target=service.serve_forever, daemon=True).start()
+        self.assertTrue(client.service_running())
+        # A second service sees the first and does not start.
+        self.assertIsNone(_bind(self.cfg, "127.0.0.1", self.cfg.viewer_port, factory, attempts=2))
+        # Only the service can be shut down this way; the bridge watcher then takes the port back.
+        stopped = threading.Event()
+        service.on_shutdown = lambda: (stopped.set(), threading.Thread(target=service.shutdown, daemon=True).start())
+        self.assertEqual(self._post("/api/shutdown", {}, tok)[0], 200)
+        self.assertTrue(stopped.wait(5))
+        service.shutdown()  # waits for the serve loop to end
+        service.server_close()
+        deadline = time.time() + 5
+        while time.time() < deadline and not (client.health() or {}).get("ok"):
+            time.sleep(0.1)
+        health = client.health()
+        self.assertIsNotNone(health)
+        self.assertFalse(health["service"])
+        self.assertEqual(self._post("/api/shutdown", {}, tok)[0], 409)
+        # Stop the bridge's fallback viewer for good (it keeps watching otherwise).
+        self.assertEqual(self._post("/api/yield", {}, tok)[0], 200)
+
+    def test_an_old_bridge_that_cannot_yield_gets_a_clear_message(self) -> None:
+        from parlens.service import _bind
+
+        old = start_viewer_in_background(
+            ViewerStore(self.cfg.log_dir), host="127.0.0.1", port=self.cfg.viewer_port, runner=self.runner,
+        )
+        self.servers.append(old)
+        with self.assertRaises(BridgeError) as ctx:
+            _bind(self.cfg, "127.0.0.1", self.cfg.viewer_port, lambda: (_ for _ in ()).throw(OSError()), attempts=2)
+        self.assertIn("restart Claude Desktop", str(ctx.exception))
+
+
 if __name__ == "__main__":
     unittest.main()

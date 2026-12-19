@@ -5,6 +5,7 @@ from __future__ import annotations
 import atexit
 import logging
 import signal
+import urllib.parse
 import sys
 from typing import Any
 
@@ -14,7 +15,8 @@ from mcp.server.mcpserver.exceptions import ToolError
 from . import __version__
 from .config import BridgeConfig, load_config
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
-from .room import ADDRESSING_RULE, RoomManager, in_room_turn, speaker_label
+from .room import ADDRESSING_RULE, in_room_turn, speaker_label
+from .service import ServiceClient, load_or_create_token
 from .runner import AgyRunner, BridgeError
 from .viewer import ViewerStore, start_viewer_in_background
 
@@ -47,7 +49,9 @@ def create_server(
 
     runner = AgyRunner(cfg, on_event=_safe_log_event)
     npm_mgr = NpmManager(cfg, runner.check_folder)
-    room_mgr = RoomManager(cfg, runner)
+    # Rooms run only in the Parlens service; the room tools below reach it over HTTP.
+    room_mgr = None
+    service = ServiceClient(cfg)
 
     mcp = MCPServer(
         "parlens",
@@ -360,7 +364,7 @@ def create_server(
         @mcp.tool()
         def room_list() -> str:
             """List shared 3-way chat rooms (User + Claude + Antigravity)."""
-            rooms = room_mgr.list_rooms()
+            rooms = (_wrap(service.call, "GET", "/api/rooms") or {}).get("rooms") or []
             if not rooms:
                 return "No rooms created yet. Create one from the parlens web UI (Group Room tab)."
             lines = [
@@ -372,8 +376,9 @@ def create_server(
         @mcp.tool()
         def room_read(room_id: str, since_seq: int = 0) -> str:
             """Read messages from a shared 3-way room (optionally only messages after since_seq)."""
-            meta = _wrap(room_mgr.get_room, room_id)
-            msgs = _wrap(room_mgr.get_messages, room_id, since_seq)
+            path = f"/api/rooms/{urllib.parse.quote(room_id, safe='')}/messages?since_seq={max(0, int(since_seq))}"
+            data = _wrap(service.call, "GET", path) or {}
+            meta, msgs = data.get("room") or {}, data.get("messages") or []
             ag = meta["agents"]
             header = (
                 f"[room={meta['room_id']} | name={meta['name']} | folder={meta['folder']} | "
@@ -403,12 +408,8 @@ def create_server(
                 trigger_agy: Set True to also prompt Antigravity to respond in the room.
             """
             rec = _wrap(
-                room_mgr.post_agent_message_from_mcp,
-                room_id=room_id,
-                text=text,
-                sender="claude",
-                model=caller_model,
-                trigger_agy=trigger_agy,
+                service.call, "POST", f"/api/rooms/{urllib.parse.quote(room_id, safe='')}/agent-messages",
+                {"text": text, "sender": "claude", "model": caller_model, "trigger_agy": trigger_agy},
             )
             note = " | Antigravity triggered" if trigger_agy else ""
             return f"Posted to room={room_id} (id={rec['id']}{note})"
@@ -453,7 +454,6 @@ def run_mcp_server(config: BridgeConfig | None = None) -> None:
         raise SystemExit("No valid allowed_roots exist. Run `parlens init` or edit config.json.")
 
     def _cleanup(*_args: Any) -> None:
-        room_mgr.cleanup_all()
         runner.cleanup_all()
         npm_mgr.cleanup_all()
 
@@ -469,14 +469,16 @@ def run_mcp_server(config: BridgeConfig | None = None) -> None:
     if in_room_turn():
         log.info("started inside a room turn: no live viewer and no room tools")
     elif cfg.viewer_enabled:
+        # A fallback viewer (live stream, no rooms) while the Parlens service is down: it
+        # takes the port when it is free and hands it to the service when that starts.
         start_viewer_in_background(
             store=store,
             host=cfg.viewer_host,
             port=cfg.viewer_port,
             runner=runner,
             npm_mgr=npm_mgr,
-            room_mgr=room_mgr,
-            retry_s=10,  # take over the viewer if the process that owns the port exits
+            retry_s=10,
+            token=load_or_create_token(cfg.log_dir),
         )
 
     mcp.run(transport="stdio")
