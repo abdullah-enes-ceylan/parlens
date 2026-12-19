@@ -13,11 +13,11 @@ if not exist "%PY%" (
 )
 if not defined PARLENS_CONFIG if exist "%DIR%config.json" set "PARLENS_CONFIG=%DIR%config.json"
 
-if not "%~1"=="" (
-    "%PY%" -m parlens service %*
-    exit /b
-)
+if "%~1"=="" goto menu
+"%PY%" -m parlens service %*
+exit /b %errorlevel%
 
+:menu
 "%PY%" -m parlens service status >nul 2>&1
 if errorlevel 1 (
     "%PY%" -m parlens service start --open
