@@ -37,10 +37,6 @@ MENTION_ALL_RE = re.compile(r"@(all|herkes|both|ikisi)\b", re.I)
 
 # Error notices are included in agent context, but only this many characters of them.
 SYSTEM_NOTE_CHARS = 300
-# A resumed turn that fails faster than this most likely failed to resume the session
-# itself (expired/unknown id), not the actual work; it is retried once with a fresh
-# session and the full transcript. Slower failures are not retried (would double cost).
-RESUME_RETRY_MAX_S = 60.0
 
 
 # Room mode -> `claude --permission-mode`. Without it a Claude turn ignored the room's mode,
@@ -174,6 +170,15 @@ class ClaudeStream:
     @property
     def partial_text(self) -> str:
         return "\n\n".join(t.strip() for t in self.texts if t.strip())
+
+
+# agy's message, on stderr and (JSON-escaped) in its result: conversation "<id>" not found
+_AGY_CONVERSATION_MISSING_RE = re.compile(r'\bconversation\s+(?:\\?"[^"\n]{1,80}\\?"\s+)?not found', re.I)
+
+
+def agy_conversation_missing(error_text: str) -> bool:
+    """agy could not find the conversation to resume: `conversation "<id>" not found`."""
+    return bool(_AGY_CONVERSATION_MISSING_RE.search(error_text or ""))
 
 
 def claude_session_missing(error_text: str) -> bool:
@@ -967,11 +972,11 @@ class RoomManager:
             try:
                 output, last_seq = _attempt(conv_id, since)
             except BridgeError as first_err:
-                quick = (time.monotonic() - started) < RESUME_RETRY_MAX_S
-                if not conv_id or not quick or "status=CANCELLED" in str(first_err):
+                if not conv_id or not agy_conversation_missing(str(first_err)):
                     raise
-                # Resume failed: drop the stale session and retry once with the full transcript.
-                log.warning("room %s: agy resume failed, retrying with fresh session: %s", room_id, first_err)
+                # The saved conversation is gone: start a fresh one with the recent transcript.
+                # (Other failures keep it; resetting it would lose the agent's memory.)
+                log.warning("room %s: agy conversation %s not found, starting a fresh one", room_id, conv_id)
                 self._update_room_meta(room_id, agy_conversation_id=None, agy_last_seq=0)
                 output, last_seq = _attempt(None, 0)
 

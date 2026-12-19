@@ -1159,7 +1159,11 @@ class TestRoomManager(unittest.TestCase):
 
         def fake_result(job_id, wait_s=40):
             if job_id == "job1":
-                raise BridgeError("job_id=job1 | status=ERROR\nconversation not found")
+                # What the runner reports for agy's own error (captured from a real run).
+                raise BridgeError(
+                    "job_id=job1 | status=ERROR\nagy exited with code 1 (1s)\n--- stderr ---\n"
+                    'error: conversation "11111111-1111-1111-1111-111111111111" not found'
+                )
             return "DONE", f"[conversation_id={new_conv} | status=SUCCESS]\n<<< Antigravity response:\nhello room"
 
         with mock.patch.object(self.runner, "start_job", side_effect=fake_start), \
@@ -1175,6 +1179,24 @@ class TestRoomManager(unittest.TestCase):
         self.assertEqual(meta["agy_conversation_id"], new_conv)
         self.assertEqual(self.rooms.get_messages(rid)[-1]["text"], "hello room")
         self.assertEqual(self.rooms._agy_jobs.get(rid), [])
+
+    def test_agy_other_quick_failure_keeps_the_conversation(self) -> None:
+        from parlens.room import agy_conversation_missing
+
+        self.assertTrue(agy_conversation_missing('error: conversation "abc" not found'))
+        self.assertFalse(agy_conversation_missing("RESOURCE_EXHAUSTED: quota exceeded"))
+        self.assertTrue(agy_conversation_missing('"error":"conversation \\"abc\\" not found"'))  # JSON form
+        self.assertFalse(agy_conversation_missing("file not found: conversation.md\nother"))
+        self.assertFalse(agy_conversation_missing("conversation.md not found"))
+
+        rid = self._seed_resumable_room()
+        with mock.patch.object(self.runner, "start_job", return_value="job1") as start, \
+             mock.patch.object(self.runner, "get_job_result",
+                               side_effect=BridgeError("job_id=job1 | status=ERROR\nRESOURCE_EXHAUSTED: quota")):
+            self.rooms._run_agy_turn(rid, self.rooms.get_room(rid))
+        self.assertEqual(start.call_count, 1)  # no retry: it would lose agy's memory of the room
+        self.assertEqual(self.rooms.get_room(rid)["agy_conversation_id"], "11111111-1111-1111-1111-111111111111")
+        self.assertIn("quota", self.rooms.get_messages(rid)[-1]["text"])
 
     def test_agy_cancel_is_not_retried(self) -> None:
         rid = self._seed_resumable_room()
