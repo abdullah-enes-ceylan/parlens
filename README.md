@@ -31,7 +31,13 @@
 ### 1. Install
 
 ```bash
-git clone https://github.com/<your-username>/parlens.git
+pip install parlens
+```
+
+Or install from source:
+
+```bash
+git clone https://github.com/abdullah-enes-ceylan/parlens.git
 cd parlens
 python -m venv .venv
 
