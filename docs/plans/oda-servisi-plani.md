@@ -1,6 +1,6 @@
 # Parlens: Oda modunu Claude Desktop'tan bağımsız yapma planı
 
-_Hazırlanma: 2026-12-17. Durum: **Faz 1'in 4 maddesi yapıldı (commit'lenmedi)**, geri kalanı onay bekliyor._
+_Hazırlanma: 2026-12-17. Durum: **Faz 1'in 4 maddesi yapıldı (357890c, canlıya yüklendi)**, geri kalanı onay bekliyor._
 _Yeni sohbette bu dosyayı okuyarak kaldığımız yerden devam edin._
 
 ## 1. Bugünkü durum (2026-12-17 itibarıyla)
@@ -98,7 +98,7 @@ Claude'un (bu sohbetteki) değerlendirmesi:
 6. ✅ Oda `index.json`'u atomik yaz (`.tmp` + `live._replace_with_retry`).
 7. Oturum sıfırlamayı yalnızca oturum/resume hatalarına daralt. **(YAPILACAK)**
 
-2/3/4/6 yapıldı (2026-12-17), **henüz commit'lenmedi ve canlı kuruluma yüklenmedi** (`src/parlens/room.py`, `tests/test_parlens.py`).
+2/3/4/6 yapıldı (2026-12-17), commit `357890c` ile GitHub'a gönderildi ve canlı kuruluma yüklendi (etkin olması için Claude Desktop yeniden başlatılmalı) (`src/parlens/room.py`, `tests/test_parlens.py`).
 - Testler: 54/54 geçiyor (3 yeni: `TestRoomClaudeTurn`).
 - Gerçek doğrulama (Haiku, `CLAUDECODE=1` olan bir kabuktan):
   - Plan odasında Claude "Plan mode is on" dedi, istenen dosyayı oluşturmadı.
@@ -148,3 +148,16 @@ Testler + gerçek doğrulama.
 - Testlerde **Carbon değil Hydrogen** (`gemini-4-hydrogen-low`). Görüş almak için Neon (`gemini-4-neon-high`), yeni konu için yeni sohbet.
 - Neon plan modunda shell çalıştırmaya çalışıp boş cevap verebilir. İstemde "shell çalıştırma, plan dosyası oluşturma, cevabı metin olarak yaz" de.
 - GitHub repo PRIVATE kalır; token'lara dokunma; PyPI yüklemelerini Enes yapar.
+
+## 7. Son notlar (2026-12-17 gece)
+
+- Faz 1 maddeleri 2/3/4/6 `357890c` ile gönderildi ve canlı kuruluma yüklendi (Claude Desktop yeniden başlatılınca etkin).
+- **Oda modunda `@all` nasıl çalışıyor:**
+  - `@all`/`@herkes`/`@both`/`@ikisi` yazılınca agy ve Claude **aynı anda, bağımsız** çalışır. İkisi de sadece kullanıcının mesajına kadarki sohbeti görür; o turda birbirinin cevabını görmez.
+  - Bir sonraki turda her biri, kendi son cevabından sonra gelen mesajları (öbürünün cevabı dahil) alır. Yani bir tur gecikmeli görürler.
+  - Ajanlar birbirini tetiklemez; her tur kullanıcının mesajıyla başlar.
+  - Etiket ya da arayüzde hedef yoksa kimse cevap vermez.
+- **Yeni fikir (karar verilmedi): "sıralı mod".** Önce bir ajan cevap verir, ikincisi onun cevabını görerek yazar; tur süresi uzar. Faz 2 veya Faz 3 sırasında konuşulacak.
+- **Devam:** Claude'un kotası bittiği için Enes işe Neon ile devam ediyor.
+  - Neon plan modunda sadece okuyabilir; kod değiştirmesi için `accept-edits` modu gerekir.
+  - Önerilen sıra: Faz 1'in kalan maddeleri (1, 5, 7) → testler (`.venv\Scripts\python.exe -m unittest discover -s tests`) → commit için önce dal, sonra `main`.

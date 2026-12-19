@@ -1157,6 +1157,27 @@ class AgyRunner:
         self._models_cache = (now, text)
         return text
 
+    def list_model_entries(self, refresh: bool = False) -> list[dict[str, Any]]:
+        """Parse `agy models` output into structured entries for UI dropdowns."""
+        text = self.list_models(refresh=refresh)
+        entries: list[dict[str, Any]] = []
+        seen: set[str] = set()
+        for line in text.splitlines():
+            if "\t" not in line:
+                continue
+            model_id, label = line.split("\t", 1)
+            model_id = model_id.strip()
+            label = label.strip() or model_id
+            if not model_id or model_id in seen:
+                continue
+            seen.add(model_id)
+            entries.append({
+                "id": model_id,
+                "label": label,
+                "blocked": self.is_model_blocked(model_id),
+            })
+        return entries
+
     def cleanup_all(self) -> None:
         with self._jobs_lock:
             jobs = list(self._jobs.values())

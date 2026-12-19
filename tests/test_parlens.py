@@ -1067,6 +1067,51 @@ class TestRoomManager(unittest.TestCase):
         self.assertIn("boom", ctx)
         self.assertLess(len(ctx), 1500)
 
+    def test_list_model_entries_parses_and_marks_blocked(self) -> None:
+        raw = (
+            "Fetching available models...\n"
+            "gemini-4-neon-high\tGemini 4 Neon (High)\n"
+            "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n"
+            "gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n"
+        )
+        with mock.patch.object(self.runner, "list_models", return_value=raw):
+            entries = self.runner.list_model_entries()
+        self.assertEqual(
+            entries,
+            [
+                {"id": "gemini-4-neon-high", "label": "Gemini 4 Neon (High)", "blocked": False},
+                {"id": "gemini-4-hydrogen-medium", "label": "Gemini 4 Hydrogen (Medium)", "blocked": False},
+                {"id": "gemini-pro-orchestrator-argon", "label": "Orchestrator (Argon)", "blocked": True},
+            ],
+        )
+
+    def test_viewer_models_api_and_dropdown_html(self) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        self.assertIn('id="roomModelSelect"', HTML_PAGE)
+        self.assertNotIn('id="roomModelInput"', HTML_PAGE)
+
+        store = ViewerStore(self.runner.config.log_dir)
+        srv = start_viewer_in_background(
+            store, host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rooms
+        )
+        self.assertIsNotNone(srv)
+        assert srv is not None
+        port = srv.server_address[1]
+        try:
+            raw = "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\ngemini-pro-orchestrator-argon\tOrchestrator (Argon)\n"
+            with mock.patch.object(self.runner, "list_models", return_value=raw):
+                with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/models", timeout=5) as resp:
+                    payload = json.loads(resp.read().decode("utf-8"))
+            self.assertTrue(payload["available"])
+            self.assertEqual(len(payload["models"]), 2)
+            self.assertEqual(payload["models"][0]["id"], "gemini-4-hydrogen-medium")
+            self.assertFalse(payload["models"][0]["blocked"])
+            self.assertTrue(payload["models"][1]["blocked"])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
 
 if __name__ == "__main__":
     unittest.main()

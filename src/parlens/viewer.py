@@ -785,7 +785,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   .card {
     background: var(--card); border: 1px solid var(--border); border-radius: 12px;
-    box-shadow: var(--shadow); overflow: hidden;
+    box-shadow: var(--shadow); overflow: hidden; flex-shrink: 0;
     width: fit-content; min-width: min(460px, 100%); max-width: 72%;
   }
   .card.msg-claude {
@@ -806,12 +806,29 @@ HTML_PAGE = r"""<!DOCTYPE html>
     min-width: 0; max-width: 64%;
   }
   .card.msg-user {
-    align-self: center;
+    align-self: flex-end;
     margin-left: auto;
-    margin-right: auto;
-    max-width: 62%;
-    min-width: min(380px, 100%);
+    margin-right: 0;
+    max-width: 70%;
+    min-width: min(180px, 100%);
+    border-bottom-right-radius: 4px;
     border-color: rgba(168, 85, 247, 0.36);
+  }
+  .room-feed .card.msg-agy,
+  .room-feed .card.msg-claude {
+    align-self: flex-start;
+    margin-left: 0;
+    margin-right: auto;
+    max-width: 76%;
+    min-width: min(240px, 100%);
+    border-bottom-left-radius: 4px;
+    border-bottom-right-radius: 12px;
+  }
+  .room-feed .card.msg-agy {
+    border-color: rgba(59, 130, 246, 0.30);
+  }
+  .room-feed .card.msg-claude {
+    border-color: rgba(245, 158, 11, 0.34);
   }
   .role-dot.user { background: #a855f7; }
   .room-panel { display: none; flex-direction: column; gap: 14px; height: calc(100vh - 96px); }
@@ -1059,7 +1076,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
             </div>
             <div class="field">
               <label id="roomModelLbl">Antigravity model</label>
-              <input id="roomModelInput" class="room-input" placeholder="default">
+              <select id="roomModelSelect" class="select">
+                <option value="">Default (agy)</option>
+              </select>
             </div>
             <button id="createRoomBtn" class="btn primary sm">Create</button>
           </div>
@@ -1074,7 +1093,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
                 <button data-target="both">@all</button>
                 <button data-target="none">Note</button>
               </div>
-              <span id="roomHint" style="font-size:11.5px;color:var(--muted)">Left: Antigravity · Center: You · Right: Claude</span>
+              <span id="roomHint" style="font-size:11.5px;color:var(--muted)">Left: Antigravity &amp; Claude · Right: You</span>
             </div>
             <div class="composer-row">
               <textarea id="roomInput" placeholder="Write a message to the room... (Enter to send, Shift+Enter for newline)"></textarea>
@@ -1111,12 +1130,15 @@ const I18N = {
     roomFolder: "Project folder",
     roomMode: "Mode",
     roomModel: "Antigravity model",
+    roomModelDefault: "Default (agy)",
+    roomModelLoading: "Loading models...",
+    roomModelBlocked: "blocked",
     create: "Create",
     send: "Send",
     stop: "Stop",
     you: "You",
-    roomEmpty: "Create or select a room to chat with Antigravity (left) and Claude (right).",
-    roomHint: "Left: Antigravity · Center: You · Right: Claude",
+    roomEmpty: "Create or select a room to chat with Antigravity & Claude (left) and you (right).",
+    roomHint: "Left: Antigravity & Claude · Right: You",
     roomInputPh: "Write a message... (Enter sends, Shift+Enter newline)",
     claudeWorking: "Claude is working...",
     searchPh: "Search messages...",
@@ -1181,12 +1203,15 @@ const I18N = {
     roomFolder: "Proje klasörü",
     roomMode: "Mod",
     roomModel: "Antigravity modeli",
+    roomModelDefault: "Varsayılan (agy)",
+    roomModelLoading: "Modeller yükleniyor...",
+    roomModelBlocked: "engelli",
     create: "Oluştur",
     send: "Gönder",
     stop: "Durdur",
     you: "Sen",
-    roomEmpty: "Solda Antigravity, ortada Sen, sağda Claude ile konuşmak için bir oda oluştur veya seç.",
-    roomHint: "Sol: Antigravity · Orta: Sen · Sağ: Claude",
+    roomEmpty: "Solda Antigravity ve Claude, sağda Sen olacak şekilde konuşmak için bir oda oluştur veya seç.",
+    roomHint: "Sol: Antigravity & Claude · Sağ: Sen",
     roomInputPh: "Mesaj yaz... (Enter gönderir, Shift+Enter yeni satır)",
     claudeWorking: "Claude çalışıyor...",
     searchPh: "Mesajlarda ara...",
@@ -1272,6 +1297,10 @@ const state = {
   roomMessages: [],
   roomTarget: "agy",
   roomBusy: { agy: false, claude: false },
+  agyModels: [],
+  agyModelsLoaded: false,
+  agyModelsLoading: false,
+  agyDefaultModel: null,
 };
 
 function t(k) { return (I18N[state.lang] || I18N.en)[k] || k; }
@@ -1323,7 +1352,7 @@ const els = {
   roomNameInput: document.getElementById("roomNameInput"),
   roomFolderInput: document.getElementById("roomFolderInput"),
   roomModeSelect: document.getElementById("roomModeSelect"),
-  roomModelInput: document.getElementById("roomModelInput"),
+  roomModelSelect: document.getElementById("roomModelSelect"),
   createRoomBtn: document.getElementById("createRoomBtn"),
   roomCapBadge: document.getElementById("roomCapBadge"),
   roomStopBtn: document.getElementById("roomStopBtn"),
@@ -1519,6 +1548,7 @@ function updateLabels() {
   els.roomFolderLbl.textContent = t("roomFolder");
   els.roomModeLbl.textContent = t("roomMode");
   els.roomModelLbl.textContent = t("roomModel");
+  renderRoomModelSelect();
   els.createRoomBtn.textContent = t("create");
   els.roomSendBtn.textContent = t("send");
   els.roomStopBtn.textContent = t("stop");
@@ -1897,7 +1927,52 @@ function switchTab(tab) {
   }
 }
 
+function renderRoomModelSelect() {
+  const sel = els.roomModelSelect;
+  if (!sel) return;
+  const prev = sel.value;
+  const opts = [];
+  if (state.agyModelsLoading && !state.agyModelsLoaded) {
+    opts.push(`<option value="">${escHtml(t("roomModelLoading"))}</option>`);
+  } else {
+    const defLabel = state.agyDefaultModel
+      ? `${t("roomModelDefault")} · ${state.agyDefaultModel}`
+      : t("roomModelDefault");
+    opts.push(`<option value="">${escHtml(defLabel)}</option>`);
+    for (const m of state.agyModels) {
+      const text = m.blocked ? `${m.label} (${t("roomModelBlocked")})` : m.label;
+      const dis = m.blocked ? " disabled" : "";
+      opts.push(`<option value="${escHtml(m.id)}"${dis}>${escHtml(text)}</option>`);
+    }
+  }
+  sel.innerHTML = opts.join("");
+  if (prev && state.agyModels.some(m => m.id === prev && !m.blocked)) {
+    sel.value = prev;
+  }
+}
+
+async function loadAgyModels(refresh = false) {
+  if (state.agyModelsLoading) return;
+  if (state.agyModelsLoaded && !refresh) return;
+  state.agyModelsLoading = true;
+  renderRoomModelSelect();
+  try {
+    const url = refresh ? "/api/models?refresh=1" : "/api/models";
+    const r = await fetch(url);
+    if (!r.ok) return;
+    const data = await r.json();
+    state.agyModels = Array.isArray(data.models) ? data.models : [];
+    state.agyDefaultModel = data.default_model || null;
+    if (data.available) state.agyModelsLoaded = true;
+  } catch (_) {
+  } finally {
+    state.agyModelsLoading = false;
+    renderRoomModelSelect();
+  }
+}
+
 async function loadRooms() {
+  loadAgyModels();
   try {
     const r = await fetch("/api/rooms");
     if (!r.ok) return;
@@ -2004,7 +2079,7 @@ function renderRoomFeedDom() {
     parts.push(`<article class="card pending msg-agy"><div class="card-head"><span class="spinner"></span><span class="role">${t("working")}</span></div></article>`);
   }
   if (state.roomBusy.claude) {
-    parts.push(`<article class="card pending msg-claude" style="align-self:flex-end;margin-left:auto"><div class="card-head"><span class="spinner"></span><span class="role">${t("claudeWorking")}</span></div></article>`);
+    parts.push(`<article class="card pending msg-claude"><div class="card-head"><span class="spinner"></span><span class="role">${t("claudeWorking")}</span></div></article>`);
   }
   els.roomFeed.innerHTML = parts.join("\n");
 }
@@ -2115,7 +2190,10 @@ els.tabStream.onclick = () => switchTab("stream");
 els.tabRoom.onclick = () => switchTab("room");
 els.tabLogs.onclick = () => switchTab("logs");
 
-els.newRoomToggleBtn.onclick = () => els.newRoomForm.classList.toggle("open");
+els.newRoomToggleBtn.onclick = () => {
+  const opened = els.newRoomForm.classList.toggle("open");
+  if (opened) loadAgyModels();
+};
 els.roomSelect.onchange = async (e) => {
   state.selectedRoom = e.target.value;
   await loadRoomMessages();
@@ -2131,7 +2209,7 @@ els.createRoomBtn.onclick = async () => {
       name: els.roomNameInput.value.trim(),
       folder,
       mode: els.roomModeSelect.value,
-      agy_model: els.roomModelInput.value.trim() || null,
+      agy_model: els.roomModelSelect.value || null,
     }),
   });
   const data = await r.json();
@@ -2470,6 +2548,28 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             # Running agy calls of every bridge process (current step, seconds since last signal).
             self.server.live_board.prune_cancel_markers()
             self._send_json({"available": bool(self.server.runner), "runs": self.server.merged_live()})
+            return
+        if path == "/api/models":
+            runner = self.server.runner
+            if not runner:
+                self._send_json({"available": False, "models": [], "default_model": None})
+                return
+            qs = urllib.parse.parse_qs(parsed.query)
+            refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
+            try:
+                models = runner.list_model_entries(refresh=refresh)
+                self._send_json({
+                    "available": True,
+                    "models": models,
+                    "default_model": runner.config.default_model,
+                })
+            except Exception as e:
+                self._send_json({
+                    "available": False,
+                    "models": [],
+                    "default_model": runner.config.default_model,
+                    "error": str(e),
+                })
             return
         if path == "/api/rooms":
             rm = self.server.room_mgr
