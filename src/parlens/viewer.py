@@ -572,6 +572,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --hover: rgba(255, 255, 255, 0.06);
     --input-bg: rgba(255, 255, 255, 0.055);
     --input-bg-hover: rgba(255, 255, 255, 0.085);
+    --select-bg: #1e1e1e;
+    --select-bg-hover: #262626;
     --border: rgba(255, 255, 255, 0.10);
     --border-strong: rgba(255, 255, 255, 0.18);
     --text: #fafafa;
@@ -609,6 +611,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --hover: #f5f5f5;
     --input-bg: #f5f5f5;
     --input-bg-hover: #ebebeb;
+    --select-bg: #f5f5f5;
+    --select-bg-hover: #ebebeb;
     --border: #e5e5e5;
     --border-strong: #d4d4d4;
     --text: #0a0a0a;
@@ -807,12 +811,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .field label { font-size: 11.5px; font-weight: 500; color: var(--muted); }
   .select {
     height: 32px; padding: 0 10px; border-radius: var(--radius-md);
-    background: var(--input-bg); color: var(--text); border: 1px solid var(--border);
-    font-size: 12.5px; outline: none; transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
+    background-color: var(--select-bg); color: var(--text); border: 1px solid var(--border);
+    font-size: 12.5px; outline: none; transition: background-color 0.12s, border-color 0.12s, box-shadow 0.12s;
   }
-  .select:hover { background: var(--input-bg-hover); }
-  .select:focus { border-color: var(--border-strong); box-shadow: 0 0 0 3px var(--ring); }
-  .select option, .select optgroup { background: var(--popover); color: var(--text); }
+  .select:hover { background-color: var(--select-bg-hover); }
+  .select:focus { background-color: var(--popover); border-color: var(--border-strong); box-shadow: 0 0 0 3px var(--ring); }
+  select, select option, select optgroup { background-color: var(--popover); color: var(--text); }
+  select option:checked, select option:hover { background-color: var(--muted-bg); color: var(--text); }
 
   /* Content scroll */
   .content { flex: 1; overflow-y: auto; padding: 20px 24px 48px; }
