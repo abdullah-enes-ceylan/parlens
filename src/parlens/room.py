@@ -190,6 +190,9 @@ class RoomManager:
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agy-room")
         # room_id -> {"agy": bool, "claude": bool}
         self._busy: dict[str, dict[str, bool]] = {}
+        # room_id -> agent -> ids of messages that arrived while that agent was busy.
+        # They are not lost: the agent's next turn reads every message since its last one.
+        self._queued: dict[str, dict[str, list[str]]] = {}
         # room_id -> list of active claude Popen procs
         self._claude_procs: dict[str, list[subprocess.Popen[str]]] = {}
         # room_id -> list of active agy job_ids
@@ -241,6 +244,7 @@ class RoomManager:
         for r in rooms:
             rid = r["room_id"]
             r["busy"] = dict(self._busy.get(rid, {"agy": False, "claude": False}))
+            r["queued"] = self._queued_snapshot(rid)
             r["agents"] = self._agents_from_meta(r)
         rooms.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
         return rooms
@@ -484,6 +488,7 @@ class RoomManager:
             raise BridgeError(f"Room not found: {room_id!r}")
         meta = dict(meta)
         meta["busy"] = dict(self._busy.get(room_id, {"agy": False, "claude": False}))
+        meta["queued"] = self._queued_snapshot(room_id)
         meta["agents"] = self._agents_from_meta(meta)
         return meta
 
@@ -531,6 +536,61 @@ class RoomManager:
             if room_id in index:
                 index[room_id].update(updates)
                 self._save_index(index)
+
+    # --- One turn per room and agent; messages to a busy agent wait --------------
+
+    def _queued_snapshot(self, room_id: str) -> dict[str, list[str]]:
+        with self._lock:
+            q = self._queued.get(room_id, {})
+            return {a: [m for m in q.get(a, []) if m] for a in ROOM_AGENTS}
+
+    def _turn_fn(self, agent: str) -> Any:
+        return self._run_agy_turn if agent == "agy" else self._run_claude_cli_turn
+
+    def _request_turn(self, room_id: str, agent: str, msg_id: str | None = None) -> bool:
+        """Start a turn for `agent`, or queue it if that agent is already working in this room.
+
+        Returns True if a turn started now. The busy flag is claimed here, before the turn
+        runs, so two quick messages can never both start a turn. Agents don't wait for each
+        other: a busy Claude never holds back Antigravity.
+        """
+        with self._lock:
+            slot = self._busy.setdefault(room_id, {"agy": False, "claude": False})
+            if slot[agent]:
+                self._queued.setdefault(room_id, {}).setdefault(agent, []).append(msg_id or "")
+                start = False
+            else:
+                slot[agent] = True
+                start = True
+        self._notify()
+        if start:
+            self._submit_turn(room_id, agent)
+        return start
+
+    def _submit_turn(self, room_id: str, agent: str) -> None:
+        try:
+            self._executor.submit(self._turn_fn(agent), room_id)
+        except RuntimeError:  # executor shut down (bridge exiting)
+            self._set_busy(room_id, agent, False)
+
+    def _has_news_for(self, room_id: str, own_sender: str, since_seq: int) -> bool:
+        """Whether others wrote anything an agent resuming at `since_seq` hasn't seen."""
+        return any(
+            m.get("sender") not in ("system", own_sender) or m.get("status") in CONTEXT_NOTE_STATUSES
+            for m in self.get_messages(room_id, since_seq=since_seq)
+            if m.get("sender") != own_sender
+        )
+
+    def _finish_turn(self, room_id: str, agent: str) -> None:
+        """End of a turn: run one more turn if messages queued up meanwhile (all of them go
+        in that turn), otherwise mark the agent free."""
+        with self._lock:
+            queued = self._queued.get(room_id, {}).pop(agent, None)
+            slot = self._busy.setdefault(room_id, {"agy": False, "claude": False})
+            slot[agent] = bool(queued)
+        self._notify()
+        if queued:
+            self._submit_turn(room_id, agent)
 
     def _set_busy(self, room_id: str, agent: str, value: bool) -> None:
         with self._lock:
@@ -593,7 +653,7 @@ class RoomManager:
     ) -> dict[str, Any]:
         if not text or not text.strip():
             raise BridgeError("Message cannot be empty.")
-        meta = self.get_room(room_id)
+        self.get_room(room_id)  # raises for an unknown room
         targets = resolve_targets(text, explicit_target=target)
         rec = self._append_message(room_id, {
             "sender": "user",
@@ -602,10 +662,10 @@ class RoomManager:
         })
 
         if "agy" in targets:
-            self._executor.submit(self._run_agy_turn, room_id, meta)
+            self._request_turn(room_id, "agy", rec["id"])
         if "claude" in targets:
             if self.claude_path:
-                self._executor.submit(self._run_claude_cli_turn, room_id, meta)
+                self._request_turn(room_id, "claude", rec["id"])
             else:
                 self._append_message(room_id, {
                     "sender": "system",
@@ -626,18 +686,18 @@ class RoomManager:
     ) -> dict[str, Any]:
         if not text or not text.strip():
             raise BridgeError("Message cannot be empty.")
-        meta = self.get_room(room_id)
+        self.get_room(room_id)  # raises for an unknown room
         rec = self._append_message(room_id, {
             "sender": sender if sender in ("claude", "antigravity", "user") else "claude",
             "model": model or None,
             "text": text.strip(),
         })
         if trigger_agy:
-            self._executor.submit(self._run_agy_turn, room_id, meta)
+            self._request_turn(room_id, "agy", rec["id"])
         return rec
 
-    def _run_agy_turn(self, room_id: str, meta: dict[str, Any]) -> None:
-        self._set_busy(room_id, "agy", True)
+    def _run_agy_turn(self, room_id: str, meta: dict[str, Any] | None = None) -> None:
+        self._set_busy(room_id, "agy", True)  # already claimed by _request_turn; direct calls too
         # Re-read meta: a previous turn may have stored a new conversation_id / last_seq.
         meta = self.get_room(room_id)
         agy = meta["agents"]["agy"]
@@ -673,6 +733,8 @@ class RoomManager:
                         ids.remove(job_id)
 
         try:
+            if conv_id and not self._has_news_for(room_id, "antigravity", since):
+                return  # a queued message was already read by the turn that just ended
             try:
                 output, last_seq = _attempt(conv_id, since)
             except BridgeError as first_err:
@@ -708,9 +770,9 @@ class RoomManager:
                 "text": f"Antigravity error: {e}",
             })
         finally:
-            self._set_busy(room_id, "agy", False)
+            self._finish_turn(room_id, "agy")
 
-    def _run_claude_cli_turn(self, room_id: str, meta: dict[str, Any]) -> None:
+    def _run_claude_cli_turn(self, room_id: str, meta: dict[str, Any] | None = None) -> None:
         assert self.claude_path is not None
         self._set_busy(room_id, "claude", True)
         meta = self.get_room(room_id)
@@ -772,6 +834,8 @@ class RoomManager:
             return out, included_seq
 
         try:
+            if session_id and not self._has_news_for(room_id, "claude", since):
+                return  # a queued message was already read by the turn that just ended
             try:
                 stdout, last_seq = _attempt(session_id, since)
             except BridgeError as first_err:
@@ -819,10 +883,12 @@ class RoomManager:
                 "text": f"Claude CLI error: {e}",
             })
         finally:
-            self._set_busy(room_id, "claude", False)
+            self._finish_turn(room_id, "claude")
 
     def cancel_room(self, room_id: str) -> None:
+        """Stop the room's running turns and drop queued ones (Stop means stop)."""
         with self._lock:
+            self._queued.pop(room_id, None)
             agy_ids = list(self._agy_jobs.pop(room_id, []))
             c_procs = list(self._claude_procs.pop(room_id, []))
         for jid in agy_ids:

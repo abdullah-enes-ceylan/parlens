@@ -1140,6 +1140,8 @@ const I18N = {
     roomFolder: "Project folder",
     roomModelBlocked: "blocked",
     roomSettingsHint: "Changes apply from the agent's next turn",
+    roomQueued: "queued for",
+    roomQueuedTip: "The agent is still working; it gets this message in its next turn.",
     roomSettingsLoading: "Loading models...",
     roomSettingsDesktop: "Claude runs through Claude Desktop here; Desktop decides its model.",
     roomRefreshModels: "Reload model lists",
@@ -1214,6 +1216,8 @@ const I18N = {
     roomFolder: "Proje klasörü",
     roomModelBlocked: "engelli",
     roomSettingsHint: "Değişiklik ajanın bir sonraki turundan itibaren geçerli",
+    roomQueued: "sırada:",
+    roomQueuedTip: "Ajan hâlâ çalışıyor; bu mesajı bir sonraki turunda alacak.",
     roomSettingsLoading: "Modeller yükleniyor...",
     roomSettingsDesktop: "Claude burada Claude Desktop üzerinden çalışıyor; modelini Desktop belirler.",
     roomRefreshModels: "Model listelerini yenile",
@@ -2120,6 +2124,7 @@ function roomFeedSignature() {
   return [
     state.selectedRoom, state.lang, state.roomMessages.length,
     last ? last._seq : 0, state.roomBusy.agy ? 1 : 0, state.roomBusy.claude ? 1 : 0,
+    JSON.stringify((state.roomMeta && state.roomMeta.queued) || {}),
   ].join("|");
 }
 
@@ -2159,6 +2164,11 @@ function renderRoomFeedDom() {
     const dotCls = sender === "user" ? "user" : (sender === "claude" ? "claude" : "antigravity");
     const label = sender === "user" ? t("you") : (sender === "claude" ? "Claude" : "Antigravity");
     const badges = [];
+    if (sender === "user" && state.roomMeta && state.roomMeta.queued) {
+      const q = state.roomMeta.queued;
+      const who = [["agy", "Antigravity"], ["claude", "Claude"]].filter(([a]) => (q[a] || []).includes(m.id)).map(([, n]) => n);
+      if (who.length) badges.push(`<span class="badge" title="${escHtml(t("roomQueuedTip"))}" style="border-color:rgba(245,158,11,.45);color:#f59e0b">⏳ ${escHtml(t("roomQueued"))} ${escHtml(who.join(", "))}</span>`);
+    }
     if (m.model) badges.push(`<span class="badge">${escHtml(m.model)}</span>`);
     if (typeof m.elapsed_s === "number") badges.push(`<span class="badge">${m.elapsed_s.toFixed(1)}s</span>`);
     const enc = encodeURIComponent(String(m.text || ""));

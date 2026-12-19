@@ -1353,6 +1353,73 @@ class TestRoomAgentSettings(unittest.TestCase):
         self.assertEqual((warn["sender"], warn["status"]), ("system", "WARNING"))
         self.assertIn("'haiku'", warn["text"])
 
+    def test_busy_agent_queues_messages_for_one_more_turn(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        prompts: list[str] = []
+        release = threading.Event()
+
+        def start_job(prompt, **kw):
+            prompts.append(prompt)
+            return f"j{len(prompts)}"
+
+        def get_job_result(job_id, wait_s=30):
+            if job_id == "j1":
+                release.wait(5)
+            return "DONE", ("conversation_id=11111111-2222-3333-4444-555555555555\n"
+                            f"<<< Antigravity response:\nreply {job_id}")
+
+        with mock.patch.object(self.runner, "start_job", side_effect=start_job), \
+                mock.patch.object(self.runner, "get_job_result", side_effect=get_job_result):
+            self.rm.post_user_message(rid, "first", target="agy")
+            self.assertTrue(_wait_for(lambda: len(prompts) == 1))
+            second = self.rm.post_user_message(rid, "second", target="agy")
+            third = self.rm.post_user_message(rid, "third", target="agy")
+            room = self.rm.get_room(rid)
+            self.assertEqual(room["queued"]["agy"], [second["id"], third["id"]])
+            self.assertTrue(room["busy"]["agy"])
+            time.sleep(0.3)
+            self.assertEqual(len(prompts), 1)  # no parallel turn
+
+            release.set()
+            self.assertTrue(_wait_for(lambda: not self.rm.get_room(rid)["busy"]["agy"]))
+        # Exactly one more turn, carrying both queued messages and not the first again.
+        self.assertEqual(len(prompts), 2)
+        self.assertIn("second", prompts[1])
+        self.assertIn("third", prompts[1])
+        self.assertNotIn("first", prompts[1])
+        self.assertEqual(self.rm.get_room(rid)["queued"]["agy"], [])
+        replies = [m["text"] for m in self.rm.get_messages(rid) if m["sender"] == "antigravity"]
+        self.assertEqual(replies, ["reply j1", "reply j2"])
+
+    def test_all_starts_the_free_agent_and_queues_the_busy_one(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        started: list[str] = []
+        with mock.patch.object(self.rm, "_submit_turn", side_effect=lambda r, a: started.append(a)):
+            self.rm._busy[rid] = {"agy": False, "claude": True}  # Claude is mid-turn
+            msg = self.rm.post_user_message(rid, "@all review this")
+            self.assertEqual(started, ["agy"])
+            self.assertEqual(self.rm.get_room(rid)["queued"], {"agy": [], "claude": [msg["id"]]})
+            # Claude's turn ends: its queued turn starts, it stays busy.
+            self.rm._finish_turn(rid, "claude")
+            self.assertEqual(started, ["agy", "claude"])
+            self.assertTrue(self.rm.get_room(rid)["busy"]["claude"])
+            # Stop drops what is queued.
+            self.rm.post_user_message(rid, "one more", target="claude")
+            self.rm.cancel_room(rid)
+            self.rm._finish_turn(rid, "claude")
+            self.assertEqual(started, ["agy", "claude"])
+            self.assertFalse(self.rm.get_room(rid)["busy"]["claude"])
+
+    def test_queued_turn_with_nothing_new_is_skipped(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        self.rm._append_message(rid, {"sender": "user", "text": "already answered"})
+        self.rm._append_message(rid, {"sender": "antigravity", "text": "done"})
+        self.rm._update_room_meta(rid, agy_conversation_id="11111111-2222-3333-4444-555555555555", agy_last_seq=2)
+        with mock.patch.object(self.runner, "start_job") as start:
+            self.rm._run_agy_turn(rid)
+        start.assert_not_called()
+        self.assertFalse(self.rm.get_room(rid)["busy"]["agy"])
+
     def test_settings_http_api(self) -> None:
         store = ViewerStore(self.cfg.log_dir)
         srv = start_viewer_in_background(store, host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rm)
