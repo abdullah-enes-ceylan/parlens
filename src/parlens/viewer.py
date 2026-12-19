@@ -555,8 +555,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Parlens · Live Viewer</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Geist:wght@400;500;600;700&display=swap">
 <style>
   :root, [data-theme="dark"] {
+    --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
     /* shadcn/ui Neutral (OKLCH) – Dark */
     --bg: #0a0a0a;
     --sidebar: #0f0f0f;
@@ -631,11 +636,15 @@ HTML_PAGE = r"""<!DOCTYPE html>
   html, body {
     margin: 0; padding: 0; height: 100%;
     background: var(--bg); color: var(--text);
-    font-family: ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, sans-serif;
-    font-size: 13.5px; line-height: 1.55;
+    font-family: var(--font-sans);
+    font-size: 14px; line-height: 1.5;
+    font-synthesis-weight: none;
+    text-rendering: optimizeLegibility;
+    -webkit-text-size-adjust: 100%;
     -webkit-font-smoothing: antialiased;
     -moz-osx-font-smoothing: grayscale;
   }
+  button, input, select, textarea { font-family: inherit; }
 
   .shell { display: flex; height: 100vh; overflow: hidden; }
 
@@ -694,8 +703,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .nav-btn svg { width: 15px; height: 15px; opacity: 0.85; flex-shrink: 0; }
 
   .sidebar-label {
-    padding: 14px 14px 6px; font-size: 11px; font-weight: 600;
-    color: var(--muted); letter-spacing: 0.04em; text-transform: uppercase;
+    padding: 14px 14px 6px; font-size: 11px; font-weight: 500;
+    color: var(--muted); letter-spacing: 0.05em; text-transform: uppercase;
     display: flex; align-items: center; justify-content: space-between;
   }
   .conv-list {
@@ -754,7 +763,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .kbd {
     position: absolute; right: 7px; font-size: 10px; color: var(--muted);
     background: var(--bg); border: 1px solid var(--border); border-radius: 5px; padding: 0 5px;
-    font-family: ui-monospace, Consolas, monospace; pointer-events: none;
+    font-family: var(--font-mono); pointer-events: none;
   }
 
   .btn {
@@ -958,10 +967,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   .badge {
     display: inline-flex; align-items: center; height: 22px; padding: 0 9px;
-    border-radius: var(--radius-pill); font-size: 11px; font-weight: 500;
+    border-radius: var(--radius-pill); font-size: 11.5px; font-weight: 500;
     background: var(--muted-bg); color: var(--muted);
     border: 1px solid var(--border);
-    font-family: ui-monospace, SFMono-Regular, Consolas, monospace;
+    font-family: var(--font-mono);
   }
   .badge.clickable { cursor: pointer; transition: color 0.12s, border-color 0.12s; }
   .badge.clickable:hover { color: var(--text); border-color: var(--border-strong); }
@@ -987,19 +996,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .card-body blockquote { margin: 8px 0; padding: 4px 12px; border-left: 2px solid var(--border-strong); color: var(--muted); }
   .card-body code {
     background: var(--muted-bg); color: var(--text); padding: 1.5px 5.5px; border-radius: var(--radius-sm);
-    font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px;
+    font-family: var(--font-mono); font-size: 12.5px;
     border: 1px solid var(--border);
   }
   .code-wrap { margin: 10px 0; border: 1px solid var(--border); border-radius: var(--radius-lg); overflow: hidden; background: var(--code-bg); }
   .code-bar {
     display: flex; align-items: center; justify-content: space-between;
     padding: 6px 12px; border-bottom: 1px solid var(--border);
-    font-size: 11px; color: var(--muted); font-family: ui-monospace, Consolas, monospace;
+    font-size: 11.5px; color: var(--muted); font-family: var(--font-mono);
     background: var(--sidebar);
   }
   .code-wrap pre {
     margin: 0; padding: 12px 14px; overflow-x: auto;
-    font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 12px; line-height: 1.55;
+    font-family: var(--font-mono); font-size: 12.5px; line-height: 1.55; tab-size: 2;
   }
   .code-wrap pre code { background: none; border: none; padding: 0; color: var(--text-secondary); }
 
@@ -1010,8 +1019,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .log-pre {
     margin: 0; padding: 16px 18px; min-height: 460px; max-height: calc(100vh - 180px);
     background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius-xl);
-    overflow: auto; font-family: ui-monospace, Consolas, monospace;
-    font-size: 12px; line-height: 1.55; white-space: pre-wrap; color: var(--text-secondary);
+    overflow: auto; font-family: var(--font-mono);
+    font-size: 12.5px; line-height: 1.55; tab-size: 2; white-space: pre-wrap; color: var(--text-secondary);
   }
 
   .spinner {
