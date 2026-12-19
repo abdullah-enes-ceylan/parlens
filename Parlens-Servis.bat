@@ -1,13 +1,17 @@
 @echo off
-rem Parlens servisi (canli izleyici + ortak odalar), Claude Desktop'tan bagimsiz.
-rem Cift tikla: servis kapaliysa arka planda baslatir ve tarayicida acar;
-rem aciksa ne yapmak istedigini sorar. Komut satirindan: start / stop / restart / status.
+rem Parlens service: the live viewer and the shared rooms, independent of Claude Desktop.
+rem Double-click: starts the service in the background and opens the viewer; if it is
+rem already running, offers to open, restart or stop it.
+rem From a console: Parlens-Servis.bat start ^| stop ^| restart ^| status
 setlocal
 set "DIR=%~dp0"
 set "PY=%DIR%.venv\Scripts\python.exe"
 if not exist "%PY%" (
-    echo Python bulunamadi: %PY%
-    echo Bu dosya Parlens'in kurulu oldugu klasorde ^(.venv'in yaninda^) olmali.
+    echo Python was not found at:
+    echo   %PY%
+    echo.
+    echo Keep this file in the Parlens install folder, next to its .venv folder.
+    echo.
     pause
     exit /b 1
 )
@@ -20,18 +24,20 @@ exit /b %errorlevel%
 :menu
 "%PY%" -m parlens service status >nul 2>&1
 if errorlevel 1 (
+    echo Starting the Parlens service...
     "%PY%" -m parlens service start --open
-    if errorlevel 1 pause
+    if errorlevel 1 goto failed
     exit /b
 )
 
 "%PY%" -m parlens service status
 echo.
-echo   1  Tarayicida ac
-echo   2  Yeniden baslat
-echo   3  Durdur
-echo   4  Cik
-choice /c 1234 /n /m "Secim [1-4]: "
+echo   1  Open the viewer
+echo   2  Restart the service
+echo   3  Stop the service
+echo   4  Close this window
+echo.
+choice /c 1234 /n /m "Choose 1-4: "
 if errorlevel 4 exit /b 0
 if errorlevel 3 (
     "%PY%" -m parlens service stop
@@ -40,8 +46,13 @@ if errorlevel 3 (
 )
 if errorlevel 2 (
     "%PY%" -m parlens service restart --open
-    if errorlevel 1 pause
+    if errorlevel 1 goto failed
     exit /b
 )
 "%PY%" -m parlens service start --open
 exit /b
+
+:failed
+echo.
+pause
+exit /b 1

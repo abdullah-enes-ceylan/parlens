@@ -41,9 +41,25 @@ log = logging.getLogger("parlens.service")
 
 TOKEN_FILE = "service.token"
 SERVICE_LOG = "service.log"
+# Why the service could not take its port. The service logs the one-line reason; `start`
+# finds it in the log and prints the matching explanation (FAILURE_HELP).
+OLD_BRIDGE = "Port {port} is held by a Parlens MCP server from an older version, which cannot hand it over."
+PORT_TAKEN = "Port {port} is in use by another program."
+FAILURE_HELP = {
+    "is held by a Parlens MCP server from an older version": (
+        "The app that runs your Parlens MCP server (for example Claude Desktop) still runs\n"
+        "an older Parlens that cannot hand the port over to the service. Quit that app\n"
+        "completely (on Windows also from the system tray), open it again, then start the\n"
+        "service again. This is needed only once, after updating Parlens."
+    ),
+    "is in use by another program": (
+        "Close the program that uses this port, or set another \"viewer_port\" in\n"
+        "config.json (then restart the app that runs your Parlens MCP server as well)."
+    ),
+}
 SERVICE_DOWN = (
-    "The Parlens room service is not running. Start it with Parlens-Servis.bat "
-    "(or `parlens service start`); rooms run only there."
+    "The Parlens service is not running, and rooms run only there. "
+    "Start it with Parlens-Servis.bat or `parlens service start`."
 )
 
 
@@ -185,11 +201,8 @@ def _bind(cfg: BridgeConfig, host: str, port: int, factory: Any, attempts: int =
                 pass
         time.sleep(0.25)
     if refused:
-        raise BridgeError(
-            f"A Parlens bridge from an older version holds port {port} and can't hand it over; "
-            "restart Claude Desktop once, then start the service again."
-        )
-    raise BridgeError(f"Port {port} stays in use by something that is not Parlens; set viewer_port in config.json.")
+        raise BridgeError(OLD_BRIDGE.format(port=port))
+    raise BridgeError(PORT_TAKEN.format(port=port))
 
 
 def run_service(
@@ -289,7 +302,7 @@ def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float =
     client = ServiceClient(cfg)
     url = client.base
     if client.service_running():
-        print(f"Parlens service is already running: {url}")
+        print(f"The Parlens service is already running at {url}")
         if open_browser:
             import webbrowser
             webbrowser.open(url)
@@ -307,7 +320,9 @@ def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float =
         )
     else:
         kwargs["start_new_session"] = True
-    subprocess.Popen(
+    log_file = Path(cfg.log_dir) / SERVICE_LOG
+    log_start = log_file.stat().st_size if log_file.is_file() else 0
+    proc = subprocess.Popen(
         [_pythonw(), "-m", "parlens", "service", "run", "--quiet"],
         env=env, stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, **kwargs,
@@ -316,21 +331,50 @@ def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float =
     while time.monotonic() < deadline:
         h = client.health(timeout=1.0)
         if h and h.get("service"):
-            print(f"Parlens service started: {url} (pid {h.get('pid')})")
+            print(f"The Parlens service is running at {url}")
             if open_browser:
                 import webbrowser
                 webbrowser.open(url)
             return 0
+        if proc.poll() is not None:
+            # It exited without serving: say why instead of waiting out the timeout.
+            reason = _last_error(log_file, log_start) or f"It exited with code {proc.returncode}."
+            _print_failure(reason, log_file)
+            return 1
         time.sleep(0.5)
-    print(f"Parlens service did not answer within {wait_s:.0f}s; see {Path(cfg.log_dir) / SERVICE_LOG}")
+    _print_failure(f"It did not respond within {wait_s:.0f} seconds.", log_file)
     return 1
+
+
+def _print_failure(reason: str, log_file: Path) -> None:
+    print("Could not start the Parlens service.")
+    print()
+    print(reason)
+    help_text = next((text for key, text in FAILURE_HELP.items() if key in reason), None)
+    if help_text:
+        print()
+        print(help_text)
+    print()
+    print(f"Log: {log_file}")
+
+
+def _last_error(log_file: Path, start: int = 0) -> str | None:
+    """The last ERROR message the service logged since `start` (a byte offset)."""
+    try:
+        with log_file.open("rb") as f:
+            f.seek(start)
+            text = f.read().decode("utf-8", errors="replace")
+    except OSError:
+        return None
+    errors = [ln.split(" ERROR ", 1)[1].strip() for ln in text.splitlines() if " ERROR " in ln]
+    return errors[-1] if errors else None
 
 
 def stop_service(cfg: BridgeConfig, wait_s: float = 15.0) -> int:
     client = ServiceClient(cfg)
     h = client.health()
     if not (h and h.get("service")):
-        print("Parlens service is not running.")
+        print("The Parlens service is not running.")
         return 0
     try:
         status, data = client._request("POST", "/api/shutdown", {})
@@ -339,15 +383,15 @@ def stop_service(cfg: BridgeConfig, wait_s: float = 15.0) -> int:
         return 1
     if status != 200:
         err = data.get("error") if isinstance(data, dict) else status
-        print(f"The Parlens service refused to stop: {err}")
+        print(f"The Parlens service did not accept the stop request: {err}")
         return 1
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
         if not client.service_running():
-            print("Parlens service stopped.")
+            print("The Parlens service has stopped.")
             return 0
         time.sleep(0.3)
-    print("The Parlens service did not stop in time.")
+    print(f"The Parlens service did not stop within {wait_s:.0f} seconds.")
     return 1
 
 
@@ -355,12 +399,13 @@ def service_status(cfg: BridgeConfig) -> int:
     client = ServiceClient(cfg)
     h = client.health()
     if h and h.get("service"):
-        print(f"Parlens service: running at {client.base} (pid {h.get('pid')}, version {h.get('version')})")
+        print(f"The Parlens service is running at {client.base} (version {h.get('version')}, pid {h.get('pid')}).")
         return 0
     if h:
-        print(f"Parlens service: not running. A bridge's fallback viewer (live stream only) answers at {client.base}.")
+        print("The Parlens service is not running.")
+        print(f"The viewer at {client.base} is a fallback from a Parlens MCP server: live stream only, no rooms.")
     else:
-        print(f"Parlens service: not running. Nothing answers at {client.base}.")
+        print("The Parlens service is not running.")
     return 3
 
 

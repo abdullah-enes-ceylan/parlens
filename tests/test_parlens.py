@@ -1924,6 +1924,17 @@ class TestService(unittest.TestCase):
         # Stop the bridge's fallback viewer for good (it keeps watching otherwise).
         self.assertEqual(self._post("/api/yield", {}, tok)[0], 200)
 
+    def test_failed_start_reports_the_logged_reason(self) -> None:
+        from parlens.service import _last_error
+
+        log_file = self.cfg.log_dir / "service.log"
+        log_file.write_text("2026 parlens.service ERROR old failure\n", encoding="utf-8")
+        start = log_file.stat().st_size
+        with log_file.open("a", encoding="utf-8") as f:
+            f.write("2026 parlens.service INFO starting\n2026 parlens.service ERROR port held by an older bridge\n")
+        self.assertEqual(_last_error(log_file, start), "port held by an older bridge")
+        self.assertIsNone(_last_error(log_file, log_file.stat().st_size))
+
     def test_an_old_bridge_that_cannot_yield_gets_a_clear_message(self) -> None:
         from parlens.service import _bind
 
@@ -1933,7 +1944,7 @@ class TestService(unittest.TestCase):
         self.servers.append(old)
         with self.assertRaises(BridgeError) as ctx:
             _bind(self.cfg, "127.0.0.1", self.cfg.viewer_port, lambda: (_ for _ in ()).throw(OSError()), attempts=2)
-        self.assertIn("restart Claude Desktop", str(ctx.exception))
+        self.assertIn("older version", str(ctx.exception))
 
 
 if __name__ == "__main__":
