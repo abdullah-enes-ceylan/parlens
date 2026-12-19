@@ -2,7 +2,7 @@
 
 Claude Desktop starts the MCP bridges (`parlens serve`) and restarts them only when it
 restarts itself. Rooms and the viewer live here instead, in a process the user starts with
-Parlens-Servis.bat (`parlens service start`), so they work and update independently of it:
+Parlens-Service.bat (`parlens service start`), so they work and update independently of it:
 
 - `run`     the service itself, in the foreground (the .bat starts it hidden with pythonw)
 - `start`   start `run` hidden in the background and wait until it answers
@@ -59,7 +59,7 @@ FAILURE_HELP = {
 }
 SERVICE_DOWN = (
     "The Parlens service is not running, and rooms run only there. "
-    "Start it with Parlens-Servis.bat or `parlens service start`."
+    "Start it with Parlens-Service.bat or `parlens service start`."
 )
 
 
@@ -285,7 +285,7 @@ def _version() -> str:
     return __version__
 
 
-# --- Control commands (used by Parlens-Servis.bat) ----------------------------------------
+# --- Control commands (used by Parlens-Service.bat) ----------------------------------------
 
 def _pythonw() -> str:
     """pythonw.exe next to this interpreter on Windows (no console window), else python."""

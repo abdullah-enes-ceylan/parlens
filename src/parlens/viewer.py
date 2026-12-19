@@ -559,10 +559,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta name="parlens-token" content="__PARLENS_TOKEN__">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Parlens · Live Viewer</title>
-<link rel="preconnect" href="https://fonts.googleapis.com">
-<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Geist+Mono:wght@400;500&family=Geist:wght@400;500;600;700&display=swap">
+<link rel="preload" href="/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
 <style>
+  /* Geist fonts ship with Parlens and are served by this viewer: no request leaves the machine. */
+  @font-face {
+    font-family: "Geist"; src: url("/fonts/Geist-Variable.woff2") format("woff2");
+    font-weight: 100 900; font-style: normal; font-display: swap;
+  }
+  @font-face {
+    font-family: "Geist Mono"; src: url("/fonts/GeistMono-Variable.woff2") format("woff2");
+    font-weight: 100 900; font-style: normal; font-display: swap;
+  }
   :root, [data-theme="dark"] {
     color-scheme: dark;
     --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
@@ -1239,7 +1246,7 @@ const I18N = {
     stop: "Stop",
     you: "You",
     roomEmpty: "Create or select a room to chat with Antigravity & Claude (left) and you (right).",
-    roomServiceDown: "The Parlens room service is not running. Start it with Parlens-Servis.bat; rooms open here once it runs. (The live stream keeps working.)",
+    roomServiceDown: "The Parlens room service is not running. Start it with Parlens-Service.bat; rooms open here once it runs. (The live stream keeps working.)",
     roomHint: "Left: Antigravity & Claude · Right: You",
     roomInputPh: "Write a message... (Enter sends, Shift+Enter newline)",
     claudeWorking: "Claude is working...",
@@ -1318,7 +1325,7 @@ const I18N = {
     stop: "Durdur",
     you: "Sen",
     roomEmpty: "Solda Antigravity ve Claude, sağda Sen olacak şekilde konuşmak için bir oda oluştur veya seç.",
-    roomServiceDown: "Parlens oda servisi çalışmıyor. Parlens-Servis.bat ile başlat; servis açılınca odalar burada açılır. (Canlı akış çalışmaya devam eder.)",
+    roomServiceDown: "Parlens oda servisi çalışmıyor. Parlens-Service.bat ile başlat; servis açılınca odalar burada açılır. (Canlı akış çalışmaya devam eder.)",
     roomHint: "Sol: Antigravity & Claude · Sağ: Sen",
     roomInputPh: "Mesaj yaz... (Enter gönderir, Shift+Enter yeni satır)",
     claudeWorking: "Claude çalışıyor...",
@@ -2573,6 +2580,23 @@ pollJobs();
 """
 
 
+_FONT_DIR = Path(__file__).resolve().parent / "fonts"
+_FONT_FILES = ("Geist-Variable.woff2", "GeistMono-Variable.woff2")
+_font_cache: dict[str, bytes] = {}
+
+
+def _font_bytes(name: str) -> bytes | None:
+    """A bundled font by exact file name (a fixed list, so no path tricks), cached."""
+    if name not in _FONT_FILES:
+        return None
+    if name not in _font_cache:
+        try:
+            _font_cache[name] = (_FONT_DIR / name).read_bytes()
+        except OSError:
+            return None
+    return _font_cache[name]
+
+
 class _BridgeHTTPServer(ThreadingHTTPServer):
     # On Windows SO_REUSEADDR lets a second process bind the same port as well, and requests
     # are then split between them at random. There the port is bound exclusively instead.
@@ -2676,6 +2700,16 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
+    def _send_font(self, body: bytes) -> None:
+        self.close_connection = True
+        self.send_response(200)
+        self.send_header("Content-Type", "font/woff2")
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "public, max-age=604800, immutable")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.wfile.write(body)
+
     def _send_json(self, data: Any, status: int = 200) -> None:
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self._send_bytes(payload, "application/json; charset=utf-8", status=status)
@@ -2750,6 +2784,14 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             page = HTML_PAGE.replace("__PARLENS_TOKEN__", html.escape(self.server.token or "", quote=True), 1)
             self._send_bytes(page.encode("utf-8"), "text/html; charset=utf-8")
+            return
+        if path.startswith("/fonts/"):
+            name = path[len("/fonts/"):]
+            data = _font_bytes(name)
+            if data is None:
+                self._send_bytes(b"Not Found", "text/plain; charset=utf-8", status=404)
+            else:
+                self._send_font(data)
             return
         if path == "/api/health":
             self._send_json({

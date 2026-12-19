@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 import sys
 import tempfile
 import threading
@@ -1850,7 +1851,7 @@ class TestService(unittest.TestCase):
         with self.assertRaises(Exception) as ctx:
             asyncio.run(mcp.call_tool("room_list", {}))
         self.assertIn("not running", str(ctx.exception))
-        self.assertIn("Parlens-Servis.bat", SERVICE_DOWN)
+        self.assertIn("Parlens-Service.bat", SERVICE_DOWN)
 
     def test_room_tools_go_through_the_service(self) -> None:
         import asyncio
@@ -1923,6 +1924,24 @@ class TestService(unittest.TestCase):
         self.assertEqual(self._post("/api/shutdown", {}, tok)[0], 409)
         # Stop the bridge's fallback viewer for good (it keeps watching otherwise).
         self.assertEqual(self._post("/api/yield", {}, tok)[0], 200)
+
+    def test_viewer_serves_its_own_fonts_and_loads_nothing_from_outside(self) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        self.assertNotIn("googleapis", HTML_PAGE)
+        self.assertNotIn("gstatic", HTML_PAGE)
+        self.assertIsNone(re.search(r'(?:src|href)=["\']https?://', HTML_PAGE))
+        self._service("tok")
+        base = f"http://127.0.0.1:{self.cfg.viewer_port}/fonts/"
+        for name in ("Geist-Variable.woff2", "GeistMono-Variable.woff2"):
+            with urllib.request.urlopen(base + name, timeout=5) as r:
+                self.assertEqual(r.headers["Content-Type"], "font/woff2")
+                self.assertEqual(r.read(4), b"wOF2")
+        for bad in ("OFL.txt", "..%2Fviewer.py", "nope.woff2"):
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(base + bad, timeout=5)
+            self.assertEqual(ctx.exception.code, 404)
+            ctx.exception.close()
 
     def test_failed_start_reports_the_logged_reason(self) -> None:
         from parlens.service import _last_error

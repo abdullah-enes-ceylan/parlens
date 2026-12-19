@@ -28,5 +28,9 @@ agy-lens-viewer = "parlens.viewer:main"
 [tool.setuptools.packages.find]
 where = ["src"]
 
+[tool.setuptools.package-data]
+# Geist fonts for the viewer, served locally (SIL Open Font License, see fonts/OFL.txt).
+parlens = ["fonts/*.woff2", "fonts/OFL.txt"]
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
