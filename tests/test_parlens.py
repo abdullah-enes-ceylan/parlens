@@ -1420,6 +1420,30 @@ class TestRoomAgentSettings(unittest.TestCase):
         start.assert_not_called()
         self.assertFalse(self.rm.get_room(rid)["busy"]["agy"])
 
+    def test_context_says_who_each_user_message_is_for(self) -> None:
+        from parlens.room import ADDRESSING_RULE, speaker_label
+
+        self.assertEqual(speaker_label({"sender": "user", "targets": ["agy"]}), "USER → Antigravity")
+        self.assertEqual(speaker_label({"sender": "user", "targets": ["claude"]}), "USER → Claude")
+        self.assertEqual(speaker_label({"sender": "user", "targets": ["agy", "claude"]}), "USER → all")
+        self.assertEqual(speaker_label({"sender": "user", "targets": []}), "USER (note)")
+        self.assertEqual(speaker_label({"sender": "user"}), "USER")  # saved before targets existed
+        self.assertEqual(speaker_label({"sender": "antigravity", "targets": ["claude"]}), "ANTIGRAVITY")
+
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        with mock.patch.object(self.rm, "_submit_turn"):
+            self.rm.post_user_message(rid, "say hello", target="both")
+            self.rm.post_user_message(rid, "add one word to your reply", target="agy")
+        ctx, last = self.rm._build_room_context(rid, for_agent="Claude", own_sender="claude")
+        self.assertIn(ADDRESSING_RULE, ctx)
+        self.assertIn("[USER → all]: say hello", ctx)
+        self.assertIn("[USER → Antigravity]: add one word to your reply", ctx)
+        # Resumed sessions (delta mode) get the rule too.
+        self.rm._append_message(rid, {"sender": "user", "text": "next", "targets": ["claude"]})
+        delta, _ = self.rm._build_room_context(rid, for_agent="Claude", own_sender="claude", since_seq=last)
+        self.assertIn(ADDRESSING_RULE, delta)
+        self.assertIn("[USER → Claude]: next", delta)
+
     def test_settings_http_api(self) -> None:
         store = ViewerStore(self.cfg.log_dir)
         srv = start_viewer_in_background(store, host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rm)

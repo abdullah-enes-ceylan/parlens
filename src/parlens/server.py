@@ -14,7 +14,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 from . import __version__
 from .config import BridgeConfig, load_config
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
-from .room import RoomManager
+from .room import ADDRESSING_RULE, RoomManager, speaker_label
 from .runner import AgyRunner, BridgeError
 from .viewer import ViewerStore, start_viewer_in_background
 
@@ -381,9 +381,9 @@ def create_server(
         )
         if not msgs:
             return f"{header}\n(no new messages)"
-        lines = [header]
+        lines = [header, ADDRESSING_RULE]
         for m in msgs:
-            lines.append(f"\n#{m['_seq']} [{m.get('sender', 'user').upper()} | {m.get('ts', '')}]\n{m.get('text', '')}")
+            lines.append(f"\n#{m['_seq']} [{speaker_label(m)} | {m.get('ts', '')}]\n{m.get('text', '')}")
         return "\n".join(lines)
 
     @mcp.tool()

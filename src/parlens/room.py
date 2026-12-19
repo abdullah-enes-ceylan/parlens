@@ -54,6 +54,33 @@ AGENT_NAMES = {"agy": "Antigravity", "claude": "Claude"}
 MODE_ORDER = ("plan", "accept-edits", "auto")
 # Claude CLI model: an alias (sonnet) or a full id, optionally with a suffix like [1m].
 CLAUDE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,79}$")
+# Told to every agent with the transcript, so it doesn't act on a request meant for the other.
+ADDRESSING_RULE = (
+    "Lines marked [USER → name] are addressed to that participant. Act only on requests "
+    "addressed to you or to all; read the others as context, do not carry them out."
+)
+
+
+def speaker_label(msg: dict[str, Any]) -> str:
+    """Transcript label for a room message: who wrote it and, for the user, to whom.
+
+    [USER → Antigravity], [USER → all], [USER (note)]; plain [USER] for messages saved
+    before targets were recorded. Agent and system messages keep their sender name.
+    """
+    sender = str(msg.get("sender") or "user")
+    if sender != "user":
+        return sender.upper()
+    targets = msg.get("targets")
+    if not isinstance(targets, list):
+        return "USER"
+    names = [AGENT_NAMES[a] for a in ROOM_AGENTS if a in targets]
+    if not names:
+        return "USER (note)"
+    if len(names) == len(ROOM_AGENTS):
+        return "USER → all"
+    return f"USER → {', '.join(names)}"
+
+
 # Room system notes kept in agent context (others are UI-only).
 CONTEXT_NOTE_STATUSES = ("ERROR", "SETTINGS", "WARNING")
 
@@ -627,7 +654,7 @@ class RoomManager:
             if not msgs:
                 msgs = convo[-1:]
             lines = [
-                f"(Shared room, continued. You are {for_agent}.) "
+                f"(Shared room, continued. You are {for_agent}. {ADDRESSING_RULE}) "
                 "New messages since your last reply:",
             ]
         else:
@@ -635,14 +662,14 @@ class RoomManager:
             lines = [
                 "You are participating in a shared 3-way engineering room (User + Claude + Antigravity).",
                 f"You are replying as {for_agent}. Be concise, collaborative, and build on what others already said.",
+                ADDRESSING_RULE,
                 "",
                 "Recent room transcript:",
             ]
         for m in msgs:
-            sender = str(m.get("sender", "user")).upper()
             limit_chars = SYSTEM_NOTE_CHARS if m.get("sender") == "system" else 2500
             text = truncate(str(m.get("text") or ""), limit_chars)
-            lines.append(f"[{sender}]: {text}")
+            lines.append(f"[{speaker_label(m)}]: {text}")
         return "\n".join(lines), last_seq
 
     def post_user_message(
