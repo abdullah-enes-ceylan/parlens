@@ -22,7 +22,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 |---|---|---|---|
 | 1 | Kopyala düğmesi ve güvenlik açığı | Küçük | Bitti (24 Aralık) |
 | 2 | Ayar dosyası güvenliği ve `parlens allow` | Küçük | Bitti (24 Aralık) |
-| 2b | İzin paneli | Orta | Sırada |
+| 2b | İzin paneli | Orta | Bitti (24 Aralık) |
 | 3 | Çağıranın kimliği (Codex sorunları) | Orta | Bitti (24 Aralık), amblemlerle |
 | 4 | Kaybolan iş sonucu ve oda hataları | Küçük | Bekliyor |
 | 5 | Üç işletim sisteminde otomatik test | Küçük | Bekliyor |
@@ -70,11 +70,11 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 
 İzinli olmayan klasör istenince kullanıcıya onay paneli çıksın.
 
-1. **İstemcinin kendi paneli:** MCP "elicitation" isteği. SDK destekliyor; Claude Code 2.1.350 bağlanırken desteklediğini bildiriyor (form ve url, **[D]**). Panelin gerçekte görünmesi, Codex ve Claude Desktop **[?]**. SDK belgesi, bazı istemcilerin kullanıcıya sormadan cevap verebileceğini söylüyor.
+1. **İstemcinin kendi paneli:** MCP "elicitation" isteği. SDK destekliyor; Claude Code 2.1.350 bağlanırken desteklediğini bildiriyor (form ve url, **[D]**). Panelin etkileşimli oturumda görünmesi, Codex ve Claude Desktop **[?]**. SDK belgesi, bazı istemcilerin kullanıcıya sormadan cevap verebileceğini söylüyor.
 2. **Viewer paneli:** İstemci desteklemiyorsa istek viewer'da görünsün.
 3. Hiçbiri yoksa bugünkü gibi komutlu hata.
 
-Hepsi `parlens allow` ile aynı listeye yazar.
+**Yapılan:** İstemcinin panelinde yalnızca "bu oturum" izni var; "her zaman" viewer'da ve `parlens allow` komutunda. Reddedilen klasör 10 dakika yeniden sorulmaz. Ev dizini, üstü ve sürücü kökleri tıklamayla açılamaz. Claude Code'un panelini etkileşimli oturumda görmek **[?]**.
 
 ### Adım 3: Çağıranın kimliği (Codex sorunları)
 

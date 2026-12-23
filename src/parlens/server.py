@@ -7,10 +7,14 @@ import logging
 import signal
 import urllib.parse
 import sys
-from typing import Any
+from pathlib import Path
+from typing import Annotated, Any, Literal
 
 from mcp.server.mcpserver import Context, MCPServer  # Context: needed at runtime for injection
+from mcp.server.elicitation import AcceptedElicitation, DeclinedElicitation, ElicitationResult
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.server.mcpserver.resolve import Elicit, Resolve
+from pydantic import BaseModel, Field
 
 from . import __version__
 from .caller import UNKNOWN_NAME, caller_from_context
@@ -18,7 +22,8 @@ from .config import BridgeConfig, ConfigError, load_config
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
 from .room import ADDRESSING_RULE, in_room_turn, speaker_label
 from .service import ServiceClient, load_or_create_token
-from .runner import AgyRunner, BridgeError
+from .permissions import can_ask
+from .runner import AgyRunner, BridgeError, FolderNotAllowed
 from .viewer import ViewerStore, start_viewer_in_background
 
 log = logging.getLogger("parlens")
@@ -33,6 +38,83 @@ def _configure_logging() -> None:
             level=logging.INFO,
             format="%(asctime)s parlens %(levelname)s %(message)s",
         )
+
+
+class ParlensServer(MCPServer):
+    """MCPServer plus what the folder question below needs (resolvers are module functions)."""
+
+    runner: AgyRunner
+    service: ServiceClient
+
+
+class FolderAnswer(BaseModel):
+    """The form an MCP client shows. No default: the user has to pick."""
+
+    decision: Literal["Allow for this session", "Do not allow"] = Field(title="Access to this folder")
+
+
+def _blocked_folder(folder: str, ctx: Context) -> Path | None:
+    """The folder if the user should be asked about it now; None if it is allowed, invalid,
+    just refused, or not one to allow with a click."""
+    try:
+        ctx.mcp_server.runner.check_folder(folder)
+    except FolderNotAllowed as e:
+        denied = ctx.mcp_server.runner.permissions.is_denied(e.path)
+        return e.path if can_ask(e.path) and not denied else None
+    except BridgeError:
+        pass
+    return None
+
+
+# Resolved once per call, so the folder in the question is exactly the one an answer applies to,
+# even if the path is redirected (a link) while the dialog is open.
+BlockedFolder = Annotated[Path | None, Resolve(_blocked_folder)]
+
+
+def ask_in_client(ctx: Context, path: BlockedFolder) -> Elicit[FolderAnswer] | None:
+    """Step 1: the client's own dialog, if it has one."""
+    caps = ctx.client_capabilities
+    dialog = caps.elicitation if caps else None
+    if dialog is None or (dialog.form is None and dialog.url is not None):
+        return None
+    if path is None:
+        return None
+    who = (caller_from_context(ctx) or {}).get("name") or UNKNOWN_NAME
+    return Elicit(
+        f"{who} wants to work in a folder you have not allowed yet, through Parlens:\n{path}\n"
+        "This includes everything inside it, and changing files or running commands there if a "
+        "tool does that.",
+        FolderAnswer,
+    )
+
+
+def folder_access(
+    ctx: Context, path: BlockedFolder, answer: Annotated[ElicitationResult[FolderAnswer], Resolve(ask_in_client)]
+) -> bool:
+    """Applies the dialog's answer, or asks in the viewer. The tool itself still goes through
+    check_folder, which is what actually lets it in or explains why not."""
+    if path is None:
+        return True
+    app = ctx.mcp_server
+    config = app.runner.config
+    if isinstance(answer, AcceptedElicitation) and isinstance(answer.data, FolderAnswer):
+        if answer.data.decision == "Allow for this session":
+            app.runner.permissions.allow(path)
+            return True
+        app.runner.permissions.deny(path)
+    elif isinstance(answer, DeclinedElicitation):
+        app.runner.permissions.deny(path)
+    elif app.service.viewer_can_ask():  # no dialog, or it was dismissed without an answer
+        app.runner.permissions.request_in_viewer(
+            path, caller_from_context(ctx), app.service.base,
+            config_file=config.config_file, can_save=config.follow_config_roots,
+        )
+    else:
+        app.runner.permissions.withdraw(path)  # the viewer is gone: don't point the user at it
+    return False
+
+
+FolderAccess = Annotated[bool, Resolve(folder_access)]
 
 
 def create_server(
@@ -54,7 +136,7 @@ def create_server(
     room_mgr = None
     service = ServiceClient(cfg)
 
-    mcp = MCPServer(
+    mcp = ParlensServer(
         "parlens",
         version=__version__,
         instructions=(
@@ -64,6 +146,8 @@ def create_server(
             "independent second opinions. All operations are restricted to allowed_roots."
         ),
     )
+
+    mcp.runner, mcp.service = runner, service
 
     def _wrap(fn: Any, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -77,6 +161,7 @@ def create_server(
     def ask_agy(
         prompt: str,
         folder: str,
+        access: FolderAccess,
         model: str | None = None,
         mode: str = cfg.default_mode,
         timeout_s: int = cfg.default_timeout_s,
@@ -122,6 +207,7 @@ def create_server(
     def ask_agy_start(
         prompt: str,
         folder: str,
+        access: FolderAccess,
         model: str | None = None,
         mode: str = cfg.default_mode,
         timeout_s: int = cfg.default_timeout_s,
@@ -190,7 +276,8 @@ def create_server(
 
     @mcp.tool()
     def agy_compact(
-        conversation_id: str, folder: str, caller_model: str | None = None, ctx: Context | None = None
+        conversation_id: str, folder: str, access: FolderAccess,
+        caller_model: str | None = None, ctx: Context | None = None,
     ) -> str:
         """Compact a long Antigravity conversation before continuing it (agy's own /compact).
 
@@ -216,6 +303,7 @@ def create_server(
     def analyze_files(
         folder: str,
         question: str,
+        access: FolderAccess,
         paths: list[str] | None = None,
         model: str | None = None,
         timeout_s: int | None = None,
@@ -262,6 +350,7 @@ def create_server(
     def adversarial_review(
         folder: str,
         focus: str,
+        access: FolderAccess,
         target: str | None = None,
         model: str | None = None,
         timeout_s: int | None = None,
@@ -305,6 +394,7 @@ def create_server(
     def deep_search(
         folder: str,
         query: str,
+        access: FolderAccess,
         model: str | None = None,
         timeout_s: int | None = None,
         caller_model: str | None = None,
@@ -438,7 +528,7 @@ def create_server(
     if cfg.enable_npm_tools:
 
         @mcp.tool()
-        def npm_run(folder: str, task: str) -> str:
+        def npm_run(folder: str, task: str, access: FolderAccess) -> str:
             """Run an allowlisted npm task inside an allowed project folder.
 
             task: 'install' | 'ci' | 'build' | 'test' | 'lint' (sync)

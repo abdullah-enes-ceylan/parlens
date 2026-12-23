@@ -8,9 +8,13 @@ import os
 import re
 import shutil
 import sys
+import threading
+import uuid
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+from .live import _replace_with_retry
 
 log = logging.getLogger("parlens.config")
 
@@ -131,6 +135,26 @@ def read_config_file(path: Path) -> dict[str, Any]:
     return data
 
 
+_config_write_lock = threading.Lock()
+
+
+def write_config_file(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _replace_with_retry(tmp, path)  # a running bridge never reads a half-written file
+
+
+def add_allowed_root(path: Path | None, folder: Path) -> None:
+    """Add a folder to allowed_roots in the config at `path` (None: the one Parlens finds)."""
+    path = path or find_config_file() or (default_config_home() / "config.json")
+    with _config_write_lock:  # two clicks at once must not lose one of the folders
+        data = read_config_file(path) if path.is_file() else {}
+        roots = [str(r) for r in data.get("allowed_roots") or []]
+        if not any(Path(r).expanduser().resolve() == folder for r in roots):
+            write_config_file(path, {**data, "allowed_roots": [*roots, str(folder)]})
+
+
 def _default_roots() -> list[Path]:
     """Without configured roots: only the folder Parlens was started in, and not even that
     when it is the home folder or above it (SSH keys, browser data, every project)."""
@@ -217,6 +241,9 @@ class BridgeConfig:
     config_file: Path | None = None
     # Set by load_config: allowed_roots come from the config file and follow its changes.
     follow_config_roots: bool = False
+    # The start folder when nothing was configured: stays allowed in this process when the
+    # first folder is saved and a config file appears.
+    _start_roots: list[Path] = field(default_factory=list, repr=False, compare=False)
     _roots_stamp: tuple[str, int, int] | None = field(default=None, repr=False, compare=False)
 
     def refresh_allowed_roots(self) -> list[Path]:
@@ -231,7 +258,8 @@ class BridgeConfig:
             st = path.stat()
             stamp = (str(path), st.st_mtime_ns, st.st_size)
             if stamp != self._roots_stamp:
-                self.allowed_roots = _resolve_roots(read_config_file(path))
+                roots = _resolve_roots(read_config_file(path))
+                self.allowed_roots = roots + [r for r in self._start_roots if r not in roots]
                 self.config_file, self._roots_stamp = path, stamp
         except (ConfigError, OSError) as e:
             log.warning("keeping the current allowed folders: %s", e)
@@ -356,4 +384,5 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         log_dir=log_dir,
         config_file=cfg_file,
         follow_config_roots=not env_roots,
+        _start_roots=[] if env_roots or raw.get("allowed_roots") else list(resolved_roots),
     )

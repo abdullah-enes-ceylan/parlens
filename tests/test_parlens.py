@@ -1115,6 +1115,286 @@ class TestCaller(unittest.TestCase):
         self.assertNotIn('<div class="card-head">', HTML_PAGE)
 
 
+class TestFolderPermission(unittest.TestCase):
+    """Asking the user for a folder that isn't allowed: in the client's own dialog, else in the viewer."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.ok, self.new = self.root / "ok", self.root / "new"
+        for d in (self.ok, self.new / "sub", self.root / "home"):
+            d.mkdir(parents=True)
+        agy = self.root / "agy.exe"
+        agy.write_text("stub", encoding="utf-8")
+        self.cfg_file = self.root / "config.json"
+        self.cfg_file.write_text(json.dumps({
+            "agy_path": str(agy), "allowed_roots": [str(self.ok)], "log_dir": str(self.root / "logs"),
+            "viewer_port": _free_port(),
+        }), encoding="utf-8")
+        patcher = mock.patch("pathlib.Path.home", return_value=self.root / "home")
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.cfg = load_config(self.cfg_file)
+        self._new_bridge()
+
+    def _new_bridge(self) -> None:
+        from parlens.server import create_server
+
+        self.mcp, self.runner, *_ = create_server(self.cfg)
+        self.addCleanup(self.runner.cleanup_all)
+        self.runner._exec_stream = lambda *a, **k: (0, json.dumps({"status": "SUCCESS", "response": "did it"}), "")
+
+    def tearDown(self) -> None:
+        self.tmp.cleanup()
+
+    def _call(self, folder: Path, answer=None, mode: str = "legacy", tool: str = "ask_agy") -> tuple[bool, str]:
+        """answer: what the user does in the client's dialog; None = a client without dialogs."""
+        import asyncio
+
+        from mcp import Client
+        from mcp_types import ElicitResult, Implementation
+
+        self.asked: list[str] = []
+
+        async def dialog(_ctx, params):
+            self.asked.append(params.message)
+            if answer in ("decline", "cancel"):
+                return ElicitResult(action=answer)
+            choices = params.requested_schema["properties"]["decision"]["enum"]
+            return ElicitResult(action="accept", content={"decision": choices[0 if answer == "allow" else 1]})
+
+        async def go():
+            args = {"folder": str(folder), **({"task": "dev"} if tool == "npm_run" else {"prompt": "p"})}
+            async with Client(
+                self.mcp, mode=mode, elicitation_callback=dialog if answer else None,
+                client_info=Implementation(name="codex-mcp-client", title="Codex", version="1"),
+            ) as c:
+                res = await c.call_tool(tool, args)
+                return res.is_error, res.content[0].text
+
+        return asyncio.run(go())
+
+    def _viewer(self):
+        from parlens.service import load_or_create_token
+
+        srv = start_viewer_in_background(
+            ViewerStore(self.cfg.log_dir), port=self.cfg.viewer_port, runner=self.runner,
+            token=load_or_create_token(self.cfg.log_dir),
+        )
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.base = f"http://127.0.0.1:{self.cfg.viewer_port}"
+        self.token = srv.token
+
+    def _pending(self) -> list[dict]:
+        with urllib.request.urlopen(self.base + "/api/permissions", timeout=5) as r:
+            return json.loads(r.read())["requests"]
+
+    def _decide(self, rid: str, decision: str, token: str | None = None) -> int:
+        req = urllib.request.Request(
+            f"{self.base}/api/permissions/{rid}", data=json.dumps({"decision": decision}).encode(), method="POST",
+            headers={"Content-Type": "application/json", "X-Parlens-Token": self.token if token is None else token},
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=5) as r:
+                return r.status
+        except urllib.error.HTTPError as e:
+            e.close()
+            return e.code
+
+    def _saved_roots(self) -> list[str]:
+        return json.loads(self.cfg_file.read_text(encoding="utf-8"))["allowed_roots"]
+
+    def test_allowed_in_the_clients_dialog_for_this_session_only(self) -> None:
+        for mode in ("legacy", "auto"):
+            with self.subTest(mode=mode):
+                self._new_bridge()
+                err, text = self._call(self.new, "allow", mode)
+                self.assertFalse(err, text)
+                self.assertIn("did it", text)
+                self.assertEqual(len(self.asked), 1)
+                self.assertIn("Codex", self.asked[0])
+                self.assertIn(str(self.new), self.asked[0])
+                self.assertFalse(self._call(self.new / "sub", "decline", mode)[0])  # inside it: not asked again
+                self.assertEqual(self.asked, [])
+                self.assertEqual(self._saved_roots(), [str(self.ok)])  # nothing permanent
+        self._new_bridge()
+        self.assertTrue(self._call(self.new)[0])  # a new session starts without it
+
+    def test_refused_means_refused(self) -> None:
+        for answer in ("decline", "no"):
+            for mode in ("legacy", "auto"):
+                with self.subTest(answer=answer, mode=mode):
+                    self._new_bridge()
+                    err, text = self._call(self.new, answer, mode)
+                    self.assertTrue(err)
+                    self.assertIn("declined", text)
+                    self.assertTrue(self._call(self.new, "allow", mode)[0])
+                    self.assertEqual(self.asked, [], "an agent can't keep asking after a no")
+        from parlens.config import add_allowed_root
+
+        add_allowed_root(self.cfg_file, self.new)  # the user's own command still wins
+        self.assertFalse(self._call(self.new)[0])
+
+    def test_allowed_folders_and_bad_paths_never_ask(self) -> None:
+        self.assertFalse(self._call(self.ok, "decline")[0])
+        self.assertEqual(self.asked, [])
+        self.assertTrue(self._call(self.root / "missing", "allow")[0])
+        self.assertEqual(self.asked, [])
+
+    def test_the_home_folder_can_not_be_allowed_with_a_click(self) -> None:
+        self._viewer()
+        for broad in (self.root / "home", self.root, Path(self.root.anchor)):
+            err, text = self._call(broad, "allow")
+            self.assertTrue(err)
+            self.assertEqual(self.asked, [])
+            self.assertIn("parlens allow", text)
+        self.assertEqual(self._pending(), [])
+
+    def test_without_a_dialog_the_viewer_asks(self) -> None:
+        self._viewer()
+        for answer in (None, "cancel"):  # no dialog support, or the dialog was dismissed
+            err, text = self._call(self.new, answer)
+            self.assertTrue(err)
+            self.assertIn(self.base, text)
+        (req,) = self._pending()  # asked twice, shown once
+        self.assertEqual((req["folder"], req["caller"]["name"]), (str(self.new), "Codex"))
+        self.assertEqual(self._decide(req["id"], "session", token="wrong"), 403)
+        self.assertEqual(self._decide("../../x", "session"), 404)
+        self.assertEqual(self._decide(req["id"], "bogus"), 400)
+        self.assertTrue(self._call(self.new)[0])
+        self.assertEqual(self._decide(req["id"], "session"), 200)
+        self.assertEqual(self._pending(), [])
+        self.assertFalse(self._call(self.new)[0])
+        self.assertEqual(self._saved_roots(), [str(self.ok)])
+
+    def test_always_and_deny_in_the_viewer(self) -> None:
+        self._viewer()
+        self._call(self.new)
+        self.assertEqual(self._decide(self._pending()[0]["id"], "deny"), 200)
+        err, text = self._call(self.new)
+        self.assertTrue(err)
+        self.assertIn("declined", text)
+        self.assertEqual(self._pending(), [])
+        self._new_bridge()
+        self._call(self.new)
+        self.assertEqual(self._decide(self._pending()[0]["id"], "always"), 200)
+        self.assertEqual(self._saved_roots(), [str(self.ok), str(self.new)])
+        self._new_bridge()
+        self.assertFalse(self._call(self.new)[0])
+
+    def test_asking_again_does_not_lose_an_answer(self) -> None:
+        from parlens.permissions import answer_request, open_requests
+
+        perms, url = self.runner.permissions, "http://x"
+        perms.request_in_viewer(self.new, None, url)
+        (req,) = open_requests(self.cfg.log_dir)
+        answer_request(self.cfg.log_dir, req, "session")
+        perms.request_in_viewer(self.new, None, url)  # a parallel call that had not seen it yet
+        self.assertTrue(perms.is_allowed(self.new))
+
+    def test_a_no_covers_the_folders_inside_and_around_it(self) -> None:
+        secret = self.new / "sub"
+        self._call(secret, "decline")
+        for other in (secret, self.new):  # the folder above would open the refused one too
+            self.assertTrue(self._call(other, "allow")[0])
+            self.assertEqual(self.asked, [])
+        self._new_bridge()
+        self._call(self.new, "decline")
+        self.assertTrue(self._call(secret, "allow")[0])
+        self.assertEqual(self.asked, [])
+        self.runner.permissions.allow(self.new)  # a later no also takes back an earlier yes
+        self.runner.permissions.deny(self.new)
+        self.assertTrue(self._call(self.new)[0])
+
+    def test_the_answer_applies_to_the_folder_that_was_shown(self) -> None:
+        from parlens.server import FolderAnswer, folder_access
+        from mcp.server.elicitation import AcceptedElicitation
+
+        # The path moved elsewhere while the dialog was open (a link was redirected).
+        shown, moved = self.new, self.root / "home2"
+        moved.mkdir()
+        ctx = mock.Mock(mcp_server=self.mcp)
+        yes = AcceptedElicitation(data=FolderAnswer(decision="Allow for this session"))
+        folder_access(ctx, shown, yes)
+        self.assertEqual(self.runner.check_folder(str(shown)), shown)
+        with self.assertRaises(BridgeError):
+            self.runner.check_folder(str(moved))
+
+    def test_always_is_refused_when_the_folder_changed_meanwhile(self) -> None:
+        self._viewer()
+        self._call(self.new)
+        rid = self._pending()[0]["id"]
+        (self.new / "sub").rmdir()
+        self.new.rmdir()
+        self.assertEqual(self._decide(rid, "always"), 409)
+        self.assertEqual(self._saved_roots(), [str(self.ok)])
+
+    def test_always_is_not_offered_when_the_environment_sets_the_folders(self) -> None:
+        with mock.patch.dict("os.environ", {"PARLENS_ALLOWED_ROOTS": str(self.ok)}):
+            self.cfg = load_config(self.cfg_file)
+        self._new_bridge()
+        self._viewer()
+        self._call(self.new)
+        (req,) = self._pending()
+        self.assertFalse(req["can_save"])
+        self.assertEqual(self._decide(req["id"], "always"), 400)
+        self.assertEqual(self._decide(req["id"], "session"), 200)
+        self.assertFalse(self._call(self.new)[0])
+
+    def test_a_settled_request_leaves_the_viewer(self) -> None:
+        from parlens.config import add_allowed_root
+
+        self._viewer()
+        self._call(self.new)
+        add_allowed_root(self.cfg_file, self.new)  # `parlens allow` instead of a click
+        self.assertFalse(self._call(self.new)[0])
+        self.assertEqual(self._pending(), [])
+        other = self.root / "other"
+        other.mkdir()
+        self._call(other)
+        self.assertEqual(len(self._pending()), 1)
+        with mock.patch("parlens.service.ServiceClient.viewer_can_ask", return_value=False):
+            self.assertNotIn(self.base, self._call(other)[1])  # viewer gone: no dead link
+        self.assertEqual(self._pending(), [])
+
+    def test_the_start_folder_survives_the_first_always(self) -> None:
+        from parlens.config import add_allowed_root
+
+        env = {k: v for k, v in os.environ.items() if not k.startswith("PARLENS_")}
+        with mock.patch.dict("os.environ", env, clear=True), mock.patch("parlens.config._repo_root", return_value=None), \
+                mock.patch("pathlib.Path.cwd", return_value=self.ok):
+            cfg = load_config()
+            self.assertEqual(cfg.allowed_roots, [self.ok])
+            add_allowed_root(None, self.new)
+            self.assertEqual(cfg.refresh_allowed_roots(), [self.new, self.ok])
+
+    def test_misleading_names_are_never_asked_about(self) -> None:
+        from parlens.permissions import can_ask
+
+        self.assertTrue(can_ask(self.new))
+        for name in ("ok\nSafe folder", "a\u202eb", "a\u200bb"):
+            self.assertFalse(can_ask(self.root / name))
+
+    def test_nothing_is_requested_when_no_viewer_answers(self) -> None:
+        err, text = self._call(self.new)
+        self.assertTrue(err)
+        self.assertNotIn("viewer", text.lower().replace("viewer_port", ""))
+        self.assertIn("parlens allow", text)
+
+    def test_the_agent_can_not_answer_for_the_user(self) -> None:
+        import asyncio
+
+        from mcp import Client
+
+        async def go():
+            async with Client(self.mcp) as c:
+                return (await c.list_tools()).tools
+
+        for tool in asyncio.run(go()):
+            self.assertFalse({"access", "decision", "allow"} & set(tool.input_schema.get("properties", {})), tool.name)
+
+
 class TestViewerStoreAndHTTP(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

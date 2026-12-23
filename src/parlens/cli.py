@@ -17,15 +17,8 @@ from .config import (
     find_config_file,
     load_config,
     read_config_file,
+    write_config_file,
 )
-from .live import _replace_with_retry
-
-
-def _write_config(path: Path, data: dict[str, Any]) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_name(f".{path.name}.tmp")
-    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
-    _replace_with_retry(tmp, path)  # a running bridge never reads a half-written file
 
 
 def _cmd_allow(args: argparse.Namespace) -> int:
@@ -61,7 +54,7 @@ def _cmd_allow(args: argparse.Namespace) -> int:
         changed = True
     if changed:
         data["allowed_roots"] = roots
-        _write_config(path, data)
+        write_config_file(path, data)
 
     print(f"Allowed folders in {path}:")
     for r in roots:
@@ -122,7 +115,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         backup = target.with_name(target.name + ".bak")
         shutil.copyfile(target, backup)
         print(f"\nThe previous config was kept as: {backup}")
-    _write_config(target, cfg)
+    write_config_file(target, cfg)
     print(f"\nSaved config to: {target}")
 
     python_exe = sys.executable

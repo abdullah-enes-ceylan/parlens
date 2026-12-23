@@ -139,6 +139,13 @@ class ServiceClient:
             return None
         return data if status == 200 and isinstance(data, dict) else None
 
+    def viewer_can_ask(self) -> bool:
+        """A viewer that shows permission requests answers here and reads the same log_dir."""
+        h = self.health()
+        if not h or not h.get("permissions") or not h.get("log_dir"):
+            return False
+        return Path(h["log_dir"]).resolve() == Path(self.log_dir).resolve()
+
     def service_running(self) -> bool:
         h = self.health()
         return bool(h and h.get("service"))

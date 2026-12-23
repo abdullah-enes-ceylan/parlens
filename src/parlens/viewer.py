@@ -20,8 +20,9 @@ from typing import Any, Callable
 
 from . import __version__
 from .caller import caller_name
-from .config import IS_WINDOWS, ConfigError
+from .config import IS_WINDOWS, ConfigError, add_allowed_root
 from .live import LiveBoard
+from .permissions import DECISIONS, answer_request, find_request, open_requests, still_the_same
 
 log = logging.getLogger("parlens.viewer")
 
@@ -867,6 +868,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
   .kpi-val.err { color: var(--dot-err); }
 
+  /* Folder permission requests: above every tab, until answered */
+  .perm-bar { display: flex; flex-direction: column; gap: 8px; max-height: 45vh; overflow-y: auto; flex-shrink: 0; }
+  .perm-bar:not(:empty) { padding: 12px 24px; border-bottom: 1px solid var(--border); }
+  .perm {
+    flex-shrink: 0;
+    display: flex; align-items: center; gap: 10px 16px; flex-wrap: wrap; padding: 12px 16px;
+    background: var(--card); border: 1px solid var(--dot-warn); border-radius: var(--radius-xl);
+  }
+  .perm-text { flex: 1 1 320px; min-width: 0; font-size: 13px; }
+  .perm-text .role { vertical-align: middle; margin-right: 4px; }
+  .perm-text code { display: block; margin-top: 4px; overflow-wrap: anywhere; }
+  .perm-note { margin-top: 4px; font-size: 12px; color: var(--muted); }
+  .perm-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+
   /* Timeline Cards */
   .stream { display: flex; flex-direction: column; gap: 14px; }
   .empty {
@@ -1169,6 +1184,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </button>
     </header>
 
+    <div id="permissionBar" class="perm-bar" translate="no" role="alert"></div>
     <div class="content" id="contentScroll">
       <div class="container">
         <div id="streamSection">
@@ -1321,6 +1337,11 @@ const I18N = {
     noReply: "No response recorded — the process may have ended (e.g. bridge restarted).",
     totalAll: "all time",
     mcpClient: "MCP client",
+    permAsk: "wants to work in this folder:",
+    permNote: "This includes everything inside it, and changing files or running commands there if a tool does that. After you allow it, tell the agent to try again.",
+    permSession: "Allow for this session",
+    permAlways: "Always allow",
+    permDeny: "Deny",
     target: "Target",
     targetTip: "The Antigravity model asked to do this",
     agyError: "Antigravity · Error",
@@ -1401,6 +1422,11 @@ const I18N = {
     noReply: "Yanıt kaydı yok — süreç sonlanmış olabilir (örn. köprü yeniden başlatıldı).",
     totalAll: "tüm zamanlar",
     mcpClient: "MCP istemcisi",
+    permAsk: "bu klasörde çalışmak istiyor:",
+    permNote: "İçindeki her şey, araca göre dosya değiştirme ve komut çalıştırma da dahildir. İzin verdikten sonra ajana tekrar denemesini söyle.",
+    permSession: "Bu oturumda izin ver",
+    permAlways: "Her zaman izin ver",
+    permDeny: "Reddet",
     target: "Hedef",
     targetTip: "Bu işi yapması istenen Antigravity modeli",
     agyError: "Antigravity · Hata",
@@ -1484,6 +1510,7 @@ const els = {
   streamSection: document.getElementById("streamSection"),
   roomSection: document.getElementById("roomSection"),
   logsSection: document.getElementById("logsSection"),
+  permissionBar: document.getElementById("permissionBar"),
   roomSelect: document.getElementById("roomSelect"),
   newRoomToggleBtn: document.getElementById("newRoomToggleBtn"),
   newRoomForm: document.getElementById("newRoomForm"),
@@ -1654,6 +1681,7 @@ const CARD_ACTIONS = {
   "copy-id": btn => copyToClipboard(btn, btn.dataset.id),
   "collapse": btn => toggleCollapse(Number(btn.dataset.seq)),
   "cancel-job": btn => cancelJob(btn, btn.dataset.job),
+  "permission": btn => answerPermission(btn),
 };
 
 function copyMessage(btn, messages) {
@@ -2041,6 +2069,63 @@ async function pollLive() {
   } catch (_) {}
 }
 setInterval(pollLive, 3000);
+
+// Folder permission requests from any bridge. Drawn only when the set changes, so a click
+// never lands on a button that was just replaced.
+let permissionSig = "";
+let permissionDrawnAt = 0;
+async function pollPermissions() {
+  let requests;
+  try {
+    const r = await fetch("/api/permissions");
+    if (!r.ok) return;
+    requests = (await r.json()).requests || [];
+  } catch (_) { return; }
+  const sig = state.lang + requests.map(q => q.id).join(",");
+  if (sig === permissionSig) return;
+  permissionSig = sig;
+  permissionDrawnAt = Date.now();
+  document.title = (requests.length ? `(${requests.length}) ` : "") + "Parlens · Live Viewer";
+  els.permissionBar.innerHTML = requests.map(q => `
+    <div class="perm">
+      <div class="perm-text">
+        <span class="role from-${callerKind(q)}">${roleMark("caller", callerKind(q))}${escHtml(callerName(q))}</span>
+        ${escHtml(t("permAsk"))}
+        <code>${escHtml(q.folder)}</code>
+        <div class="perm-note">${escHtml(t("permNote"))}</div>
+      </div>
+      <div class="perm-actions">
+        <button class="btn sm primary" data-act="permission" data-id="${escHtml(q.id)}" data-decision="session">${escHtml(t("permSession"))}</button>
+        ${q.can_save ? `<button class="btn sm" data-act="permission" data-id="${escHtml(q.id)}" data-decision="always">${escHtml(t("permAlways"))}</button>` : ""}
+        <button class="btn sm destructive" data-act="permission" data-id="${escHtml(q.id)}" data-decision="deny">${escHtml(t("permDeny"))}</button>
+      </div>
+    </div>`).join("");
+}
+setInterval(pollPermissions, 2000);
+pollPermissions();
+
+async function answerPermission(btn) {
+  // A card just moved into this place: this click was meant for the one before it.
+  if (Date.now() - permissionDrawnAt < 500) return;
+  const box = btn.closest(".perm");
+  box.querySelectorAll("button").forEach(b => { b.disabled = true; });
+  try {
+    const r = await fetch(`/api/permissions/${encodeURIComponent(btn.dataset.id)}`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision: btn.dataset.decision }),
+    });
+    if (!r.ok && r.status !== 404) {
+      box.querySelector(".perm-note").textContent = (await r.json()).error || `HTTP ${r.status}`;
+      box.querySelectorAll("button").forEach(b => { b.disabled = false; });
+      return;
+    }
+  } catch (_) {
+    box.querySelectorAll("button").forEach(b => { b.disabled = false; });
+    return;
+  }
+  permissionSig = "";
+  pollPermissions();
+}
 
 async function pollJobs() {
   try {
@@ -2888,6 +2973,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 "log_dir": str(store.log_dir),
                 "service": bool(self.server.is_service),
                 "rooms": self.server.room_mgr is not None,
+                "permissions": self.server.runner is not None,
                 "pid": os.getpid(),
             })
             return
@@ -2989,6 +3075,9 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json({"error": str(e)}, status=404)
             return
+        if path == "/api/permissions":
+            self._send_json({"requests": open_requests(store.log_dir)})
+            return
         if path == "/api/npm-logs":
             self._send_json(store.list_npm_logs())
             return
@@ -3059,6 +3148,9 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_json({"error": str(e)}, status=400)
             return
+        if path.startswith("/api/permissions/"):
+            self._answer_permission(urllib.parse.unquote(path[len("/api/permissions/"):]))
+            return
         if path.startswith("/api/jobs/") and path.endswith("/cancel"):
             job_id = urllib.parse.unquote(path[len("/api/jobs/") : -len("/cancel")])
             ok = self.server.cancel_any_job(job_id)
@@ -3128,6 +3220,35 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             self._send_json({"ok": True, "room_id": room_id})
             return
         self._send_bytes(b"Not Found", "text/plain; charset=utf-8", status=404)
+
+    def _answer_permission(self, request_id: str) -> None:
+        """The user's answer to a bridge that wants to work in a new folder."""
+        log_dir = self.server.store.log_dir
+        request = find_request(log_dir, request_id)
+        if request is None:
+            self._send_json({"error": "This request is gone (answered, expired or withdrawn)."}, status=404)
+            return
+        decision = self._read_json_body().get("decision")
+        if decision not in DECISIONS:
+            self._send_json({"error": f"decision must be one of {', '.join(DECISIONS)}"}, status=400)
+            return
+        if decision == "always" and not request.get("can_save"):
+            self._send_json({"error": "PARLENS_ALLOWED_ROOTS sets the folders here; change it there."}, status=400)
+            return
+        if decision != "deny" and not still_the_same(request["folder"]):
+            self._send_json({"error": "This folder has changed or is gone since the question was asked."}, status=409)
+            return
+        try:
+            if decision == "always":
+                own = self.server.runner.config.config_file if self.server.runner else None
+                target = request.get("config_file")  # the asking bridge's config
+                add_allowed_root(Path(target) if target else own, Path(request["folder"]))
+            answer_request(log_dir, request, decision)
+        except (ConfigError, OSError) as e:
+            self._send_json({"error": str(e)}, status=500)
+            return
+        log.info("folder permission %s: %s", decision, request["folder"])
+        self._send_json({"ok": True})
 
     def _handle_sse(self, query: str = "") -> None:
         self.send_response(200)

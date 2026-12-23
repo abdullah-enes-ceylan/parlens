@@ -21,6 +21,7 @@ from typing import Any, Callable
 
 from .config import IS_WINDOWS, BridgeConfig, env
 from .live import HEARTBEAT_S, LiveBoard
+from .permissions import FolderPermissions
 
 log = logging.getLogger("parlens.runner")
 
@@ -45,6 +46,14 @@ JOB_RETENTION_S = 3600
 
 class BridgeError(Exception):
     """Domain error mapped to MCP ToolError by the server layer."""
+
+
+class FolderNotAllowed(BridgeError):
+    """A folder outside allowed_roots that the user hasn't allowed for this session either."""
+
+    def __init__(self, path: Path, message: str) -> None:
+        super().__init__(message)
+        self.path = path
 
 
 class QuotaError(BridgeError):
@@ -358,6 +367,7 @@ class AgyRunner:
         # Shared with other bridge processes: only one of them owns the viewer port.
         self.live_board = LiveBoard(config.log_dir / "live")
         self.live_instance = LiveBoard.new_instance_id()
+        self.permissions = FolderPermissions(config.log_dir, self.live_instance)
         self._live_dirty = False
         # Where agy keeps per-conversation transcripts (used to explain an empty reply).
         self.agy_brain_dir = Path.home() / ".gemini" / "antigravity-cli" / "brain"
@@ -466,14 +476,27 @@ class AgyRunner:
         if not path.is_dir():
             raise BridgeError(f"Not a directory: {path}")
         roots = self.config.refresh_allowed_roots()
-        if not any(path.is_relative_to(root) for root in roots):
-            allowed = ", ".join(str(r) for r in roots) or "none"
-            raise BridgeError(
-                f"Folder outside allowed_roots: {path}. Allowed: {allowed}\n"
-                "Only the user can decide to allow it. Ask them; if they agree, they run this in a "
-                f"terminal (it applies at once, no restart):\n{allow_command(path, self.config)}"
-            )
+        if any(path.is_relative_to(root) for root in roots):
+            self.permissions.withdraw(path)  # allowed another way while the question was open
+        elif not self.permissions.is_allowed(path):
+            raise FolderNotAllowed(path, self._not_allowed_text(path, roots))
         return path
+
+    def _not_allowed_text(self, path: Path, roots: list[Path]) -> str:
+        allowed = ", ".join(str(r) for r in roots) or "none"
+        command = f"in a terminal (it applies at once, no restart):\n{allow_command(path, self.config)}"
+        if self.permissions.is_denied(path):
+            return (
+                f"The user declined access to {path}. Do not ask again and do not work around it; "
+                f"continue without this folder. If they change their mind, they can run this {command}"
+            )
+        head = f"Folder outside allowed_roots: {path}. Allowed: {allowed}\nOnly the user can decide to allow it. "
+        if url := self.permissions.waiting_at(path):
+            return head + (
+                f"They are being asked in the Parlens viewer: {url} - tell them to answer there, "
+                f"then call this tool again. Or they run this {command}"
+            )
+        return head + f"Ask them; if they agree, they run this {command}"
 
     def is_model_blocked(self, model: str | None) -> bool:
         if not model:
@@ -1278,6 +1301,7 @@ class AgyRunner:
                 kill_process_tree(proc)
         self._executor.shutdown(wait=False, cancel_futures=True)
         self._publisher_stop.set()
+        self.permissions.close()
         try:
             self.live_board.withdraw(self.live_instance)
         except OSError:

@@ -64,7 +64,13 @@ parlens allow                               # show the list
 parlens allow --remove ~/Projects/new-app   # take it back
 ```
 
-Running Parlens servers pick the change up on their next call, without a restart. An agent that asks for another folder gets an error with the exact command for you to run; there is no tool that lets an agent allow folders itself.
+Running Parlens servers pick the change up on their next call, without a restart. When an agent asks for a folder that isn't allowed, Parlens asks you:
+
+1. in your MCP client's own dialog, if it supports MCP elicitation. This allows the folder for the current session only.
+2. otherwise at the top of the Parlens viewer: *Allow for this session*, *Always allow* (adds it to your config) or *Deny*. Then tell the agent to try again.
+3. with neither available, the agent gets the exact `parlens allow` command for you to run.
+
+After a "no" the same folder isn't asked about again for 10 minutes. The home folder, folders above it and whole drives can only be allowed with the command. No tool lets an agent allow a folder itself.
 
 ### 3. Verify Environment
 
