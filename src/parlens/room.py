@@ -320,8 +320,9 @@ class RoomManager:
         self._handoffs: dict[str, dict[str, list[tuple[int, str]]]] = {}
         # room_id -> agent -> the running turn: start time, last seq it covers, what it's on.
         self._running: dict[str, dict[str, dict[str, Any]]] = {}
-        # room_id -> cancel signal of the running Claude turn
-        self._claude_cancel: dict[str, threading.Event] = {}
+        # (room_id, agent) -> cancel signal of its current turn. Made when the turn is handed to
+        # the executor, so Stop also reaches a turn that is waiting or just starting.
+        self._turn_cancel: dict[tuple[str, str], threading.Event] = {}
         # room_id -> live progress of the running Claude turn (agy's comes from the runner)
         self._claude_live: dict[str, dict[str, Any]] = {}
         # room_id -> list of active agy job_ids
@@ -483,6 +484,19 @@ class RoomManager:
             },
         }
 
+    def _check_model(self, agent: str, model: str, ids: set[str] | None) -> None:
+        """Refuse a model that is malformed (it becomes a command-line argument), blocked or unknown."""
+        if agent == "claude":
+            if not CLAUDE_MODEL_RE.fullmatch(model):
+                raise BridgeError(f"Invalid Claude model: {model!r}")
+            return
+        if not MODEL_RE.fullmatch(model):
+            raise BridgeError(f"Invalid model id: {model!r}")
+        if self.runner.is_model_blocked(model):
+            raise BridgeError(f"Model is blocked by bridge policy: {model}")
+        if ids is not None and model not in ids:
+            raise BridgeError(f"Unknown Antigravity model: {model} (see agy models).")
+
     def update_agent_settings(
         self,
         room_id: str,
@@ -503,17 +517,10 @@ class RoomManager:
         model = model.strip() if isinstance(model, str) else None
         effort = (effort.strip().lower() or None) if isinstance(effort, str) else None
         ids = self.runner._available_model_ids() if agent == "agy" and (model or effort) else None
-        if agent == "agy" and model:
-            if not MODEL_RE.match(model):
-                raise BridgeError(f"Invalid model id: {model!r}")
-            if self.runner.is_model_blocked(model):
-                raise BridgeError(f"Model is blocked by bridge policy: {model}")
-            if ids is not None and model not in ids:
-                raise BridgeError(f"Unknown Antigravity model: {model} (see agy models).")
+        if model:
+            self._check_model(agent, model, ids)
         if agent == "agy" and effort and effort not in EFFORT_LEVELS:
             raise BridgeError(f"Invalid effort: {effort}. Allowed: {', '.join(EFFORT_LEVELS)}")
-        if agent == "claude" and model and not CLAUDE_MODEL_RE.match(model):
-            raise BridgeError(f"Invalid Claude model: {model!r}")
         if agent == "claude" and effort and effort not in CLAUDE_EFFORT_LEVELS:
             raise BridgeError(f"Invalid effort: {effort}. Allowed: {', '.join(CLAUDE_EFFORT_LEVELS)}")
 
@@ -534,7 +541,7 @@ class RoomManager:
             if agent == "agy" and new.get("model"):
                 # The level is part of agy model ids (gemini-helium-medium): keep them in step.
                 m = EFFORT_SUFFIX_RE.match(str(new["model"]))
-                if m and effort and not model and effort != m["level"]:
+                if m and effort and effort != m["level"]:  # an explicit effort wins over the id's level
                     target = f"{m['base']}-{effort}"
                     if ids is not None and target not in ids:
                         raise BridgeError(f"{m['base']} has no '{effort}' effort level.")
@@ -574,6 +581,10 @@ class RoomManager:
         cwd = self.runner.check_folder(folder)
         if mode is not None and mode not in ALLOWED_MODES:
             raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}")
+        if agy_model:
+            self._check_model("agy", agy_model, self.runner._available_model_ids())
+        if claude_model:
+            self._check_model("claude", claude_model, None)
         agy, note = self._default_agy_settings()
         claude = self._default_claude_settings()
         if agy_model:
@@ -701,9 +712,14 @@ class RoomManager:
 
     def _submit_turn(self, room_id: str, agent: str) -> None:
         self._note_running(room_id, agent)
+        with self._lock:
+            # Kept if Stop has already set it; it is removed when the turn ends.
+            self._turn_cancel.setdefault((room_id, agent), threading.Event())
         try:
             self._executor.submit(self._turn_fn(agent), room_id)
         except RuntimeError:  # executor shut down (bridge exiting)
+            with self._lock:
+                self._turn_cancel.pop((room_id, agent), None)
             self._set_busy(room_id, agent, False)
 
     def _note_running(self, room_id: str, agent: str) -> None:
@@ -785,6 +801,10 @@ class RoomManager:
             self._submit_turn(room_id, agent)
         if start_other:
             self._submit_turn(room_id, other)
+
+    def _cancel_signal(self, room_id: str, agent: str) -> threading.Event:
+        with self._lock:
+            return self._turn_cancel.setdefault((room_id, agent), threading.Event())
 
     def _set_busy(self, room_id: str, agent: str, value: bool) -> None:
         with self._lock:
@@ -950,7 +970,11 @@ class RoomManager:
         since = int(meta.get("agy_last_seq") or 0) if conv_id else 0
         started = time.monotonic()
 
+        cancel_ev = self._cancel_signal(room_id, "agy")
+
         def _attempt(conv: str | None, since_seq: int) -> tuple[str, int]:
+            if cancel_ev.is_set():
+                raise BridgeError("status=CANCELLED: stopped by the user before it started.")
             prompt, included_seq = self._build_room_context(
                 room_id, for_agent="Antigravity", own_sender="antigravity", since_seq=since_seq
             )
@@ -965,6 +989,8 @@ class RoomManager:
             )
             with self._lock:
                 self._agy_jobs.setdefault(room_id, []).append(job_id)
+            if cancel_ev.is_set():  # Stop came while the job was being started
+                self.runner.cancel_job(job_id)
             try:
                 # Wait for completion in 30s slices
                 while True:
@@ -1015,6 +1041,8 @@ class RoomManager:
                 "text": f"Antigravity error: {e}",
             })
         finally:
+            with self._lock:
+                self._turn_cancel.pop((room_id, "agy"), None)
             self._finish_turn(room_id, "agy")
 
     def _run_claude_cli_turn(self, room_id: str, meta: dict[str, Any] | None = None) -> None:
@@ -1030,9 +1058,7 @@ class RoomManager:
         session_id = meta.get("claude_session_id")
         since = int(meta.get("claude_last_seq") or 0) if session_id else 0
         started = time.monotonic()
-        cancel_ev = threading.Event()
-        with self._lock:
-            self._claude_cancel[room_id] = cancel_ev
+        cancel_ev = self._cancel_signal(room_id, "claude")
         streams: list[ClaudeStream] = []
 
         def _on_line(st: ClaudeStream, line: str) -> None:
@@ -1044,6 +1070,8 @@ class RoomManager:
 
         def _attempt(session: str | None, since_seq: int) -> tuple[ClaudeStream, int]:
             assert self.claude_path is not None
+            if cancel_ev.is_set():
+                raise BridgeError("status=CANCELLED: stopped by the user before it started.")
             prompt, included_seq = self._build_room_context(
                 room_id, for_agent="Claude", own_sender="claude", since_seq=since_seq
             )
@@ -1136,8 +1164,7 @@ class RoomManager:
         finally:
             with self._lock:
                 self._claude_live.pop(room_id, None)
-                if self._claude_cancel.get(room_id) is cancel_ev:
-                    self._claude_cancel.pop(room_id, None)
+                self._turn_cancel.pop((room_id, "claude"), None)
             self._finish_turn(room_id, "claude")
 
     def cancel_room(self, room_id: str) -> None:
@@ -1147,11 +1174,11 @@ class RoomManager:
             self._holds.pop(room_id, None)
             self._handoffs.pop(room_id, None)
             agy_ids = list(self._agy_jobs.pop(room_id, []))
-            claude_cancel = self._claude_cancel.get(room_id)
+            for agent in ROOM_AGENTS:
+                if self._busy.get(room_id, {}).get(agent):
+                    self._turn_cancel.setdefault((room_id, agent), threading.Event()).set()  # a running Claude turn kills its process within a second
         for jid in agy_ids:
             self.runner.cancel_job(jid)
-        if claude_cancel is not None:
-            claude_cancel.set()  # the turn kills its process within a second
 
     def live_snapshot(self, room_id: str) -> dict[str, Any]:
         """Live progress of the room's running turns, for the room view."""
@@ -1179,7 +1206,7 @@ class RoomManager:
 
     def cleanup_all(self) -> None:
         with self._lock:
-            room_ids = list(set(self._agy_jobs.keys()) | set(self._claude_cancel.keys()))
+            room_ids = list(set(self._agy_jobs) | {rid for rid, _agent in self._turn_cancel})
         for rid in room_ids:
             self.cancel_room(rid)
         self._executor.shutdown(wait=False, cancel_futures=True)

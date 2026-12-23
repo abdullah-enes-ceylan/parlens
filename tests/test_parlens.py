@@ -705,6 +705,25 @@ class TestConfigAndValidation(unittest.TestCase):
         runner.cleanup_all()
         return seen[0]
 
+    def test_a_long_jobs_result_waits_for_the_caller(self) -> None:
+        from parlens.runner import JOB_RETENTION_S
+
+        with mock.patch.object(self.runner, "ask_sync", side_effect=lambda **kw: "RESULT"):
+            first = self.runner.start_job("x", str(self.proj))
+            self.runner._jobs[first].future.result(timeout=5)
+            job = self.runner._jobs[first]
+            job.started_monotonic -= JOB_RETENTION_S + 60  # it ran for over an hour and just ended
+            self.runner.start_job("y", str(self.proj))
+            self.assertEqual(self.runner.get_job_result(first, 1), ("DONE", "RESULT"))
+            shown = next(j for j in self.runner.list_jobs() if j["job_id"] == first)["elapsed_s"]
+            time.sleep(0.25)
+            again = next(j for j in self.runner.list_jobs() if j["job_id"] == first)["elapsed_s"]
+            self.assertEqual(shown, again, "a finished job's duration must not keep growing")
+            job.finished_monotonic -= JOB_RETENTION_S + 60  # nobody asked for an hour: now it may go
+            self.runner.start_job("z", str(self.proj))
+            with self.assertRaises(BridgeError):
+                self.runner.get_job_result(first, 1)
+
     def test_leading_slash_prompt_is_neutralized_by_default(self) -> None:
         cmd = self._capture_agy_cmd(self.cfg, "  /model gemini-pro")
         sent = cmd[cmd.index("--print") + 1]
@@ -1887,6 +1906,68 @@ class TestRoomAgentSettings(unittest.TestCase):
         self.assertEqual(fams["gemini-4-neon"]["levels"], ["low", "high"])
         self.assertEqual(fams["gemini-pro-orchestrator-neon"]["levels"], [])
         self.assertTrue(fams["gemini-pro-orchestrator-argon"]["blocked"])
+
+    def test_create_room_checks_models_like_the_settings_do(self) -> None:
+        for kw in (
+            {"agy_model": "gemini-pro-orchestrator-argon"},  # blocked by policy
+            {"agy_model": "no-such-model"},
+            {"agy_model": "--mode"},
+            {"claude_model": "--dangerously-skip-permissions"},
+        ):
+            with self.subTest(**kw), self.assertRaises(BridgeError):
+                self.rm.create_room("r", str(self.root), **kw)
+        self.assertEqual(self.rm.list_rooms(), [])
+        room = self.rm.create_room("r", str(self.root), agy_model="gemini-4-neon-low", claude_model="opus")
+        self.assertEqual((room["agents"]["agy"]["model"], room["agents"]["agy"]["effort"]), ("gemini-4-neon-low", "low"))
+        self.assertEqual(room["agents"]["claude"]["model"], "opus")
+
+    def test_model_and_effort_changed_together(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        new = self.rm.update_agent_settings(rid, "agy", model="gemini-4-neon-high", effort="low")["settings"]
+        self.assertEqual((new["model"], new["effort"]), ("gemini-4-neon-low", "low"))
+        with self.assertRaises(BridgeError):  # neon has no medium in this list
+            self.rm.update_agent_settings(rid, "agy", model="gemini-4-neon-high", effort="medium")
+
+    def test_stop_reaches_a_turn_that_is_just_starting(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        self.rm.claude_path = "claude"
+        cancelled: list[str] = []
+
+        def start_job(**kw):
+            self.rm.cancel_room(rid)  # Stop lands after agy started, before the room knew its job id
+            return "job1"
+
+        def result(job_id, wait_s=30):
+            if job_id in cancelled:
+                raise BridgeError("status=CANCELLED")
+            return "DONE", "<<< Antigravity response:\nshould not appear"
+
+        with mock.patch.object(self.runner, "start_job", side_effect=start_job), \
+                mock.patch.object(self.runner, "cancel_job", side_effect=lambda j: cancelled.append(j) or True), \
+                mock.patch.object(self.runner, "get_job_result", side_effect=result):
+            self.rm.post_user_message(rid, "go", target="agy")
+            _wait_for(lambda: not self.rm.get_room(rid)["busy"]["agy"])
+        self.assertEqual(cancelled, ["job1"])
+        self.assertNotIn("antigravity", [m["sender"] for m in self.rm.get_messages(rid)])
+
+        # Still waiting for a free worker: neither agent may start at all after Stop.
+        waiting: list = []
+        with mock.patch.object(self.rm._executor, "submit", side_effect=lambda fn, *a: waiting.append((fn, a))), \
+                mock.patch.object(self.runner, "start_job") as agy, mock.patch("parlens.room.exec_stream") as claude:
+            self.rm.post_user_message(rid, "go", target="both")
+            self.rm.cancel_room(rid)
+            for fn, args in waiting:
+                fn(*args)
+            agy.assert_not_called()
+            claude.assert_not_called()
+            self.assertEqual(self.rm.get_room(rid)["busy"], {"agy": False, "claude": False})
+            # The next message runs normally.
+            waiting.clear()
+            agy.side_effect = BridgeError("reached agy")
+            self.rm.post_user_message(rid, "again", target="agy")
+            for fn, args in waiting:
+                fn(*args)
+            agy.assert_called_once()
 
     def test_new_room_uses_config_defaults(self) -> None:
         room = self.rm.create_room("r", str(self.root))

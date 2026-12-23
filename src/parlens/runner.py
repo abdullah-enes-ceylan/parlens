@@ -41,6 +41,7 @@ MAX_RESULT_WAIT_S = 45
 # (gemini-4-carbon-high, claude-opus-5-5-low), so effort is applied by swapping that suffix.
 EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
 EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<level>none|low|medium|high|xhigh|max)$")
+# A finished job's result can be fetched for this long, counted from its end.
 JOB_RETENTION_S = 3600
 
 
@@ -285,6 +286,7 @@ class JobRecord:
     prompt_preview: str
     started_monotonic: float
     started_wall: float
+    finished_monotonic: float | None = None
     future: Future[str] | None = None
     proc: subprocess.Popen[str] | None = None
     cancelled: bool = False
@@ -1126,7 +1128,8 @@ class AgyRunner:
             expired = [
                 jid
                 for jid, job in self._jobs.items()
-                if job.future and job.future.done() and (now - job.started_monotonic) > JOB_RETENTION_S
+                if job.future and job.finished_monotonic is not None
+                and (now - job.finished_monotonic) > JOB_RETENTION_S
             ]
             for jid in expired:
                 self._jobs.pop(jid, None)
@@ -1187,7 +1190,11 @@ class AgyRunner:
                 job.status = "CANCELLED" if job.cancelled else "ERROR"
                 raise
 
+        def _finished(_future: Future[str]) -> None:
+            job.finished_monotonic = time.monotonic()
+
         job.future = self._executor.submit(_worker)
+        job.future.add_done_callback(_finished)  # also runs for a job cancelled before it started
         with self._jobs_lock:
             self._jobs[job_id] = job
         log.info("started async job=%s folder=%s mode=%s", job_id, cwd, eff_mode)
@@ -1246,7 +1253,7 @@ class AgyRunner:
                 "folder": job.folder,
                 "model": job.model or "default",
                 "mode": job.mode,
-                "elapsed_s": round(now - job.started_monotonic, 1),
+                "elapsed_s": round((job.finished_monotonic or now) - job.started_monotonic, 1),
                 "preview": job.prompt_preview,
                 "tool": job.tool,
             })
