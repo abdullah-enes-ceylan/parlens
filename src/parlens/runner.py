@@ -41,6 +41,12 @@ MAX_RESULT_WAIT_S = 45
 # (gemini-4-carbon-high, claude-opus-5-5-low), so effort is applied by swapping that suffix.
 EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
 EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<level>none|low|medium|high|xhigh|max)$")
+# agy cuts a message at 200,000 bytes, its own plan-mode text (~12 KB) included, and drops the
+# end without an error. That is usually where the request is, so longer prompts are refused.
+MAX_PROMPT_BYTES = 180_000
+# `--mode plan` only tells the model to plan first, and agy drops it when it continues a
+# conversation. This rule is enforced by agy itself, for every file-writing tool.
+PLAN_MODE_SETTINGS = json.dumps({"permissions": {"deny": ["write_file(*)"]}})
 # A finished job's result can be fetched for this long, counted from its end.
 JOB_RETENTION_S = 3600
 
@@ -87,7 +93,7 @@ def exec_stream(
     Shared by agy calls and room Claude turns. Every output line is a life signal. The
     process is stopped only when it stays silent for `idle_s` seconds (WatchdogError), when
     an explicit hard `timeout_s` is exceeded, or when `cancel` is set ("status=CANCELLED").
-    `stdin_text` is written after the readers are running (no pipe deadlock), then closed.
+    `stdin_text` is written unchanged (UTF-8) while the output is read, then stdin is closed.
     Returns (returncode, stdout, stderr).
     """
     import queue
@@ -126,12 +132,18 @@ def exec_stream(
     for stream, tag in ((proc.stdout, "out"), (proc.stderr, "err")):
         threading.Thread(target=_pump, args=(stream, tag), daemon=True, name=f"{label}-{tag}").start()
 
-    if stdin_text is not None and proc.stdin is not None:
+    def _feed(stdin: Any, data: bytes) -> None:
         try:
-            proc.stdin.write(stdin_text)
-            proc.stdin.close()
+            stdin.buffer.write(data)  # bytes: text mode would turn \n into \r\n on Windows
+            stdin.close()
         except (OSError, ValueError):
             pass  # the process exited early; its output says why
+
+    if stdin_text is not None:
+        # In a thread, so a process that never reads can't block the watchdog or Stop.
+        threading.Thread(
+            target=_feed, args=(proc.stdin, stdin_text.encode("utf-8", "replace")), daemon=True, name=f"{label}-in"
+        ).start()
 
     out_parts: list[str] = []
     err_parts: list[str] = []
@@ -361,6 +373,7 @@ class AgyRunner:
         self._cooldowns_lock = threading.Lock()
         self._models_cache: tuple[float, str] | None = None
         self._models_cache_ttl_s = 300.0
+        self._agy_help: str | None = None  # `agy --help`, read once
         # turn_id -> live progress of a running agy call (for the viewer)
         self._live: dict[str, dict[str, Any]] = {}
         # turn_id -> the MCP client behind a running call (see caller.py)
@@ -515,6 +528,12 @@ class AgyRunner:
     ) -> Path:
         if not prompt or not prompt.strip():
             raise BridgeError("Prompt cannot be empty.")
+        size = len(prompt.encode("utf-8", "replace"))
+        if size > MAX_PROMPT_BYTES:
+            raise BridgeError(
+                f"Prompt too long: {size:,} bytes, the limit is {MAX_PROMPT_BYTES:,}. agy would silently cut off "
+                "its end. Put the long part in a file inside the folder and ask agy to read that file."
+            )
         cwd = self.check_folder(folder)
         if mode not in ALLOWED_MODES:
             raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}")
@@ -705,6 +724,7 @@ class AgyRunner:
         job: JobRecord | None = None,
         idle_s: int | None = None,
         on_line: Callable[[str], None] | None = None,
+        stdin_text: str | None = None,
     ) -> tuple[int, str, str]:
         """Run agy through exec_stream(); a job's cancel kills the process it registered."""
 
@@ -720,7 +740,7 @@ class AgyRunner:
         try:
             result = exec_stream(
                 cmd, cwd, label="agy", idle_s=idle_s, timeout_s=timeout_s,
-                on_line=on_line, on_start=_register,
+                on_line=on_line, on_start=_register, stdin_text=stdin_text,
             )
         finally:
             if job is not None:
@@ -892,7 +912,21 @@ class AgyRunner:
             cmd += ["--effort", effort_flag]
         if conversation_id:
             cmd += ["--conversation", conversation_id]
-        cmd += ["--print", prompt if raw_command else self._literal_prompt(prompt)]
+        sent = prompt if raw_command else self._literal_prompt(prompt)
+        stdin_text: str | None = None
+        if self._agy_is_current():
+            if mode == "plan":
+                cmd += ["--settings", PLAN_MODE_SETTINGS]
+            # Through stdin: a command line is limited to ~32K characters on Windows and
+            # visible to every user in the process list on Linux and macOS.
+            stdin_text = sent
+        elif mode == "plan" and conversation_id and not raw_command:
+            raise BridgeError(
+                "This version of agy can edit files when it continues a conversation, even in plan mode. "
+                "Update it with `agy update`, or start a new conversation."
+            )
+        else:
+            cmd += ["--print", sent]
 
         log.info(
             "%s folder=%s mode=%s model=%s conv=%s timeout=%s watchdog=%ss",
@@ -914,6 +948,7 @@ class AgyRunner:
                 job=job,
                 idle_s=self.config.watchdog_idle_s or None,
                 on_line=_on_line,
+                stdin_text=stdin_text,
             )
         except BridgeError as e:
             elapsed = time.monotonic() - started
@@ -1080,6 +1115,18 @@ class AgyRunner:
 
     # Prepended to prompts that start with "/" so agy treats them as text for the model.
     SLASH_GUARD_PREFIX = "Request (literal text, not a command):\n"
+
+    def _agy_is_current(self) -> bool:
+        """Whether agy has `--settings` (plan mode's write ban); such versions also read stdin."""
+        if self._agy_help is None:
+            try:
+                rc, out, err = self._exec_process([str(self.config.agy_path), "--help"], Path.home(), 15)
+            except BridgeError:
+                return True  # can't tell: use the safe way; if agy is broken, the call itself says so
+            if rc != 0 and not (out or err):
+                return True
+            self._agy_help = out + err
+        return "--settings" in self._agy_help
 
     def _literal_prompt(self, prompt: str) -> str:
         """Stop a prompt that starts with "/" from running as an agy slash command.

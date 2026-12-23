@@ -27,7 +27,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 | 4 | Kaybolan iş sonucu ve oda hataları | Küçük | Bitti (24 Aralık) |
 | 5 | Üç işletim sisteminde otomatik test | Küçük | Bitti (24 Aralık) |
 | — | **2.0.1 sürümü** | | Karar 2 |
-| 6 | agy'ye uzun istem | Orta | Bekliyor |
+| 6 | agy'ye uzun istem | Orta | Bitti (24 Aralık) |
 | 7 | Log dosyasının bozulması | Orta | Bekliyor |
 | 8 | Süreçler ve Linux/macOS | Orta | Bekliyor |
 | 9 | Kurulum deneyimi ve belgeler | Küçük | Bekliyor |
@@ -126,6 +126,10 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 - **[D]** Windows'ta komut satırı sınırı (yaklaşık 32 bin karakter) aşılınca süreç başlatılamıyor; agy'ye istem bu yolla gidiyor (`runner.py` 838). Odadaki ilk agy turu bu sınıra ulaşabilir.
 - **[K]** Linux/macOS'ta istemin tamamı süreç listesinde görünür.
 - **[?]** `-` ile başlayan istem seçenek sanılabilir.
+- **[D]** _(24 Aralık'ta denerken bulundu)_ agy, sürdürülen sohbette plan modunu uygulamıyor: `conversation_id` ile ya da odada ikinci turda dosya yazabiliyordu (5 denemede 5). 2.0.1'de de var.
+- **[D]** _(24 Aralık'ta denerken bulundu)_ agy 200.000 bayttan uzun mesajın sonunu hata vermeden kesiyor.
+
+**Sonuç:** İstem düz metin olarak stdin'den gidiyor (`--input-format stream-json` gerekmedi). Plan modunda `--settings` ile `write_file(*)` yasak. 180.000 bayttan uzun istem açık bir mesajla reddediliyor. Bu seçenekleri tanımayan eski agy'de `--print` kullanılıyor, plan modunda sohbet sürdürülmüyor.
 
 **Yapılacak:** Önce agy'nin `--input-format stream-json` seçeneğini Helium ile dene: istem stdin'den gidiyor mu, plan modu korunuyor mu, sohbet devam ediyor mu, `/compact` ve `/` koruması çalışıyor mu? Çalışırsa geç. Çalışmazsa uzun istem için açık hata mesajı ver, başka yolu konuşalım.
 
@@ -157,6 +161,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 - **[K]** Oda açıkken 1,5 saniyede bir bütün mesajlar yeniden indiriliyor; yalnızca yeniler alınmalı.
 - **[K]** Akışta her değişiklikte bütün kartlar yeniden çiziliyor, seçili metin kayboluyor.
 - **[K]** Satır içi koddaki `*` işaretleri kalın/italik sanılıyor.
+- **[K]** Odada 2500 karakterden uzun mesajın gerisi ajanlara gitmiyor; en azından cevaplanan mesaj tam gitmeli.
 - Klavyeyle gezinme ve ekran okuyucu etiketleri.
 
 ---

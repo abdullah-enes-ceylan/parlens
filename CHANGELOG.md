@@ -1,5 +1,13 @@
 # Changelog
 
+## 2.0.2
+
+### Fixed
+
+- Security: **`plan` mode is now really read-only.** agy drops plan mode when it continues a conversation, so a follow-up (`conversation_id`) or the second turn in a room could edit files. Parlens now also gives agy a rule that forbids writing files in `plan` mode. To let agy edit, use `accept-edits`.
+- Prompts longer than about 32,000 characters failed on Windows. Prompts now go to agy through stdin, which also keeps them out of the process list on Linux and macOS.
+- A prompt over 180,000 bytes is refused with a clear message. agy cuts such a message without an error, and its end (often the actual request) was lost.
+
 ## 2.0.1
 
 ### Changed: please read before updating

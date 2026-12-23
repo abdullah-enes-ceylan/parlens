@@ -72,8 +72,9 @@ class TestEffortAndCompact(unittest.TestCase):
         runner = AgyRunner(cfg or self.cfg, on_event=events.append)
         seen: list[list[str]] = []
 
-        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None, **kw):
             seen.append(list(cmd))
+            self.sent = kw.get("stdin_text")
             out = lines or [json.dumps({"status": "SUCCESS", "response": "ok", "usage": {}}) + "\n"]
             for line in out:
                 on_line(line)
@@ -145,7 +146,7 @@ class TestEffortAndCompact(unittest.TestCase):
                                                            "response": "Summary...", "usage": {}}}) + "\n"
         seen, out, _ = self._run(prompt="/compact", conversation_id=conv, tool_name="agy_compact", raw_command=True,
                                  lines=[step("user_input"), step("system_message"), step("checkpoint"), result])
-        self.assertEqual(self._flag(seen[0], "--print"), "/compact")  # not neutralized by the slash guard
+        self.assertEqual(self.sent, "/compact")  # not neutralized by the slash guard
         self.assertEqual(self._flag(seen[0], "--conversation"), conv)
         self.assertNotIn("Warning", out)
         # Without a checkpoint step the caller is warned.
@@ -153,8 +154,8 @@ class TestEffortAndCompact(unittest.TestCase):
         self.assertIn("did not report a context checkpoint", out)
 
     def test_user_prompts_still_cannot_run_compact(self) -> None:
-        seen, _, _ = self._run(prompt="/compact")
-        self.assertNotEqual(self._flag(seen[0], "--print"), "/compact")
+        self._run(prompt="/compact")
+        self.assertFalse(self.sent.startswith("/"))
 
 
 def claude_events(text="ok", session="s1", model=None, usage=None, subtype="success", is_error=False, extra=()):
@@ -251,7 +252,7 @@ class TestMultiProcessLive(unittest.TestCase):
         viewer_runner = self._runner()  # the process that owns the viewer port
         _, base = self._viewer(viewer_runner)
 
-        def slow_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+        def slow_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None, **kw):
             on_line(json.dumps({"event": "step_update", "step_update": {
                 "step_index": 1, "state": "ACTIVE", "step_type": "tool", "tool_name": "read_file",
                 "tool_info": {"parameters": {"Path": "main.py"}}}}) + "\n")
@@ -291,7 +292,7 @@ class TestMultiProcessLive(unittest.TestCase):
         _, base = self._viewer(runner)
         release = threading.Event()
 
-        def slow_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+        def slow_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None, **kw):
             release.wait(5)
             return 0, json.dumps({"status": "SUCCESS", "response": "ok"}), ""
 
@@ -354,7 +355,7 @@ class TestEmptyReply(unittest.TestCase):
         self.tmp.cleanup()
 
     def _ask(self, lines: list[str]) -> str:
-        def fake(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+        def fake(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None, **kw):
             for line in lines:
                 on_line(line)
             return 0, "".join(lines), ""
@@ -511,6 +512,13 @@ class TestWatchdog(unittest.TestCase):
         rc, out, _ = exec_stream(self._py(code), self.root, label="claude", stdin_text="x" * 100_000, idle_s=30)
         self.assertEqual((rc, out.strip()), (0, "got 100000"))  # big prompt, no pipe deadlock
 
+        text = "a\nb\r\n\u011f\U0001f349"  # sent as is: no \n -> \r\n on Windows
+        code = "import sys; print(ascii(sys.stdin.buffer.read().decode('utf-8')))"
+        self.assertEqual(exec_stream(self._py(code), self.root, label="agy", stdin_text=text)[1].strip(), ascii(text))
+
+        with self.assertRaises(WatchdogError):  # a process that never reads must not block the watchdog
+            exec_stream(self._py("import time; time.sleep(20)"), self.root, label="agy", stdin_text="x" * 500_000, idle_s=1)
+
         cancel = threading.Event()
         threading.Timer(0.5, cancel.set).start()
         started = time.monotonic()
@@ -544,7 +552,7 @@ class TestWatchdog(unittest.TestCase):
         runner = AgyRunner(self.cfg, on_event=events.append)
         live_snapshots: list[list[dict]] = []
 
-        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None, **kw):
             self.assertEqual(cmd[cmd.index("--output-format") + 1], "stream-json")
             self.assertEqual(cmd[cmd.index("--print-timeout") + 1], "0s")  # no total limit
             self.assertIsNone(timeout_s)
@@ -572,7 +580,7 @@ class TestWatchdog(unittest.TestCase):
         events: list[dict] = []
         runner = AgyRunner(self.cfg, on_event=events.append)
 
-        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None, **kw):
             for line in _stream_lines("Partial findings so far")[:5]:  # stops mid-response
                 on_line(line)
             raise WatchdogError("Watchdog: agy produced no output for 1200s")
@@ -595,7 +603,7 @@ class TestWatchdog(unittest.TestCase):
         runner = AgyRunner(cfg)
         seen: dict = {}
 
-        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None, **kw):
             seen.update(print_timeout=cmd[cmd.index("--print-timeout") + 1], timeout_s=timeout_s, idle_s=idle_s)
             return 0, json.dumps({"status": "SUCCESS", "response": "ok"}), ""
 
@@ -693,16 +701,20 @@ class TestConfigAndValidation(unittest.TestCase):
         self.assertTrue(runner._is_cooling_down("primary-model"))
         runner.cleanup_all()
 
-    def _capture_agy_cmd(self, cfg: BridgeConfig, prompt: str) -> list[str]:
+    def _capture_agy_cmd(self, cfg: BridgeConfig, prompt: str, mode: str = "plan", help_text=None, **ask) -> list[str]:
+        """The command agy would get; the prompt it would read is in self.sent."""
         runner = AgyRunner(cfg)
+        if help_text is not None:
+            runner._agy_help = help_text
         seen: list[list[str]] = []
 
         def fake_exec(cmd, cwd, timeout_s, job=None, **kw):
             seen.append(list(cmd))
+            self.sent = kw.get("stdin_text")
             return 0, json.dumps({"status": "SUCCESS", "response": "ok", "usage": {}}), ""
 
         with mock.patch.object(runner, "_exec_stream", side_effect=fake_exec):
-            runner.ask_sync(prompt, str(self.proj), mode="plan")
+            runner.ask_sync(prompt, str(self.proj), mode=mode, **ask)
         runner.cleanup_all()
         return seen[0]
 
@@ -727,7 +739,7 @@ class TestConfigAndValidation(unittest.TestCase):
 
     def test_leading_slash_prompt_is_neutralized_by_default(self) -> None:
         cmd = self._capture_agy_cmd(self.cfg, "  /model gemini-pro")
-        sent = cmd[cmd.index("--print") + 1]
+        sent = self.sent
         self.assertFalse(sent.lstrip().startswith("/"))  # agy won't run it as a command
         self.assertTrue(sent.endswith("  /model gemini-pro"))  # original text preserved
         # --disable-slash-commands must NOT be used: agy then ignores --mode plan.
@@ -735,15 +747,53 @@ class TestConfigAndValidation(unittest.TestCase):
         self.assertEqual(cmd[cmd.index("--mode") + 1], "plan")
 
     def test_normal_prompt_is_unchanged(self) -> None:
-        cmd = self._capture_agy_cmd(self.cfg, "Review src/a.py (see /tmp/x)")
-        self.assertEqual(cmd[cmd.index("--print") + 1], "Review src/a.py (see /tmp/x)")
+        self._capture_agy_cmd(self.cfg, "Review src/a.py (see /tmp/x)")
+        self.assertEqual(self.sent, "Review src/a.py (see /tmp/x)")
+
+    def test_the_prompt_goes_through_stdin(self) -> None:
+        # On the command line it was limited to ~32K characters on Windows, visible to every
+        # user in the process list on Linux, and "-x ..." could be read as an option.
+        prompt = "--help " + "uzun metin " * 10_000
+        cmd = self._capture_agy_cmd(self.cfg, prompt)
+        self.assertEqual(self.sent, prompt)
+        self.assertNotIn("--print", cmd)
+        self.assertLess(len(" ".join(cmd)), 2000)
+
+    def test_a_prompt_agy_would_cut_is_refused(self) -> None:
+        from parlens.runner import MAX_PROMPT_BYTES
+
+        self._capture_agy_cmd(self.cfg, "x" * MAX_PROMPT_BYTES)
+        for call in (self.runner.ask_sync, self.runner.start_job):
+            with self.assertRaises(BridgeError) as ctx:  # counted in bytes, as agy does
+                call("\u011f" * (MAX_PROMPT_BYTES // 2 + 1), str(self.proj))
+            self.assertIn("file", str(ctx.exception))
+
+    def test_plan_mode_forbids_writing_files(self) -> None:
+        conv = "12345678-1234-1234-1234-123456789abc"
+        # agy itself drops plan mode when it continues a conversation, so the ban is explicit.
+        for ask in ({}, {"conversation_id": conv}):
+            cmd = self._capture_agy_cmd(self.cfg, "hi", **ask)
+            self.assertEqual(json.loads(cmd[cmd.index("--settings") + 1]), {"permissions": {"deny": ["write_file(*)"]}})
+        for mode in ("accept-edits", "auto"):
+            self.assertNotIn("--settings", self._capture_agy_cmd(self.cfg, "hi", mode=mode, conversation_id=conv))
+
+    def test_an_older_agy_still_works_but_never_drops_plan_mode(self) -> None:
+        conv, old = "12345678-1234-1234-1234-123456789abc", "  --print  Run a single prompt"
+        cmd = self._capture_agy_cmd(self.cfg, "hi", help_text=old)
+        self.assertEqual(cmd[-2:], ["--print", "hi"])
+        self.assertIsNone(self.sent)
+        self.assertNotIn("--settings", cmd)
+        self._capture_agy_cmd(self.cfg, "hi", help_text=old, mode="accept-edits", conversation_id=conv)
+        with self.assertRaises(BridgeError) as ctx:
+            self._capture_agy_cmd(self.cfg, "hi", help_text=old, conversation_id=conv)
+        self.assertIn("agy update", str(ctx.exception))
 
     def test_slash_commands_can_be_allowed_explicitly(self) -> None:
         import dataclasses
 
         cfg = dataclasses.replace(self.cfg, allow_agy_slash_commands=True)
-        cmd = self._capture_agy_cmd(cfg, "/help")
-        self.assertEqual(cmd[cmd.index("--print") + 1], "/help")
+        self._capture_agy_cmd(cfg, "/help")
+        self.assertEqual(self.sent, "/help")
 
     def test_prompt_mentioning_quota_does_not_trigger_fallback(self) -> None:
         runner = AgyRunner(self.cfg)
@@ -1034,7 +1084,7 @@ class TestCaller(unittest.TestCase):
         self.addCleanup(runner.cleanup_all)
         info = Implementation(name=client[0], title=client[1], version="1.2") if client else None
 
-        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None):
+        def fake_stream(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None, **kw):
             return 0, json.dumps({"status": "SUCCESS", "response": "ok", "conversation_id": None}), ""
 
         async def go():
