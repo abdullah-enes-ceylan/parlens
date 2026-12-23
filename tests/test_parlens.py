@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -2277,6 +2278,37 @@ class TestRoomAgentSettings(unittest.TestCase):
         self.assertEqual((room["agents"]["agy"]["model"], room["agents"]["agy"]["effort"]), ("gemini-4-neon-low", "low"))
         self.assertEqual(room["agents"]["claude"]["model"], "opus")
 
+    def test_long_messages_reach_the_agents_in_full(self) -> None:
+        from parlens.runner import MAX_PROMPT_BYTES
+
+        def ctx(agent: str = "claude", since: int = 0) -> str:
+            name = {"claude": "Claude", "antigravity": "Antigravity"}[agent]
+            return self.rm._build_room_context(rid, for_agent=name, own_sender=agent, since_seq=since)[0]
+
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        add = lambda sender, text: self.rm._append_message(rid, {"sender": sender, "text": text})["_seq"]
+        add("antigravity", "OLD " + "a" * 9000 + " OLD-END")
+        asked = add("user", "log: " + "x" * 30_000 + " MY QUESTION")
+        self.assertIn("MY QUESTION", ctx())
+        self.assertNotIn("OLD-END", ctx())  # older history stays short on a first turn
+        add("antigravity", "review: " + "r" * 20_000 + " REVIEW-END")
+        self.assertIn("REVIEW-END", ctx())
+        self.assertIn("REVIEW-END", ctx(since=asked))
+        for i in range(8):  # never more than agy accepts; the newest message wins
+            add("user", f"{i}: " + "\u011f" * 40_000 + f" END-{i}")
+        self.assertIn("END-7", ctx("antigravity"))
+        self.assertLess(len(ctx("antigravity").encode("utf-8")), MAX_PROMPT_BYTES)
+        self.assertIn("END-7", ctx("antigravity", since=asked))
+        self.assertLess(len(ctx("antigravity", since=asked).encode("utf-8")), MAX_PROMPT_BYTES)
+
+    def test_a_message_no_agent_could_read_is_refused(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        for post in (lambda t: self.rm.post_user_message(rid, t, target="none"), lambda t: self.rm.post_agent_message_from_mcp(rid, t)):
+            with self.assertRaises(BridgeError) as err:
+                post("\u011f" * 60_001)
+            self.assertIn("file", str(err.exception))
+        self.assertEqual(self.rm.get_messages(rid), [])
+
     def test_model_and_effort_changed_together(self) -> None:
         rid = self.rm.create_room("r", str(self.root))["room_id"]
         new = self.rm.update_agent_settings(rid, "agy", model="gemini-4-neon-high", effort="low")["settings"]
@@ -2955,6 +2987,31 @@ class TestService(unittest.TestCase):
                 urllib.request.urlopen(base + bad, timeout=5)
             self.assertEqual(ctx.exception.code, 404)
             ctx.exception.close()
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_page_script_parses_and_markdown_keeps_code_as_it_is(self) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        script = HTML_PAGE[HTML_PAGE.index("<script"):HTML_PAGE.rindex("</script>")].split(">", 1)[1]
+        (self.root / "page.js").write_text(script, encoding="utf-8")
+        check = subprocess.run(["node", "--check", str(self.root / "page.js")], capture_output=True, text=True, encoding="utf-8")
+        self.assertEqual(check.returncode, 0, check.stderr)
+
+        start = script.index("function escHtml(")
+        cases = {
+            "`a*b*c` and `**x**`": "<p><code>a*b*c</code> and <code>**x**</code></p>",
+            "2 * 3 * 4 = 24": "<p>2 * 3 * 4 = 24</p>",
+            "**bold** and *it*": "<p><strong>bold</strong> and <em>it</em></p>",
+            "**`k*`** x*y*z": "<p><strong><code>k*</code></strong> x*y*z</p>",
+            "`<b>` \x01" + "0\x01": "<p><code>&lt;b&gt;</code> 0</p>",
+        }
+        run = (
+            "const t = k => k;\n" + script[start:script.index("// Show `parts`", start)]
+            + f"\nconsole.log(JSON.stringify({json.dumps(list(cases))}.map(renderMarkdown)));"
+        )
+        (self.root / "md.js").write_text(run, encoding="utf-8")
+        out = subprocess.run(["node", str(self.root / "md.js")], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        self.assertEqual([h.replace(' translate="no"', "") for h in json.loads(out)], list(cases.values()))
 
     def test_message_text_never_reaches_an_inline_event_handler(self) -> None:
         from parlens.viewer import HTML_PAGE

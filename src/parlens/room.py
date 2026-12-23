@@ -38,6 +38,9 @@ MENTION_ALL_RE = re.compile(r"@(all|herkes|both|ikisi)\b", re.I)
 
 # Error notices are included in agent context, but only this many characters of them.
 SYSTEM_NOTE_CHARS = 300
+HISTORY_CHARS = 2500  # per message, for older history an agent gets on its first turn
+MAX_MESSAGE_BYTES = 120_000  # one posted message
+CONTEXT_BYTES = 150_000  # all messages in one prompt; agy takes 180,000 bytes in total
 
 
 # Room mode -> `claude --permission-mode`. Without it a Claude turn ignored the room's mode,
@@ -853,10 +856,26 @@ class RoomManager:
                 "",
                 "Recent room transcript:",
             ]
-        for m in msgs:
-            limit_chars = SYSTEM_NOTE_CHARS if m.get("sender") == "system" else 2500
-            text = truncate(str(m.get("text") or ""), limit_chars)
-            lines.append(f"[{speaker_label(m)}]: {text}")
+        # What the agent has to answer goes in full: everything new to it or, on its first
+        # turn, everything from the user's last message on. Newest first, so that if it is too
+        # much in total, the oldest messages are the ones shortened.
+        asked = 0 if since_seq > 0 else max(
+            (m["_seq"] for m in msgs if m.get("sender") == "user"), default=last_seq
+        )
+        left = CONTEXT_BYTES
+        shown: list[str] = []
+        for m in reversed(msgs):
+            text = str(m.get("text") or "")
+            if m.get("sender") == "system":
+                text = truncate(text, SYSTEM_NOTE_CHARS)
+            elif m["_seq"] < asked:
+                text = truncate(text, HISTORY_CHARS)
+            raw = text.encode("utf-8", "replace")
+            if len(raw) > left:
+                text = raw[:left].decode("utf-8", "ignore") + "\n...[truncated]"
+            left = max(0, left - len(raw))
+            shown.append(f"[{speaker_label(m)}]: {text}")
+        lines.extend(reversed(shown))
         lines.extend(self._coordination_notes(room_id, own_sender, all_msgs, last_seq))
         return "\n".join(lines), last_seq
 
@@ -893,14 +912,24 @@ class RoomManager:
             )
         return [""] + notes if notes else []
 
+    @staticmethod
+    def _check_message(text: str) -> None:
+        if not text or not text.strip():
+            raise BridgeError("Message cannot be empty.")
+        size = len(text.encode("utf-8", "replace"))
+        if size > MAX_MESSAGE_BYTES:
+            raise BridgeError(
+                f"Message too long: {size:,} bytes, the limit is {MAX_MESSAGE_BYTES:,}. "
+                "Put the long part in a file in the room's folder and mention the file."
+            )
+
     def post_user_message(
         self,
         room_id: str,
         text: str,
         target: str | None = None,
     ) -> dict[str, Any]:
-        if not text or not text.strip():
-            raise BridgeError("Message cannot be empty.")
+        self._check_message(text)
         meta = self.get_room(room_id)  # raises for an unknown room
         targets = resolve_targets(text, explicit_target=target)
         rec = self._append_message(room_id, {
@@ -944,8 +973,7 @@ class RoomManager:
         kind: str | None = None,
     ) -> dict[str, Any]:
         """`sender="guest"` is an MCP client other than Claude (e.g. Codex), shown by `name`."""
-        if not text or not text.strip():
-            raise BridgeError("Message cannot be empty.")
+        self._check_message(text)
         self.get_room(room_id)  # raises for an unknown room
         guest: dict[str, Any] = {}
         if sender == "guest":

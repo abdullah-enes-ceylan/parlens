@@ -7,6 +7,7 @@
 - `parlens init` also prints the setup for Codex (with a longer tool timeout: Codex stops a tool after 60 seconds by default) and Cursor.
 - `parlens doctor` checks that agy really works and is signed in, whether the `claude` CLI is there, and whether the running service has the same version and log folder.
 - Parlens has its own logo in the viewer and the browser tab.
+- The viewer works on narrow screens (the menu slides in) and with the keyboard alone, and its controls have labels for screen readers.
 
 ### Fixed
 
@@ -17,6 +18,10 @@
 - Linux and macOS: stopping agy or Claude also stops child processes whose parent has already exited.
 - npm tools: projects with the same folder name no longer share a log file, a task that times out is stopped with its child processes, and the same task can't run twice at once in a project.
 - `parlens service start --open` on a Linux server without a desktop prints the address and the SSH command instead of starting a text browser.
+- Rooms: agents got only the first 2,500 characters of each message, so a question after a long pasted log never reached them. New messages now go in full; only older history on an agent's first turn is shortened.
+- Rooms: a message that could not be sent was lost; it is now put back into the text box with the reason.
+- The viewer no longer drops your text selection when something new arrives, and downloads only new room messages.
+- `*` inside inline code and in `2 * 3 * 4` no longer turns into italics.
 - The service's own log no longer shows up in the viewer's npm Logs tab.
 - `parlens service start` shows the reason when the service crashes before it can open its log.
 

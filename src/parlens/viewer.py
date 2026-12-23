@@ -748,6 +748,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .nav-btn:hover { background: var(--hover); color: var(--text); }
   .nav-btn.active { background: var(--muted-bg); color: var(--text); }
+  .nav-backdrop { display: none; }
+  .conv-item:focus-visible, .badge.clickable:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
   .nav-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
   .nav-btn svg { width: 15px; height: 15px; opacity: 0.85; flex-shrink: 0; }
 
@@ -1106,16 +1108,39 @@ HTML_PAGE = r"""<!DOCTYPE html>
   @keyframes spin { to { transform: rotate(360deg); } }
 
   @media (max-width: 900px) {
-    .sidebar { display: none; }
+    /* The sidebar slides over the page; the menu button opens it. */
+    .sidebar, .sidebar.collapsed {
+      position: fixed; inset: 0 auto 0 0; z-index: 60; width: min(300px, 86vw) !important; max-width: none;
+      opacity: 1; pointer-events: auto; border-right: 1px solid var(--border);
+      transform: translateX(-100%); visibility: hidden; transition: transform 0.18s ease, visibility 0s 0.18s;
+    }
+    .shell.nav-open .sidebar { transform: none; visibility: visible; transition: transform 0.18s ease; box-shadow: 0 0 40px rgba(0, 0, 0, 0.45); }
+    .shell.nav-open .nav-backdrop { display: block; position: fixed; inset: 0; z-index: 55; background: rgba(0, 0, 0, 0.45); }
+    .resizer { display: none; }
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .search { width: 150px; }
     .card, .card.msg-caller, .card.msg-agy, .card.msg-bridge { max-width: 100%; min-width: 0; width: 100%; }
+    .room-form { grid-template-columns: minmax(0, 1fr); }
+  }
+  @media (max-width: 600px) {
+    .topbar { padding: 0 10px; gap: 6px; }
+    .topbar .btn span:not(.pill-count), .topbar .kbd { display: none; }
+    .search { width: 100%; padding-right: 8px; }
+    .input-wrap { flex: 1 1 110px; min-width: 0; }
+    .topbar .spacer { display: none; }
+    .crumb { flex: 1 1 0; }
+    .content { padding: 14px 12px 32px; }
+    .kpi-grid { gap: 8px; }
+    .kpi { padding: 12px; }
+    .room-bar .select, .log-bar .select { min-width: 0 !important; flex: 1 1 100%; }
+    .composer-top { flex-wrap: wrap; }
+    .room-settings .rs-hint { margin-left: 0; }
   }
 </style>
 </head>
 <body>
-<div class="shell">
-  <aside class="sidebar" translate="no">
+<div class="shell" id="shell">
+  <aside class="sidebar" translate="no" id="sidebar">
     <div class="sidebar-head">
       <div class="brand">
         <span class="brand-mark"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" d="M12 3.4a7.9 7.9 0 1 1-3.5 15l-4.7 1.8 1.7-4.6A7.9 7.9 0 0 1 12 3.4z"/><circle cx="12" cy="11.3" r="2.8" fill="currentColor"/></svg></span>
@@ -1157,11 +1182,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </div>
     </div>
   </aside>
+  <div id="navBackdrop" class="nav-backdrop"></div>
   <div id="sidebarResizer" class="resizer" title="Drag to resize / Double-click to reset"></div>
 
   <main class="main">
     <header class="topbar" translate="no">
-      <button id="toggleSidebarBtn" class="btn icon ghost" title="Toggle sidebar">
+      <button id="toggleSidebarBtn" class="btn icon ghost" aria-controls="sidebar">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
       </button>
       <div class="crumb">
@@ -1174,18 +1200,18 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <span class="kbd">/</span>
       </div>
       <div class="popover-wrap">
-        <button id="filterBtn" class="btn">
+        <button id="filterBtn" class="btn" aria-expanded="false" aria-controls="filterPopover">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
           <span id="filterBtnLbl">Filter</span>
           <span id="filterCount" class="pill-count" style="display:none">0</span>
         </button>
         <div id="filterPopover" class="popover">
           <div class="field">
-            <label id="folderLbl">Folder</label>
+            <label id="folderLbl" for="folderFilter">Folder</label>
             <select id="folderFilter" class="select"></select>
           </div>
           <div class="field">
-            <label id="kindLbl">Event type</label>
+            <label id="kindLbl" for="kindFilter">Event type</label>
             <select id="kindFilter" class="select"></select>
           </div>
           <div style="display:flex;justify-content:flex-end">
@@ -1218,11 +1244,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
           <div id="newRoomForm" class="room-form">
             <div class="field">
-              <label id="roomNameLbl">Room name</label>
+              <label id="roomNameLbl" for="roomNameInput">Room name</label>
               <input id="roomNameInput" class="room-input" placeholder="e.g. PR Review">
             </div>
             <div class="field">
-              <label id="roomFolderLbl">Project folder</label>
+              <label id="roomFolderLbl" for="roomFolderInput">Project folder</label>
               <input id="roomFolderInput" class="room-input" placeholder="C:\path\to\project">
             </div>
             <button id="createRoomBtn" class="btn primary sm">Create</button>
@@ -1356,6 +1382,11 @@ const I18N = {
     permNote: "This includes everything inside it, and changing files or running commands there if a tool does that. After you allow it, tell the agent to try again.",
     permSession: "Allow for this session",
     permAlways: "Always allow",
+    menuTip: "Show or hide the menu",
+    langTip: "Language: English / Turkish",
+    themeTip: "Light or dark theme",
+    autoScrollTip: "Follow new messages",
+    roomNotSent: "The message was not sent; it is back in the text box.",
     permDeny: "Deny",
     target: "Target",
     targetTip: "The Antigravity model asked to do this",
@@ -1441,6 +1472,11 @@ const I18N = {
     permNote: "İçindeki her şey, araca göre dosya değiştirme ve komut çalıştırma da dahildir. İzin verdikten sonra ajana tekrar denemesini söyle.",
     permSession: "Bu oturumda izin ver",
     permAlways: "Her zaman izin ver",
+    menuTip: "Menüyü göster veya gizle",
+    langTip: "Dil: Türkçe / İngilizce",
+    themeTip: "Açık veya koyu tema",
+    autoScrollTip: "Yeni mesajları takip et",
+    roomNotSent: "Mesaj gönderilemedi, yazdığın metin kutuya geri kondu.",
     permDeny: "Reddet",
     target: "Hedef",
     targetTip: "Bu işi yapması istenen Antigravity modeli",
@@ -1519,6 +1555,8 @@ const els = {
   sidebar: document.querySelector(".sidebar"),
   sidebarResizer: document.getElementById("sidebarResizer"),
   toggleSidebarBtn: document.getElementById("toggleSidebarBtn"),
+  shell: document.getElementById("shell"),
+  navBackdrop: document.getElementById("navBackdrop"),
   kpiGrid: document.getElementById("kpiGrid"),
   stream: document.getElementById("stream"),
   contentScroll: document.getElementById("contentScroll"),
@@ -1555,6 +1593,13 @@ applyTheme();
 
 // Sidebar collapse & drag-resize (200px - 440px)
 const SIDEBAR_MIN = 200, SIDEBAR_MAX = 440, SIDEBAR_DEFAULT = 268;
+const NARROW = window.matchMedia("(max-width: 900px)");
+function setNavOpen(open) {  // the sidebar as a drawer, on narrow screens only
+  if (els.shell.classList.contains("nav-open") === open) return;
+  els.shell.classList.toggle("nav-open", open);
+  els.toggleSidebarBtn.setAttribute("aria-expanded", String(open));
+  (open ? els.tabStream : els.toggleSidebarBtn).focus();
+}
 function initSidebarControls() {
   const savedW = Number(localStorage.getItem("agy_sidebar_w"));
   if (savedW >= SIDEBAR_MIN && savedW <= SIDEBAR_MAX) {
@@ -1564,9 +1609,12 @@ function initSidebarControls() {
     els.sidebar.classList.add("collapsed");
   }
   els.toggleSidebarBtn.onclick = () => {
+    if (NARROW.matches) { setNavOpen(!els.shell.classList.contains("nav-open")); return; }
     const collapsed = els.sidebar.classList.toggle("collapsed");
     localStorage.setItem("agy_sidebar_collapsed", collapsed ? "1" : "0");
   };
+  els.navBackdrop.onclick = () => setNavOpen(false);
+  NARROW.addEventListener("change", () => setNavOpen(false));
   let dragging = false;
   els.sidebarResizer.addEventListener("mousedown", (e) => {
     e.preventDefault();
@@ -1604,17 +1652,19 @@ function escHtml(s) {
 
 function renderMarkdown(md) {
   const src = String(md ?? "");
-  const codeBlocks = [];
-  let text = src.replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
+  const codeBlocks = [], inline = [];
+  let text = src.replace(/[\u0000\u0001]/g, "").replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
     const idx = codeBlocks.length;
     codeBlocks.push({ lang: lang || "code", code: code.replace(/\n$/, "") });
     return `\u0000CODE${idx}\u0000`;
   });
 
   text = escHtml(text);
-  text = text.replace(/`([^`\n]+)`/g, '<code translate="no">$1</code>');
+  // Set inline code aside too, or * inside it would turn into bold or italics.
+  text = text.replace(/`([^`\n]+)`/g, (_, code) => `\u0001${inline.push(code) - 1}\u0001`);
   text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
-  text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
+  text = text.replace(/(^|[^*\w])\*(?!\s)([^*\n]*[^*\s])\*(?![*\w])/g, "$1<em>$2</em>");
+  text = text.replace(/\u0001(\d+)\u0001/g, (_, i) => `<code translate="no">${inline[Number(i)]}</code>`);
 
   const lines = text.split("\n");
   const out = [];
@@ -1659,6 +1709,34 @@ function renderMarkdown(md) {
   closeLists();
 
   return out.join("\n").replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => renderCode(codeBlocks[Number(idx)]));
+}
+
+// Show `parts` (one HTML string per element) in `box`, touching only the elements that
+// changed. Rebuilding everything would drop the user's text selection, focus and scroll.
+function patchList(box, parts) {
+  parts = parts.map(p => p.trim());
+  const old = box._parts && box.children.length === box._parts.length ? box._parts : null;
+  if (!old) {
+    box.innerHTML = parts.join("");
+    box._parts = parts;
+    return true;
+  }
+  let start = 0, oldEnd = old.length, newEnd = parts.length;
+  while (start < oldEnd && start < newEnd && old[start] === parts[start]) start++;
+  while (oldEnd > start && newEnd > start && old[oldEnd - 1] === parts[newEnd - 1]) { oldEnd--; newEnd--; }
+  if (start === oldEnd && start === newEnd) return false;
+  const next = box.children[oldEnd] || null;
+  for (const el of [...box.children].slice(start, oldEnd)) el.remove();
+  const tpl = document.createElement("template");
+  tpl.innerHTML = parts.slice(start, newEnd).join("");
+  box.insertBefore(tpl.content, next);
+  box._parts = parts;
+  return true;
+}
+
+function hasSelectionIn(box) {
+  const s = window.getSelection();
+  return Boolean(s && !s.isCollapsed && box.contains(s.anchorNode));
 }
 
 function copyToClipboard(btn, text) {
@@ -1788,6 +1866,15 @@ function updateLabels() {
   els.exportBtnLbl.textContent = t("exportMd");
   els.autoScrollBtn.textContent = state.autoScroll ? t("autoScrollOn") : t("autoScrollOff");
   els.langBtn.textContent = state.lang.toUpperCase();
+  for (const [el, key] of [
+    [els.toggleSidebarBtn, "menuTip"], [els.langBtn, "langTip"], [els.themeBtn, "themeTip"], [els.autoScrollBtn, "autoScrollTip"],
+  ]) { el.title = t(key); if (el !== els.autoScrollBtn) el.setAttribute("aria-label", t(key)); }
+  els.searchInput.setAttribute("aria-label", t("searchPh"));
+  els.roomInput.setAttribute("aria-label", t("roomInputPh"));
+  els.roomSelect.setAttribute("aria-label", t("tabRoom"));
+  els.npmLogSelect.setAttribute("aria-label", t("tabLogs"));
+  els.filterBtn.setAttribute("aria-label", t("filter"));
+  els.exportBtn.setAttribute("aria-label", t("exportMd"));
   els.refreshLogBtn.textContent = t("refresh");
   els.copyLogBtn.textContent = t("copy");
 
@@ -1871,7 +1958,7 @@ function shortConvId(key) {
 // Sidebar: lightweight summaries only (title, folder, message count, date).
 function renderSidebar() {
   els.sessionCount.textContent = String(state.convTotal);
-  let html = "";
+  const parts = [];
   let selectedLabel = "";
   for (const g of state.convs) {
     const sel = state.selectedConv === g.key ? "selected" : "";
@@ -1879,28 +1966,31 @@ function renderSidebar() {
     const shortId = shortConvId(g.key);
     if (sel) selectedLabel = `${folder} · ${shortId}`;
     const errBadge = g.errors ? ` <span class="badge err" style="height:16px;padding:0 5px">${g.errors}</span>` : "";
-    html += `
-      <div class="conv-item ${sel}" data-conv="${escHtml(g.key)}">
+    parts.push(`
+      <div class="conv-item ${sel}" data-conv="${escHtml(g.key)}" role="button" tabindex="0"${sel ? ' aria-current="true"' : ""}>
         <div class="conv-row">
           <span class="conv-name">${escHtml(folder)} · ${escHtml(shortId)}</span>
           <span class="conv-time">${g.count} · ${escHtml(fmtConvDate(g.last_ts))}${errBadge}</span>
         </div>
         <div class="conv-sub">${escHtml(g.preview || "-")}</div>
       </div>
-    `;
+    `);
   }
   if (state.convs.length < state.convTotal) {
-    html += `<div style="padding:8px"><button class="btn sm ghost" id="showMoreConvBtn" style="width:100%">${t("showMore")} (${state.convTotal - state.convs.length})</button></div>`;
+    parts.push(`<div style="padding:8px"><button class="btn sm ghost" id="showMoreConvBtn" style="width:100%">${t("showMore")} (${state.convTotal - state.convs.length})</button></div>`);
   }
   if (!selectedLabel && state.selectedConv) selectedLabel = shortConvId(state.selectedConv);
   if (state.tab === "stream") els.crumbText.textContent = selectedLabel || t("conversations");
-  els.convList.innerHTML = html;
+  const focused = els.convList.contains(document.activeElement) ? document.activeElement.dataset.conv : null;
+  patchList(els.convList, parts);
   els.convList.querySelectorAll(".conv-item").forEach(el => {
     el.onclick = () => {
       const isTop = state.convs.length && state.convs[0].key === el.dataset.conv;
       selectConversation(el.dataset.conv, Boolean(isTop));
       if (state.tab !== "stream") switchTab("stream");
+      setNavOpen(false);
     };
+    if (focused && el.dataset.conv === focused && document.activeElement !== el) el.focus();
   });
   const moreBtn = document.getElementById("showMoreConvBtn");
   if (moreBtn) moreBtn.onclick = () => { state.convLimit += 10; refreshConversations(); };
@@ -1913,7 +2003,7 @@ function render() {
 
   if (state.loadingConv && !state.events.length) {
     renderKPIs([]);
-    els.stream.innerHTML = `<div class="empty"><p>${t("loadingConv")}</p></div>`;
+    patchList(els.stream, [`<div class="empty"><p>${t("loadingConv")}</p></div>`]);
     return;
   }
 
@@ -1927,7 +2017,7 @@ function render() {
   renderKPIs(filtered);
 
   if (filtered.length === 0) {
-    els.stream.innerHTML = `<div class="empty"><h3>${t("emptyTitle")}</h3><p>${t("emptyBody")}</p></div>`;
+    patchList(els.stream, [`<div class="empty"><h3>${t("emptyTitle")}</h3><p>${t("emptyBody")}</p></div>`]);
     return;
   }
 
@@ -1960,7 +2050,7 @@ function render() {
     if (typeof ev.tokens === "number") badges.push(`<span class="badge">${ev.tokens.toLocaleString()} tok</span>`);
     if (typeof ev.steps === "number" && ev.steps > 0) badges.push(`<span class="badge">${ev.steps} ${t("stepsDone")}</span>`);
     if (ev.conversation_id) {
-      badges.push(`<span class="badge clickable" title="Copy conversation_id" data-act="copy-id" data-id="${escHtml(ev.conversation_id)}">${escHtml(ev.conversation_id.slice(0, 8))}</span>`);
+      badges.push(`<span class="badge clickable" title="Copy conversation_id" data-act="copy-id" role="button" tabindex="0" data-id="${escHtml(ev.conversation_id)}">${escHtml(ev.conversation_id.slice(0, 8))}</span>`);
     }
 
     const rawText = String(ev.text || "");
@@ -2015,9 +2105,9 @@ function render() {
     }
   }
 
-  els.stream.innerHTML = parts.join("\n");
+  const changed = patchList(els.stream, parts);
   updatePendingTimers();
-  if (state.autoScroll) els.contentScroll.scrollTop = els.contentScroll.scrollHeight;
+  if (changed && state.autoScroll && !hasSelectionIn(els.stream)) els.contentScroll.scrollTop = els.contentScroll.scrollHeight;
 }
 
 function fmtDur(sec) {
@@ -2190,6 +2280,9 @@ async function fetchSelectedNpmLog() {
 
 function switchTab(tab) {
   state.tab = tab;
+  for (const [btn, name] of [[els.tabStream, "stream"], [els.tabRoom, "room"], [els.tabLogs, "logs"]]) {
+    if (tab === name) btn.setAttribute("aria-current", "page"); else btn.removeAttribute("aria-current");
+  }
   els.tabStream.classList.toggle("active", tab === "stream");
   els.tabRoom.classList.toggle("active", tab === "room");
   els.tabLogs.classList.toggle("active", tab === "logs");
@@ -2385,12 +2478,20 @@ async function loadRooms() {
 }
 
 async function loadRoomMessages() {
-  if (!state.selectedRoom) return;
+  const room = state.selectedRoom;
+  if (!room) return;
   try {
-    const r = await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/messages`);
+    // Only what is new since the last poll; everything when another room was opened.
+    const known = state.roomMeta && state.roomMeta.room_id === room ? state.roomMessages : [];
+    const since = known.length ? known[known.length - 1]._seq : 0;
+    const r = await fetch(`/api/rooms/${encodeURIComponent(room)}/messages?since_seq=${since}`);
     if (!r.ok) return;
     const data = await r.json();
-    state.roomMessages = data.messages || [];
+    if (state.selectedRoom !== room) return;  // another room was opened meanwhile
+    const have = state.roomMeta && state.roomMeta.room_id === room ? state.roomMessages : [];
+    const last = have.length ? have[have.length - 1]._seq : 0;  // a parallel poll may have been faster
+    if (since > last) return;
+    state.roomMessages = have.concat((data.messages || []).filter(m => m._seq > last));
     state.roomBusy = (data.room && data.room.busy) || { agy: false, claude: false };
     state.roomMeta = data.room || null;
     renderRoomSettings();
@@ -2419,7 +2520,7 @@ function renderRoomFeed(forceScroll = false) {
   const wasNearBottom = feed.scrollHeight - feed.scrollTop - feed.clientHeight < 80;
   const prevScrollTop = feed.scrollTop;
   renderRoomFeedDom();
-  if (forceScroll || wasNearBottom) feed.scrollTop = feed.scrollHeight;
+  if (forceScroll || (wasNearBottom && !hasSelectionIn(feed))) feed.scrollTop = feed.scrollHeight;
   else feed.scrollTop = prevScrollTop;
 }
 
@@ -2428,7 +2529,7 @@ function renderRoomFeedDom() {
   els.roomStopBtn.style.display = anyBusy ? "inline-flex" : "none";
   if (!state.selectedRoom || (!state.roomMessages.length && !anyBusy)) {
     const msg = state.roomsAvailable === false ? t("roomServiceDown") : t("roomEmpty");
-    els.roomFeed.innerHTML = `<div class="empty"><h3>${t("tabRoom")}</h3><p>${escHtml(msg)}</p></div>`;
+    patchList(els.roomFeed, [`<div class="empty"><h3>${t("tabRoom")}</h3><p>${escHtml(msg)}</p></div>`]);
     return;
   }
   const parts = [];
@@ -2477,7 +2578,7 @@ function renderRoomFeedDom() {
   if (state.roomBusy.claude) {
     parts.push(`<article class="card pending msg-caller from-claude"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${t("claudeWorking")}</span></div>${liveLine("claude")}</article>`);
   }
-  els.roomFeed.innerHTML = parts.join("\n");
+  patchList(els.roomFeed, parts);
   updateRoomLive();
 }
 
@@ -2601,9 +2702,9 @@ function connectSSE() {
 }
 
 // Listeners
-els.tabStream.onclick = () => switchTab("stream");
-els.tabRoom.onclick = () => switchTab("room");
-els.tabLogs.onclick = () => switchTab("logs");
+for (const [btn, name] of [[els.tabStream, "stream"], [els.tabRoom, "room"], [els.tabLogs, "logs"]]) {
+  btn.onclick = () => { switchTab(name); setNavOpen(false); };
+}
 
 els.newRoomToggleBtn.onclick = () => els.newRoomForm.classList.toggle("open");
 els.roomSelect.onchange = async (e) => {
@@ -2641,11 +2742,20 @@ async function sendRoomMessage() {
   const text = els.roomInput.value.trim();
   if (!text || !state.selectedRoom) return;
   els.roomInput.value = "";
-  await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/messages`, {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ text, target: state.roomTarget }),
-  });
+  let error = "";
+  try {
+    const r = await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/messages`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ text, target: state.roomTarget }),
+    });
+    if (!r.ok) error = (await r.json().catch(() => ({}))).error || `HTTP ${r.status}`;
+  } catch (_) { error = t("reconnecting"); }
+  if (error) {  // not sent: give the text back instead of losing it
+    els.roomInput.value = els.roomInput.value ? `${text}\n${els.roomInput.value}` : text;
+    alert(`${t("roomNotSent")} ${error}`);
+    return;
+  }
   await loadRoomMessages();
   renderRoomFeed(true);
 }
@@ -2664,11 +2774,12 @@ els.roomStopBtn.onclick = async () => {
 
 els.filterBtn.onclick = (e) => {
   e.stopPropagation();
-  els.filterPopover.classList.toggle("open");
+  els.filterBtn.setAttribute("aria-expanded", String(els.filterPopover.classList.toggle("open")));
 };
 document.addEventListener("click", (e) => {
   if (!els.filterPopover.contains(e.target) && e.target !== els.filterBtn) {
     els.filterPopover.classList.remove("open");
+    els.filterBtn.setAttribute("aria-expanded", "false");
   }
 });
 
@@ -2723,8 +2834,13 @@ document.addEventListener("keydown", (e) => {
   if (e.key === "/" && tag !== "input" && tag !== "textarea") {
     e.preventDefault();
     els.searchInput.focus();
+  } else if ((e.key === "Enter" || e.key === " ") && document.activeElement?.getAttribute("role") === "button") {
+    e.preventDefault();  // conversations and badges act like buttons
+    document.activeElement.click();
   } else if (e.key === "Escape") {
+    setNavOpen(false);
     els.filterPopover.classList.remove("open");
+    els.filterBtn.setAttribute("aria-expanded", "false");
     if (document.activeElement === els.searchInput) {
       els.searchInput.value = "";
       state.search = "";
