@@ -585,6 +585,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <meta name="parlens-token" content="__PARLENS_TOKEN__">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Parlens · Live Viewer</title>
+<link rel="icon" type="image/svg+xml" href="/icons/parlens.svg">
 <link rel="preload" href="/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
 <style>
   /* Geist fonts ship with Parlens and are served by this viewer: no request leaves the machine. */
@@ -727,7 +728,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     width: 24px; height: 24px; border-radius: var(--radius-md);
     background: var(--primary); color: var(--primary-fg);
     display: inline-flex; align-items: center; justify-content: center;
-    font-size: 10.5px; font-weight: 700; letter-spacing: -0.02em;
   }
   .live-chip {
     display: inline-flex; align-items: center; gap: 6px;
@@ -1118,7 +1118,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <aside class="sidebar" translate="no">
     <div class="sidebar-head">
       <div class="brand">
-        <span class="brand-mark">AL</span>
+        <span class="brand-mark"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" d="M12 3.4a7.9 7.9 0 1 1-3.5 15l-4.7 1.8 1.7-4.6A7.9 7.9 0 0 1 12 3.4z"/><circle cx="12" cy="11.3" r="2.8" fill="currentColor"/></svg></span>
         <span>Parlens</span>
       </div>
       <div id="statusPill" class="live-chip offline">
@@ -2758,6 +2758,7 @@ _ASSETS = {
     "/icons/codex.svg": "image/svg+xml",
     "/icons/antigravity.svg": "image/svg+xml",
     "/icons/cursor.svg": "image/svg+xml",
+    "/icons/parlens.svg": "image/svg+xml",
 }
 _asset_cache: dict[str, bytes] = {}
 

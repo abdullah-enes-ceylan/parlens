@@ -210,7 +210,8 @@ class NpmManager:
         items: list[dict[str, Any]] = []
         if not self.config.log_dir.is_dir():
             return items
-        for p in sorted(self.config.log_dir.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True):
+        logs = (p for p in self.config.log_dir.glob("*.log") if p.name != "service.log")  # Parlens' own
+        for p in sorted(logs, key=lambda f: f.stat().st_mtime, reverse=True):
             try:
                 st = p.stat()
                 items.append({

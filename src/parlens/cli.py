@@ -12,6 +12,7 @@ from typing import Any
 
 from . import __version__
 from .config import (
+    BridgeConfig,
     ConfigError,
     default_config_home,
     env,
@@ -123,22 +124,89 @@ def _cmd_init(args: argparse.Namespace) -> int:
     write_config_file(target, cfg)
     print(f"\nSaved config to: {target}")
 
-    python_exe = sys.executable
-    entry: dict[str, Any] = {"command": python_exe, "args": ["-m", "parlens"]}
-    if not is_default:  # Parlens only finds the default path by itself
-        entry["env"] = {"PARLENS_CONFIG": str(target)}
-    snippet = {"mcpServers": {"parlens": entry}}
-    print("\nClaude Desktop / MCP client config snippet:")
-    print(json.dumps(snippet, indent=2))
-    print("\nClaude Code quick add:")
-    env_arg = "" if is_default else f'-e PARLENS_CONFIG="{target}" '
-    print(f'  claude mcp add -s user parlens {env_arg}-- "{python_exe}" -m parlens')
+    print("\nNow add Parlens to the app you use, then restart that app:")
+    # Parlens only finds the default path by itself
+    for title, text in client_setup(sys.executable, None if is_default else str(target)):
+        print(f"\n{title}\n\n{text}")
+    print("\nCheck the result with: parlens doctor")
     return 0
+
+
+def client_setup(python_exe: str, config: str | None) -> list[tuple[str, str]]:
+    """(where it goes, what to paste) for each MCP client."""
+    entry: dict[str, Any] = {"command": python_exe, "args": ["-m", "parlens"]}
+    if config:
+        entry["env"] = {"PARLENS_CONFIG": config}
+
+    def toml(value: Any) -> str:  # JSON strings and lists of strings are valid TOML
+        return json.dumps(value, ensure_ascii=False)
+
+    codex = [
+        "[mcp_servers.parlens]",
+        f"command = {toml(python_exe)}",
+        f"args = {toml(entry['args'])}",
+        "tool_timeout_sec = 3600  # Codex stops a tool after 60 seconds by default",
+    ]
+    if config:
+        codex.append(f"env = {{ PARLENS_CONFIG = {toml(config)} }}")
+    env_arg = f'-e PARLENS_CONFIG="{config}" ' if config else ""
+    return [
+        ("Claude Code (run this in a terminal):", f'claude mcp add -s user parlens {env_arg}-- "{python_exe}" -m parlens'),
+        ("Codex (add to ~/.codex/config.toml):", "\n".join(codex)),
+        (
+            "Claude Desktop (claude_desktop_config.json), Cursor (~/.cursor/mcp.json) and most other MCP clients:",
+            json.dumps({"mcpServers": {"parlens": entry}}, indent=2, ensure_ascii=False),
+        ),
+    ]
+
+
+def _check_agy(cfg: BridgeConfig) -> bool:
+    if not (cfg.agy_path and Path(cfg.agy_path).is_file()):
+        print("agy CLI       : MISSING (install Antigravity CLI or set agy_path in config.json)")
+        return False
+    from .runner import AgyRunner, BridgeError
+
+    runner = AgyRunner(cfg)
+    try:
+        # Needs a working, signed-in agy, but uses no quota.
+        if not runner.list_model_entries(refresh=True):
+            raise BridgeError(f"no models: {runner.list_models()}")
+        current = runner._agy_is_current()
+    except BridgeError as e:
+        print(f"agy CLI       : FOUND, BUT NOT WORKING ({cfg.agy_path})")
+        print("                Run `agy` in a terminal and check that you are signed in. It said:")
+        for line in str(e).strip().splitlines()[-3:]:
+            print(f"                {line}")
+        return False
+    finally:
+        runner.cleanup_all()
+    print(f"agy CLI       : OK ({cfg.agy_path})")
+    if not current:
+        print("                This version is old; update it with `agy update`.")
+    return True
+
+
+def _check_service(cfg: BridgeConfig) -> None:
+    from .service import ServiceClient
+
+    client = ServiceClient(cfg)
+    health = client.health()
+    if not health:
+        print("Parlens service: not running (only needed for rooms); start it with `parlens service start --open`")
+        return
+    if not health.get("service"):
+        print(f"Parlens service: not running; a bridge's fallback viewer answers at {client.base} (no rooms)")
+        return
+    print(f"Parlens service: RUNNING at {client.base} (rooms + live viewer)")
+    if health.get("version") != __version__:
+        print(f"                It still runs version {health.get('version')}; to update it: parlens service restart")
+    if health.get("log_dir") and Path(health["log_dir"]).resolve() != cfg.log_dir.resolve():
+        print(f"                It uses another log folder ({health['log_dir']}), so it doesn't show your calls.")
+        print("                Start it with the same PARLENS_CONFIG as your MCP client.")
 
 
 def _cmd_doctor(_args: argparse.Namespace) -> int:
     cfg = load_config()
-    ok = True
     print(f"parlens v{__version__} doctor")
     print("-" * 40)
     print(f"Python        : {sys.version.split()[0]} ({sys.executable})")
@@ -147,11 +215,11 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     if others_can_open(cfg.log_dir):
         print(f"                Other users of this computer can open it. To prevent that: chmod 700 {shlex.quote(str(cfg.log_dir))}")
 
-    if cfg.agy_path and Path(cfg.agy_path).is_file():
-        print(f"agy CLI       : OK ({cfg.agy_path})")
-    else:
-        print("agy CLI       : MISSING (install Antigravity CLI or set agy_path in config.json)")
-        ok = False
+    from .room import discover_claude_path
+
+    ok = _check_agy(cfg)
+    claude = discover_claude_path(cfg.claude_path)
+    print(f"Claude CLI    : {f'OK ({claude})' if claude else 'not found (optional: lets Claude answer in rooms by itself)'}")
 
     if cfg.allowed_roots:
         print(f"Allowed roots : OK ({len(cfg.allowed_roots)} directories)")
@@ -165,17 +233,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     npm_status = f"OK ({npm_path})" if npm_path else "not found"
     print(f"npm tools     : {'enabled' if cfg.enable_npm_tools else 'disabled'} ({npm_status})")
 
-    from .service import ServiceClient
-
-    client = ServiceClient(cfg)
-    health = client.health()
-    if health and health.get("service"):
-        print(f"Parlens service: RUNNING at {client.base} (rooms + live viewer)")
-    elif health:
-        print(f"Parlens service: not running; a bridge's fallback viewer answers at {client.base} (no rooms)")
-    else:
-        print(f"Parlens service: not running (configured for {client.base}); start it with `parlens service start --open` (or Parlens-Service.bat on Windows)")
-
+    _check_service(cfg)
     return 0 if ok else 1
 
 

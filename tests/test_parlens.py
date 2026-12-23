@@ -354,6 +354,12 @@ class TestProcesses(unittest.TestCase):
         time.sleep(max(0.0, 5 - (time.monotonic() - started)))
         self.assertFalse((Path(proj) / "survived").exists())
 
+    def test_the_services_own_log_is_not_listed_as_an_npm_log(self) -> None:
+        mgr = self._npm("print('ok')")
+        mgr.run(self._project("p"), "build")
+        (self.root / "logs" / "service.log").write_text("x", encoding="utf-8")
+        self.assertEqual([re.sub("-[0-9a-f]{6}-", "-", i["name"]) for i in mgr.list_logs()], ["p-build.log"])
+
     def test_the_same_npm_task_does_not_run_twice_at_once(self) -> None:
         mgr = self._npm("import time; time.sleep(1.5); print('done')")
         proj, results = self._project("p"), []
@@ -1274,6 +1280,57 @@ class TestConfigSafety(unittest.TestCase):
         with self.assertRaises(BridgeError):
             runner.check_folder(str(self.other))
 
+    def test_init_prints_a_setup_for_each_client(self) -> None:
+        import tomllib
+
+        from parlens.cli import client_setup
+
+        for python, config in (("/opt/venv/bin/python", None), ("C:\\Users\\Ö z\\python.exe", "C:\\it's\\config.json")):
+            texts = {title.split(" (")[0]: text for title, text in client_setup(python, config)}
+            with self.subTest(python=python):
+                self.assertEqual(set(texts), {"Claude Code", "Codex", "Claude Desktop"})
+                codex = tomllib.loads(texts["Codex"])["mcp_servers"]["parlens"]
+                self.assertGreater(codex.pop("tool_timeout_sec"), 600)  # Codex's default is 60 s
+                self.assertEqual(codex, json.loads(texts["Claude Desktop"])["mcpServers"]["parlens"])
+                self.assertEqual((codex["command"], codex.get("env")), (python, {"PARLENS_CONFIG": config} if config else None))
+        rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("[mcp_servers.parlens]", out)
+
+    def test_doctor_says_what_is_wrong(self) -> None:
+        fake = self.proj / "agy.exe"
+        fake.write_text("stub", encoding="utf-8")
+        self._cli("init", "--non-interactive", "--roots", str(self.proj))
+        good = "Fetching...\ngemini-helium-low\tGemini Helium (Low)\n"
+        run, health = "parlens.runner.AgyRunner._exec_process", "parlens.service.ServiceClient.health"
+        logs = str(load_config().log_dir)
+        with mock.patch.dict(os.environ, {"PARLENS_AGY_PATH": str(fake)}):
+            with mock.patch(run, return_value=(0, good + "--settings", "")), mock.patch(health, return_value=None):
+                rc, out = self._cli("doctor")
+                self.assertEqual(rc, 0, out)
+                self.assertIn("agy CLI       : OK", out)
+                self.assertNotIn("agy update", out)
+            with mock.patch(run, return_value=(0, good, "")), mock.patch(health, return_value=None):
+                self.assertIn("agy update", self._cli("doctor")[1])
+            for result in ((1, "", "please log in"), (0, "please log in", "")):
+                with mock.patch(run, return_value=result), mock.patch(health, return_value=None):
+                    rc, out = self._cli("doctor")
+                    self.assertEqual(rc, 1)
+                    self.assertIn("NOT WORKING", out)
+                    self.assertIn("please log in", out)
+            import parlens
+
+            running = {"service": True, "version": parlens.__version__, "log_dir": logs}
+            with mock.patch(run, return_value=(0, good + "--settings", "")):
+                with mock.patch(health, return_value=running):
+                    out = self._cli("doctor")[1]
+                    self.assertNotIn("restart", out)
+                    self.assertNotIn("another log folder", out)
+                with mock.patch(health, return_value={**running, "version": "1.0", "log_dir": str(self.proj)}):
+                    out = self._cli("doctor")[1]
+                    self.assertIn("parlens service restart", out)
+                    self.assertIn("another log folder", out)
+
     def test_init_saves_absolute_folders(self) -> None:
         os.chdir(self.proj.parent)
         rc, out = self._cli("init", "--non-interactive", "--roots", self.proj.name, "~")
@@ -1285,7 +1342,7 @@ class TestConfigSafety(unittest.TestCase):
         target = self.root / "mine.json"
         rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj), "-o", str(target))
         self.assertEqual(rc, 0, out)
-        snippet = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        snippet = json.loads(out[out.index("{\n"):out.rindex("}") + 1])
         self.assertEqual(snippet["mcpServers"]["parlens"]["env"], {"PARLENS_CONFIG": str(target)})
         self.assertIn("-e PARLENS_CONFIG=", out)
         rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj))
@@ -2885,7 +2942,7 @@ class TestService(unittest.TestCase):
 
         self._service("tok")
         base = f"http://127.0.0.1:{self.cfg.viewer_port}/icons/"
-        for name in ("claude", "codex", "antigravity", "cursor"):
+        for name in ("claude", "codex", "antigravity", "cursor", "parlens"):
             self.assertIn(f"/icons/{name}.svg", HTML_PAGE)
             with urllib.request.urlopen(f"{base}{name}.svg", timeout=5) as r:
                 self.assertEqual(r.headers["Content-Type"], "image/svg+xml")

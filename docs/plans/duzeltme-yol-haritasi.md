@@ -30,7 +30,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 | 6 | agy'ye uzun istem | Orta | Bitti (24 Aralık) |
 | 7 | Log dosyasının bozulması | Orta | Bitti (24 Aralık) |
 | 8 | Süreçler ve Linux/macOS | Orta | Bitti (24 Aralık) |
-| 9 | Kurulum deneyimi ve belgeler | Küçük | Bekliyor |
+| 9 | Kurulum deneyimi ve belgeler | Küçük | Bitti (24 Aralık) |
 | 10 | Viewer rahatlığı | Orta | Bekliyor |
 | — | **Sonraki sürüm** | | |
 | 11 | Çok ajanlı Parlens | Büyük | Ayrı plan |
@@ -157,6 +157,8 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 - README: eski oda düzeni, eksik `agy_compact` aracı, eksik ortam değişkenleri, PyPI'de kırılan göreli bağlantılar.
 - "AL" logosu; "npm Logları" sekmesinde görünen `service.log`.
 - Linux menü kısayolu (daha önce "sonra" denmişti).
+
+**Sonuç:** Kısayol dışındakiler yapıldı; kısayol yalnızca isteyen olursa. Codex ayarı resmî belgeye göre yazıldı, gerçek Codex'te denenmedi.
 
 ### Adım 10: Viewer rahatlığı
 

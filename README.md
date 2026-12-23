@@ -52,7 +52,7 @@ python -m venv .venv
 parlens init
 ```
 
-This creates `~/.parlens/config.json` and prints ready-to-paste snippets for **Claude Desktop** and **Claude Code**. With `-o other/path.json` the snippets also pass that path as `PARLENS_CONFIG`.
+This creates `~/.parlens/config.json` and prints ready-to-paste setups for **Claude Code**, **Codex**, **Claude Desktop**, **Cursor** and other MCP clients, with the right Python path filled in. With `-o other/path.json` they also pass that path as `PARLENS_CONFIG`.
 
 Parlens only works in the folders you allow (and everything inside them). To add one later:
 
@@ -70,20 +70,24 @@ Running Parlens servers pick the change up on their next call, without a restart
 
 After a "no" the same folder isn't asked about again for 10 minutes. The home folder, folders above it and whole drives can only be allowed with the command. No tool lets an agent allow a folder itself.
 
-### 3. Verify Environment
+### 3. Add Parlens to your MCP client
 
-```bash
-parlens doctor
-```
+Copy the setup for your app from the output of `parlens init` and restart the app. The examples below show what it looks like; use the Python of the environment you installed Parlens in.
 
-### 4. Register in Claude Code / Claude Desktop
-
-**Claude Code:**
+**Claude Code** (in a terminal):
 ```bash
 claude mcp add -s user parlens -- /path/to/.venv/bin/python -m parlens
 ```
 
-**Claude Desktop (`claude_desktop_config.json`):**
+**Codex** (`~/.codex/config.toml`, used by the CLI and the IDE extension):
+```toml
+[mcp_servers.parlens]
+command = "/path/to/.venv/bin/python"
+args = ["-m", "parlens"]
+tool_timeout_sec = 3600  # Codex stops a tool after 60 seconds by default
+```
+
+**Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`~/.cursor/mcp.json`) and most other MCP clients:
 ```json
 {
   "mcpServers": {
@@ -94,6 +98,14 @@ claude mcp add -s user parlens -- /path/to/.venv/bin/python -m parlens
   }
 }
 ```
+
+### 4. Check it
+
+```bash
+parlens doctor
+```
+
+This checks that `agy` works and is signed in, which folders are allowed, whether the `claude` CLI is there (optional, for rooms), and whether the running service has the same version and log folder.
 
 *(Existing setups pointing directly to `python server.py` continue to work via the root compatibility shim.)*
 
@@ -222,7 +234,11 @@ Turns in a room: each agent runs one turn at a time; a message to an agent that 
 Group Rooms resume each agent's own session and send only the messages that arrived since that agent's last reply. If the saved session no longer exists, the turn is retried once with a fresh session and the full recent transcript. (Only when the CLI says so: Claude's "No conversation found", agy's `conversation "<id>" not found`. Other errors keep the session and its memory.)
 
 Environment variable overrides are also supported:
-`PARLENS_CONFIG`, `PARLENS_AGY_PATH`, `PARLENS_ALLOWED_ROOTS`, `PARLENS_FALLBACK_MODELS`, `PARLENS_BLOCKED_MODELS`, `PARLENS_ENABLE_NPM`, `PARLENS_VIEWER_ENABLED`, `PARLENS_VIEWER_HOST`, `PARLENS_VIEWER_PORT`, `PARLENS_LOG_DIR`.
+
+- **Paths:** `PARLENS_CONFIG`, `PARLENS_LOG_DIR`, `PARLENS_AGY_PATH`, `PARLENS_CLAUDE_PATH`, `PARLENS_ALLOWED_ROOTS` (several folders separated by `;` on Windows and `:` elsewhere; replaces the list in the config)
+- **Defaults:** `PARLENS_DEFAULT_MODEL`, `PARLENS_DEFAULT_MODE`, `PARLENS_DEFAULT_EFFORT`, `PARLENS_CALLER_MODEL`, `PARLENS_FALLBACK_MODELS`, `PARLENS_BLOCKED_MODELS`
+- **Viewer and tools:** `PARLENS_VIEWER_ENABLED`, `PARLENS_VIEWER_HOST`, `PARLENS_VIEWER_PORT`, `PARLENS_ENABLE_NPM`, `PARLENS_ALLOW_AGY_SLASH_COMMANDS`
+- **Rooms:** `PARLENS_ROOM_AGY_MODEL`, `PARLENS_ROOM_CLAUDE_MODEL`, `PARLENS_ROOM_CLAUDE_MODELS`, `PARLENS_ROOM_EFFORT`, `PARLENS_ROOM_ALL_FIRST`, `PARLENS_ROOM_CLAUDE_STRICT_MCP`
 
 ### Upgrading from agy-lens
 

@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+### New
+
+- `parlens init` also prints the setup for Codex (with a longer tool timeout: Codex stops a tool after 60 seconds by default) and Cursor.
+- `parlens doctor` checks that agy really works and is signed in, whether the `claude` CLI is there, and whether the running service has the same version and log folder.
+- Parlens has its own logo in the viewer and the browser tab.
+
 ### Fixed
 
 - Events were lost or mixed up in `chat.jsonl` and `chat.md` when several Parlens processes (Claude, Codex, the service) wrote at the same moment on Windows. Writers now take turns with a file lock, which the system frees if a process crashes. If a process hangs with it, the others continue after 2 seconds.
@@ -11,6 +17,7 @@
 - Linux and macOS: stopping agy or Claude also stops child processes whose parent has already exited.
 - npm tools: projects with the same folder name no longer share a log file, a task that times out is stopped with its child processes, and the same task can't run twice at once in a project.
 - `parlens service start --open` on a Linux server without a desktop prints the address and the SSH command instead of starting a text browser.
+- The service's own log no longer shows up in the viewer's npm Logs tab.
 - `parlens service start` shows the reason when the service crashes before it can open its log.
 
 ## 2.0.2
