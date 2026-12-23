@@ -15,6 +15,7 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from .caller import UNKNOWN_NAME, describe_client
 from .config import IS_WINDOWS, BridgeConfig
 from .live import _replace_with_retry
 from .runner import (
@@ -67,6 +68,8 @@ def speaker_label(msg: dict[str, Any]) -> str:
     before targets were recorded. Agent and system messages keep their sender name.
     """
     sender = str(msg.get("sender") or "user")
+    if sender == "guest":  # the suffix keeps a client called "user" from passing for the user
+        return f"{str(msg.get('name') or UNKNOWN_NAME).upper()} ({UNKNOWN_NAME})"
     if sender != "user":
         return sender.upper()
     targets = msg.get("targets")
@@ -917,12 +920,20 @@ class RoomManager:
         sender: str = "claude",
         model: str | None = None,
         trigger_agy: bool = False,
+        name: str | None = None,
+        kind: str | None = None,
     ) -> dict[str, Any]:
+        """`sender="guest"` is an MCP client other than Claude (e.g. Codex), shown by `name`."""
         if not text or not text.strip():
             raise BridgeError("Message cannot be empty.")
         self.get_room(room_id)  # raises for an unknown room
+        guest: dict[str, Any] = {}
+        if sender == "guest":
+            who = describe_client(name) or {"name": UNKNOWN_NAME}
+            guest = {"name": who["name"], "kind": kind if kind in ("codex", "cursor") else "other"}
         rec = self._append_message(room_id, {
-            "sender": sender if sender in ("claude", "antigravity", "user") else "claude",
+            "sender": sender if sender in ("claude", "antigravity", "user", "guest") else "claude",
+            **guest,
             "model": model or None,
             "text": text.strip(),
         })

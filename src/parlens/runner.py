@@ -352,6 +352,8 @@ class AgyRunner:
         self._models_cache_ttl_s = 300.0
         # turn_id -> live progress of a running agy call (for the viewer)
         self._live: dict[str, dict[str, Any]] = {}
+        # turn_id -> the MCP client behind a running call (see caller.py)
+        self._callers: dict[str, dict[str, str] | None] = {}
         self._live_lock = threading.Lock()
         # Shared with other bridge processes: only one of them owns the viewer port.
         self.live_board = LiveBoard(config.log_dir / "live")
@@ -513,6 +515,8 @@ class AgyRunner:
     def _emit(self, event: dict[str, Any]) -> None:
         if not self._on_event:
             return
+        # Always present, None = the client gave no name (its absence marks older log lines).
+        event["caller"] = self._callers.get(str(event.get("turn_id")))
         try:
             self._on_event(event)
         except Exception as e:
@@ -712,6 +716,7 @@ class AgyRunner:
         timeout_s: int | None = None,
         conversation_id: str | None = None,
         caller_model: str | None = None,
+        caller: dict[str, str] | None = None,
         tool_name: str = "ask_agy",
         job: JobRecord | None = None,
         effort: str | None = None,
@@ -747,6 +752,7 @@ class AgyRunner:
 
         # Register live progress before the request event, so the viewer never sees a
         # request whose run is not yet known.
+        self._callers[turn_id] = caller
         self._live_start(turn_id, job, str(cwd), tool_name)
         try:
             return self._ask_candidates(
@@ -754,6 +760,7 @@ class AgyRunner:
                 conversation_id, eff_caller, turn_id, tool_name, job, eff_effort, raw_command,
             )
         finally:
+            self._callers.pop(turn_id, None)
             self._live_end(turn_id)
 
     def _ask_candidates(
@@ -777,7 +784,7 @@ class AgyRunner:
             "turn_id": turn_id,
             "job_id": job.job_id if job else None,
             "tool": tool_name,
-            "sender": "claude",
+            "sender": "caller",
             "caller_model": eff_caller,
             "folder": str(cwd),
             "model": display_model,
@@ -1062,7 +1069,13 @@ class AgyRunner:
             return prompt
         return self.SLASH_GUARD_PREFIX + prompt
 
-    def start_compact(self, conversation_id: str, folder: str, caller_model: str | None = None) -> str:
+    def start_compact(
+        self,
+        conversation_id: str,
+        folder: str,
+        caller_model: str | None = None,
+        caller: dict[str, str] | None = None,
+    ) -> str:
         """Start agy's own `/compact` on a saved conversation as a background job.
 
         The history is replaced by a summary checkpoint, so later turns that continue the
@@ -1077,6 +1090,7 @@ class AgyRunner:
             mode="plan",
             conversation_id=conversation_id,
             caller_model=caller_model,
+            caller=caller,
             tool_name="agy_compact",
             raw_command=True,
         )
@@ -1103,6 +1117,7 @@ class AgyRunner:
         timeout_s: int | None = None,
         conversation_id: str | None = None,
         caller_model: str | None = None,
+        caller: dict[str, str] | None = None,
         tool_name: str = "ask_agy_start",
         effort: str | None = None,
         raw_command: bool = False,
@@ -1137,6 +1152,7 @@ class AgyRunner:
                     timeout_s=timeout_s,
                     conversation_id=conversation_id,
                     caller_model=caller_model,
+                    caller=caller,
                     tool_name=tool_name,
                     job=job,
                     effort=effort,

@@ -22,8 +22,8 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 |---|---|---|---|
 | 1 | Kopyala düğmesi ve güvenlik açığı | Küçük | Bitti (24 Aralık) |
 | 2 | Ayar dosyası güvenliği ve `parlens allow` | Küçük | Bitti (24 Aralık) |
-| 2b | İzin paneli | Orta | Konuşuluyor |
-| 3 | Çağıranın kimliği (Codex sorunları) | Orta | Bekliyor |
+| 2b | İzin paneli | Orta | Sırada |
+| 3 | Çağıranın kimliği (Codex sorunları) | Orta | Bitti (24 Aralık), amblemlerle |
 | 4 | Kaybolan iş sonucu ve oda hataları | Küçük | Bekliyor |
 | 5 | Üç işletim sisteminde otomatik test | Küçük | Bekliyor |
 | — | **2.0.1 sürümü** | | Karar 2 |
@@ -70,7 +70,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 
 İzinli olmayan klasör istenince kullanıcıya onay paneli çıksın.
 
-1. **İstemcinin kendi paneli:** MCP "elicitation" isteği. SDK destekliyor; Codex, Claude Code ve Claude Desktop'ın gerçekte göstermesi **[?]**, önce denenmeli. SDK belgesi, bazı istemcilerin kullanıcıya sormadan cevap verebileceğini söylüyor.
+1. **İstemcinin kendi paneli:** MCP "elicitation" isteği. SDK destekliyor; Claude Code 2.1.350 bağlanırken desteklediğini bildiriyor (form ve url, **[D]**). Panelin gerçekte görünmesi, Codex ve Claude Desktop **[?]**. SDK belgesi, bazı istemcilerin kullanıcıya sormadan cevap verebileceğini söylüyor.
 2. **Viewer paneli:** İstemci desteklemiyorsa istek viewer'da görünsün.
 3. Hiçbiri yoksa bugünkü gibi komutlu hata.
 

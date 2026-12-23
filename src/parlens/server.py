@@ -9,10 +9,11 @@ import urllib.parse
 import sys
 from typing import Any
 
-from mcp.server.mcpserver import MCPServer
+from mcp.server.mcpserver import Context, MCPServer  # Context: needed at runtime for injection
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__
+from .caller import UNKNOWN_NAME, caller_from_context
 from .config import BridgeConfig, ConfigError, load_config
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
 from .room import ADDRESSING_RULE, in_room_turn, speaker_label
@@ -82,6 +83,7 @@ def create_server(
         conversation_id: str | None = None,
         caller_model: str | None = None,
         effort: str | None = None,
+        ctx: Context | None = None,
     ) -> str:
         """Send a task to Antigravity CLI (agy) and wait for the response.
 
@@ -98,7 +100,7 @@ def create_server(
                 Antigravity already remembers that session, so send only the new request; do not repeat earlier context.
                 Continue a conversation only for the same topic: every turn re-reads its whole history, so for a
                 new topic omit conversation_id. For a long conversation you will keep using, run agy_compact first.
-            caller_model: Optional name of the calling model (e.g. 'claude-opus-4-6') shown in the live viewer.
+            caller_model: Optional exact id of the model you are (e.g. 'claude-opus-5-6'), shown in the live viewer.
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
                 summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
         """
@@ -111,6 +113,7 @@ def create_server(
             timeout_s=timeout_s,
             conversation_id=conversation_id,
             caller_model=caller_model,
+            caller=caller_from_context(ctx),
             tool_name="ask_agy",
             effort=effort,
         )
@@ -125,6 +128,7 @@ def create_server(
         conversation_id: str | None = None,
         caller_model: str | None = None,
         effort: str | None = None,
+        ctx: Context | None = None,
     ) -> str:
         """Start an Antigravity task in the background and immediately return a job_id.
 
@@ -142,6 +146,7 @@ def create_server(
             timeout_s=timeout_s,
             conversation_id=conversation_id,
             caller_model=caller_model,
+            caller=caller_from_context(ctx),
             tool_name="ask_agy_start",
             effort=effort,
         )
@@ -184,7 +189,9 @@ def create_server(
         return _wrap(runner.list_models, refresh=refresh)
 
     @mcp.tool()
-    def agy_compact(conversation_id: str, folder: str, caller_model: str | None = None) -> str:
+    def agy_compact(
+        conversation_id: str, folder: str, caller_model: str | None = None, ctx: Context | None = None
+    ) -> str:
         """Compact a long Antigravity conversation before continuing it (agy's own /compact).
 
         Every turn that passes conversation_id re-reads the whole history; compaction replaces it
@@ -197,7 +204,7 @@ def create_server(
             conversation_id: UUID of the conversation to compact.
             folder: Project directory inside allowed_roots (the conversation's folder).
         """
-        job_id = _wrap(runner.start_compact, conversation_id, folder, caller_model)
+        job_id = _wrap(runner.start_compact, conversation_id, folder, caller_model, caller_from_context(ctx))
         state, output = _wrap(runner.get_job_result, job_id, 40)
         if state == "RUNNING":
             return f"job_id={job_id} | status=RUNNING | compaction still running; poll with ask_agy_result"
@@ -214,6 +221,7 @@ def create_server(
         timeout_s: int | None = None,
         caller_model: str | None = None,
         effort: str | None = None,
+        ctx: Context | None = None,
     ) -> str:
         """Offload large file, log, or codebase analysis to Antigravity (read-only plan mode) to save context tokens.
 
@@ -245,6 +253,7 @@ def create_server(
             timeout_s=timeout_s,
             conversation_id=None,
             caller_model=caller_model,
+            caller=caller_from_context(ctx),
             tool_name="analyze_files",
             effort=effort,
         )
@@ -258,6 +267,7 @@ def create_server(
         timeout_s: int | None = None,
         caller_model: str | None = None,
         effort: str | None = None,
+        ctx: Context | None = None,
     ) -> str:
         """Request an independent, critical second-opinion review of code, a diff, or a design plan (read-only).
 
@@ -286,6 +296,7 @@ def create_server(
             timeout_s=timeout_s,
             conversation_id=None,
             caller_model=caller_model,
+            caller=caller_from_context(ctx),
             tool_name="adversarial_review",
             effort=effort,
         )
@@ -298,6 +309,7 @@ def create_server(
         timeout_s: int | None = None,
         caller_model: str | None = None,
         effort: str | None = None,
+        ctx: Context | None = None,
     ) -> str:
         """Delegate broad repository search, call-graph tracing, or git history archaeology to Antigravity (read-only).
 
@@ -324,6 +336,7 @@ def create_server(
             timeout_s=timeout_s,
             conversation_id=None,
             caller_model=caller_model,
+            caller=caller_from_context(ctx),
             tool_name="deep_search",
             effort=effort,
         )
@@ -398,18 +411,24 @@ def create_server(
             text: str,
             caller_model: str | None = None,
             trigger_agy: bool = False,
+            ctx: Context | None = None,
         ) -> str:
-            """Post Claude's reply into a shared 3-way room.
+            """Post your reply into a shared room, under your own app's name.
 
             Args:
                 room_id: Target room ID from room_list.
-                text: Message content to post as Claude.
-                caller_model: Optional calling model label (e.g. 'claude-opus-4-6').
+                text: Message content to post.
+                caller_model: Optional name of the model you are.
                 trigger_agy: Set True to also prompt Antigravity to respond in the room.
             """
+            who = caller_from_context(ctx) or {"kind": "other", "name": UNKNOWN_NAME}
+            # Claude is one of the room's own agents; any other client joins as a guest.
+            sender = {"sender": "claude"} if who["kind"] == "claude" else {
+                "sender": "guest", "name": who["name"], "kind": who["kind"],
+            }
             rec = _wrap(
                 service.call, "POST", f"/api/rooms/{urllib.parse.quote(room_id, safe='')}/agent-messages",
-                {"text": text, "sender": "claude", "model": caller_model, "trigger_agy": trigger_agy},
+                {**sender, "text": text, "model": caller_model, "trigger_agy": trigger_agy},
             )
             note = " | Antigravity triggered" if trigger_agy else ""
             return f"Posted to room={room_id} (id={rec['id']}{note})"

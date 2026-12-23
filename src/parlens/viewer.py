@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
+from .caller import caller_name
 from .config import IS_WINDOWS, ConfigError
 from .live import LiveBoard
 
@@ -66,7 +67,7 @@ def _is_room_item(item: dict[str, Any]) -> bool:
     """True for log events, live runs and jobs that belong to a room turn (tool "room_*").
 
     Room turns go through the same runner and chat.jsonl as MCP calls, but their prompt is
-    the room transcript, not a message from Claude. They are shown only in the Room tab;
+    the room transcript, not a message from an MCP client. They are shown only in the Room tab;
     the stream panel (conversation list, SSE, live runs, job count) leaves them out.
     Stats still count them, so total usage stays complete.
     """
@@ -409,6 +410,7 @@ class ViewerStore:
     @staticmethod
     def _format_markdown(rec: dict[str, Any]) -> str:
         kind = rec.get("event", "message")
+        who = caller_name(rec)
         ts = _now_hms()
         folder = Path(str(rec.get("folder", ""))).name or str(rec.get("folder", ""))
         model = rec.get("model") or "default"
@@ -420,7 +422,7 @@ class ViewerStore:
         if kind == "request":
             return (
                 f"\n---\n"
-                f"### [{ts}] Claude -> Antigravity  "
+                f"### [{ts}] {who} -> Antigravity  "
                 f"`tool={tool}` | `mode={mode}` | `model={model}` | `folder={folder}` | `conv={conv}`\n\n"
                 f"{text}\n"
             )
@@ -430,7 +432,7 @@ class ViewerStore:
             elapsed_str = f"{elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "?"
             tokens = rec.get("tokens", "?")
             return (
-                f"\n### [{ts}] Antigravity -> Claude  "
+                f"\n### [{ts}] Antigravity -> {who}  "
                 f"`status={status}` | `{elapsed_str}` | `tokens={tokens}` | `conv={conv}`\n\n"
                 f"{text}\n"
             )
@@ -605,6 +607,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
     --shadow-lg: 0 20px 50px rgba(0, 0, 0, 0.65), 0 0 0 1px rgba(255, 255, 255, 0.08);
     --dot-claude: #f59e0b;
+    --dot-codex: #34d399;
+    --dot-cursor: #a78bfa;
+    --dot-other: #a3a3a3;
     --dot-agy: #38bdf8;
     --dot-ok: #22c55e;
     --dot-err: #f87171;
@@ -644,6 +649,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.06);
     --shadow-lg: 0 16px 40px rgba(0, 0, 0, 0.10), 0 0 0 1px rgba(0, 0, 0, 0.05);
     --dot-claude: #d97706;
+    --dot-codex: #059669;
+    --dot-cursor: #7c3aed;
+    --dot-other: #737373;
     --dot-agy: #0284c7;
     --dot-ok: #16a34a;
     --dot-err: #dc2626;
@@ -874,12 +882,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
     overflow: hidden; flex-shrink: 0;
     width: fit-content; min-width: min(460px, 100%); max-width: 72%;
   }
-  .card.msg-claude {
+  .from-claude { --caller: var(--dot-claude); }
+  .from-codex { --caller: var(--dot-codex); }
+  .from-cursor { --caller: var(--dot-cursor); }
+  .from-other { --caller: var(--dot-other); }
+  .card.msg-caller {
     align-self: flex-end;
     margin-left: auto;
     max-width: 68%;
     border-bottom-right-radius: 5px;
-    border-color: rgba(245, 158, 11, 0.28);
+    border-color: color-mix(in srgb, var(--caller) 30%, transparent);
   }
   .card.msg-agy {
     align-self: flex-start;
@@ -901,7 +913,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     border-color: rgba(168, 85, 247, 0.32);
   }
   .room-feed .card.msg-agy,
-  .room-feed .card.msg-claude {
+  .room-feed .card.msg-caller {
     align-self: flex-start;
     margin-left: 0;
     margin-right: auto;
@@ -912,9 +924,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .room-feed .card.msg-agy {
     border-color: rgba(56, 189, 248, 0.28);
-  }
-  .room-feed .card.msg-claude {
-    border-color: rgba(245, 158, 11, 0.30);
   }
   .role-dot.user { background: #a855f7; }
   .room-panel { display: none; flex-direction: column; gap: 14px; height: calc(100vh - 104px); }
@@ -987,10 +996,19 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .role { display: inline-flex; align-items: center; gap: 7px; font-weight: 600; font-size: 13px; letter-spacing: -0.01em; }
   .role-dot { width: 8px; height: 8px; border-radius: 50%; flex-shrink: 0; }
-  .role-dot.claude { background: var(--dot-claude); }
-  .role-dot.antigravity { background: var(--dot-agy); }
+  .role-dot.caller { background: var(--caller); }
   .role-dot.error { background: var(--dot-err); }
   .role-dot.fallback { background: var(--dot-warn); }
+  /* Agent logos ship with Parlens (icons/), served by this viewer like the fonts. */
+  .role-icon { width: 16px; height: 16px; flex-shrink: 0; background: center / contain no-repeat; }
+  .role-icon.claude { background-image: url("/icons/claude.svg"); }
+  .role-icon.codex { background-image: url("/icons/codex.svg"); }
+  .role-icon.antigravity { background-image: url("/icons/antigravity.svg"); }
+  .role-icon.cursor {  /* one-colour logo: takes the text colour, so it shows in both themes */
+    background: currentColor;
+    -webkit-mask: url("/icons/cursor.svg") center / contain no-repeat;
+    mask: url("/icons/cursor.svg") center / contain no-repeat;
+  }
 
   .badge {
     display: inline-flex; align-items: center; height: 22px; padding: 0 9px;
@@ -1061,13 +1079,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .sidebar { display: none; }
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .search { width: 150px; }
-    .card, .card.msg-claude, .card.msg-agy, .card.msg-bridge { max-width: 100%; min-width: 0; width: 100%; }
+    .card, .card.msg-caller, .card.msg-agy, .card.msg-bridge { max-width: 100%; min-width: 0; width: 100%; }
   }
 </style>
 </head>
 <body>
 <div class="shell">
-  <aside class="sidebar">
+  <aside class="sidebar" translate="no">
     <div class="sidebar-head">
       <div class="brand">
         <span class="brand-mark">AL</span>
@@ -1112,7 +1130,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div id="sidebarResizer" class="resizer" title="Drag to resize / Double-click to reset"></div>
 
   <main class="main">
-    <header class="topbar">
+    <header class="topbar" translate="no">
       <button id="toggleSidebarBtn" class="btn icon ghost" title="Toggle sidebar">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
       </button>
@@ -1154,12 +1172,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div class="content" id="contentScroll">
       <div class="container">
         <div id="streamSection">
-          <div id="kpiGrid" class="kpi-grid" style="margin-bottom:16px"></div>
+          <div id="kpiGrid" class="kpi-grid" translate="no" style="margin-bottom:16px"></div>
           <div id="stream" class="stream"></div>
         </div>
 
         <div id="roomSection" class="room-panel">
-          <div class="room-bar">
+          <div class="room-bar" translate="no">
             <select id="roomSelect" class="select" style="min-width:240px"></select>
             <button id="newRoomToggleBtn" class="btn sm">+ New Room</button>
             <span id="roomCapBadge" class="badge">Claude: MCP</span>
@@ -1181,7 +1199,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
           <div id="roomFeed" class="room-feed"></div>
 
-          <div class="composer">
+          <div class="composer" translate="no">
             <div id="roomSettings" class="room-settings"></div>
             <div class="composer-top">
               <div class="seg" id="roomTargetSeg">
@@ -1200,13 +1218,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
         </div>
 
         <div id="logsSection" class="logs-panel">
-          <div class="log-bar">
+          <div class="log-bar" translate="no">
             <select id="npmLogSelect" class="select" style="min-width:260px"></select>
             <div class="spacer"></div>
             <button id="refreshLogBtn" class="btn sm">Refresh</button>
             <button id="copyLogBtn" class="btn sm">Copy</button>
           </div>
-          <pre id="npmLogContent" class="log-pre"></pre>
+          <pre id="npmLogContent" class="log-pre" translate="no"></pre>
         </div>
       </div>
     </div>
@@ -1275,7 +1293,7 @@ const I18N = {
     sessions: "sessions",
     messages: "msgs",
     emptyTitle: "No conversation events yet",
-    emptyBody: "When Claude calls <code>ask_agy</code>, <code>analyze_files</code>, or <code>adversarial_review</code>, turns stream here live.",
+    emptyBody: "When your MCP client (Claude, Codex, ...) calls <code>ask_agy</code>, <code>analyze_files</code>, or <code>adversarial_review</code>, turns stream here live.",
     working: "Antigravity is working...",
     waiting: "Waiting for response...",
     cancelJob: "Cancel",
@@ -1302,8 +1320,9 @@ const I18N = {
     watchdogNote: "watchdog stops it after {m} min of silence",
     noReply: "No response recorded — the process may have ended (e.g. bridge restarted).",
     totalAll: "all time",
-    claudeToAgy: "Claude",
-    agyToClaude: "Antigravity",
+    mcpClient: "MCP client",
+    target: "Target",
+    targetTip: "The Antigravity model asked to do this",
     agyError: "Antigravity · Error",
     agyCancelled: "Antigravity · Cancelled",
     bridgeFallback: "Bridge · Model Fallback",
@@ -1354,7 +1373,7 @@ const I18N = {
     sessions: "oturum",
     messages: "mesaj",
     emptyTitle: "Henüz konuşma kaydı yok",
-    emptyBody: "Claude üzerinden <code>ask_agy</code>, <code>analyze_files</code> veya <code>adversarial_review</code> çağrıldığında akış burada canlı görünür.",
+    emptyBody: "MCP istemcin (Claude, Codex, ...) <code>ask_agy</code>, <code>analyze_files</code> veya <code>adversarial_review</code> çağırdığında akış burada canlı görünür.",
     working: "Antigravity çalışıyor...",
     waiting: "Yanıt bekleniyor...",
     cancelJob: "İptal Et",
@@ -1381,8 +1400,9 @@ const I18N = {
     watchdogNote: "{m} dk sessizlikte watchdog durdurur",
     noReply: "Yanıt kaydı yok — süreç sonlanmış olabilir (örn. köprü yeniden başlatıldı).",
     totalAll: "tüm zamanlar",
-    claudeToAgy: "Claude",
-    agyToClaude: "Antigravity",
+    mcpClient: "MCP istemcisi",
+    target: "Hedef",
+    targetTip: "Bu işi yapması istenen Antigravity modeli",
     agyError: "Antigravity · Hata",
     agyCancelled: "Antigravity · İptal",
     bridgeFallback: "Köprü · Model Fallback",
@@ -1550,7 +1570,7 @@ function renderMarkdown(md) {
   });
 
   text = escHtml(text);
-  text = text.replace(/`([^`\n]+)`/g, "<code>$1</code>");
+  text = text.replace(/`([^`\n]+)`/g, '<code translate="no">$1</code>');
   text = text.replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>");
   text = text.replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>");
 
@@ -1563,7 +1583,7 @@ function renderMarkdown(md) {
   };
 
   const renderCode = (blk) =>
-    `<div class="code-wrap"><div class="code-bar"><span>${escHtml(blk.lang)}</span><button class="btn sm ghost" style="height:22px;padding:0 6px" data-act="copy-code">${t("copy")}</button></div><pre><code>${escHtml(blk.code)}</code></pre></div>`;
+    `<div class="code-wrap" translate="no"><div class="code-bar"><span>${escHtml(blk.lang)}</span><button class="btn sm ghost" style="height:22px;padding:0 6px" data-act="copy-code">${t("copy")}</button></div><pre><code>${escHtml(blk.code)}</code></pre></div>`;
 
   for (const line of lines) {
     const m = line.match(/^\u0000CODE(\d+)\u0000$/);
@@ -1646,6 +1666,30 @@ document.addEventListener("click", (e) => {
   if (btn && Object.hasOwn(CARD_ACTIONS, btn.dataset.act)) CARD_ACTIONS[btn.dataset.act](btn);
 });
 
+// Who sent a request: the MCP client's own name (see caller.py). Lines logged before callers
+// were recorded have no `caller` at all and were always shown as Claude.
+function callerName(ev) {
+  if (!("caller" in ev)) return "Claude";
+  return ev.caller?.name || t("mcpClient");
+}
+
+function callerKind(ev) {
+  if (!("caller" in ev)) return "claude";
+  return ["claude", "codex", "cursor"].includes(ev.caller?.kind) ? ev.caller.kind : "other";
+}
+
+// The mark next to a name: the app's logo, or a dot where there is none (the user, unknown
+// clients) or where the colour says something else (errors, fallbacks).
+function roleMark(cls, kind) {
+  const logo = cls === "antigravity" ? "antigravity" : (cls === "caller" && kind !== "other" ? kind : "");
+  return logo ? `<span class="role-icon ${logo}" aria-hidden="true"></span>` : `<span class="role-dot ${cls}"></span>`;
+}
+
+function callerTip(ev) {
+  const c = ev.caller;
+  return c?.client ? `${c.client} ${c.version || ""}`.trim() : "";
+}
+
 function folderName(p) {
   if (!p) return "-";
   const parts = String(p).replace(/\\/g, "/").split("/").filter(Boolean);
@@ -1677,6 +1721,8 @@ function getFilteredEvents() {
 }
 
 function updateLabels() {
+  // Browsers offer to translate by this; it must match the language actually shown.
+  document.documentElement.lang = state.lang;
   els.tabStreamLbl.textContent = t("tabStream");
   els.tabRoomLbl.textContent = t("tabRoom");
   els.tabLogsLbl.textContent = t("tabLogs");
@@ -1848,19 +1894,19 @@ function render() {
     const isFallback = ev.event === "fallback";
     const isCancel = ev.event === "cancelled";
     const isErr = ev.event === "error" || (ev.event === "response" && ev.status && ev.status !== "SUCCESS");
-    const cls = isReq ? "claude" : (isFallback ? "fallback" : ((isErr || isCancel) ? "error" : "antigravity"));
-    const senderLabel = isReq ? t("claudeToAgy")
+    const cls = isReq ? "caller" : (isFallback ? "fallback" : ((isErr || isCancel) ? "error" : "antigravity"));
+    const senderLabel = isReq ? escHtml(callerName(ev))
       : isFallback ? t("bridgeFallback")
       : isCancel ? t("agyCancelled")
       : isErr ? t("agyError")
-      : t("agyToClaude");
+      : "Antigravity";
 
     const badges = [];
     if (ev.tool) badges.push(`<span class="badge">${escHtml(ev.tool)}</span>`);
     if (isReq) {
       if (ev.caller_model) badges.push(`<span class="badge">${escHtml(ev.caller_model)}</span>`);
       if (ev.model && ev.model !== "default" && ev.model !== "varsayılan") {
-        badges.push(`<span class="badge" title="Target Antigravity model">→ ${escHtml(ev.model)}</span>`);
+        badges.push(`<span class="badge" title="${escHtml(t("targetTip"))}">${t("target")}: ${escHtml(ev.model)}</span>`);
       }
       if (ev.effort) badges.push(`<span class="badge" title="Reasoning effort">effort: ${escHtml(ev.effort)}</span>`);
     } else if (ev.model) {
@@ -1882,11 +1928,11 @@ function render() {
       ? `<button class="btn sm ghost" style="height:24px;padding:0 7px" data-act="collapse" data-seq="${escHtml(ev._seq)}">${isCollapsed ? t("expand") : t("collapse")}</button>`
       : "";
 
-    const alignCls = isReq ? "msg-claude" : (isFallback ? "msg-bridge" : "msg-agy");
+    const alignCls = isReq ? `msg-caller from-${callerKind(ev)}` : (isFallback ? "msg-bridge" : "msg-agy");
     parts.push(`
       <article class="card ${alignCls}">
-        <div class="card-head">
-          <span class="role"><span class="role-dot ${cls}"></span>${senderLabel}</span>
+        <div class="card-head" translate="no">
+          <span class="role"${isReq ? ` title="${escHtml(callerTip(ev))}"` : ""}>${roleMark(cls, callerKind(ev))}${senderLabel}</span>
           ${badges.join("")}
           <span class="card-actions">
             ${collapseBtn}
@@ -1913,14 +1959,14 @@ function render() {
         : "";
       parts.push(`
         <article class="card pending" data-pending-ts="${escHtml(ev.ts)}" data-turn="${escHtml(ev.turn_id)}">
-          <div class="card-head">
+          <div class="card-head" translate="no">
             <span class="spinner"></span>
             <span class="role">${t("working")}</span>
             <span class="badge pending-elapsed">0s</span>
             <span class="badge pending-signal" style="display:none"></span>
             <span class="card-actions">${cancelBtn}</span>
           </div>
-          <div class="card-body pending-step" style="color:var(--muted)">${t("waiting")}</div>
+          <div class="card-body pending-step" translate="no" style="color:var(--muted)">${t("waiting")}</div>
         </article>
       `);
     }
@@ -2145,13 +2191,13 @@ function renderRoomSettings() {
 
   box.innerHTML = `
     <span class="rs-agent">
-      <span class="rs-name"><span class="role-dot antigravity"></span>Antigravity</span>
+      <span class="rs-name">${roleMark("antigravity")}Antigravity</span>
       <select class="select" data-agent="agy" data-field="model"${opts.agy && opts.agy.available ? "" : " disabled"}>${optionTags(famItems, base)}</select>
       <select class="select" data-agent="agy" data-field="effort"${levels.length ? "" : " disabled"}>${levels.length ? optionTags(levelItems, agyLevel) : `<option>—</option>`}</select>
       <select class="select" data-agent="agy" data-field="mode">${optionTags(modeItems, agy.mode)}</select>
     </span>
     <span class="rs-agent">
-      <span class="rs-name"><span class="role-dot claude"></span>Claude</span>
+      <span class="rs-name">${roleMark("caller", "claude")}Claude</span>
       <select class="select" data-agent="claude" data-field="model"${clDis}>${optionTags(clModels, cl.model)}</select>
       <select class="select" data-agent="claude" data-field="effort"${clDis}>${optionTags(clEfforts, cl.effort || "")}</select>
       <select class="select" data-agent="claude" data-field="mode"${clDis}>${optionTags(modeItems, cl.mode)}</select>
@@ -2296,9 +2342,10 @@ function renderRoomFeedDom() {
       `);
       continue;
     }
-    const alignCls = sender === "user" ? "msg-user" : (sender === "claude" ? "msg-claude" : "msg-agy");
-    const dotCls = sender === "user" ? "user" : (sender === "claude" ? "claude" : "antigravity");
-    const label = sender === "user" ? t("you") : (sender === "claude" ? "Claude" : "Antigravity");
+    const guest = sender === "guest";  // an MCP client other than Claude, e.g. Codex
+    const alignCls = sender === "user" ? "msg-user" : (sender === "claude" ? "msg-caller from-claude" : (guest ? `msg-caller from-${callerKind({ caller: m })}` : "msg-agy"));
+    const dotCls = sender === "user" ? "user" : (sender === "claude" || guest ? "caller" : "antigravity");
+    const label = sender === "user" ? t("you") : (sender === "claude" ? "Claude" : (guest ? escHtml(callerName({ caller: m })) : "Antigravity"));
     const badges = [];
     if (sender === "user" && state.roomMeta && state.roomMeta.queued) {
       const q = state.roomMeta.queued;
@@ -2310,8 +2357,8 @@ function renderRoomFeedDom() {
     if (typeof m.elapsed_s === "number") badges.push(`<span class="badge">${m.elapsed_s.toFixed(1)}s</span>`);
     parts.push(`
       <article class="card ${alignCls}">
-        <div class="card-head">
-          <span class="role"><span class="role-dot ${dotCls}"></span>${label}</span>
+        <div class="card-head" translate="no">
+          <span class="role">${roleMark(dotCls, guest ? callerKind({ caller: m }) : "claude")}${label}</span>
           ${badges.join("")}
           <span class="card-actions">
             <button class="btn sm ghost" style="height:24px;padding:0 7px" data-act="copy-room" data-seq="${escHtml(m._seq)}">${t("copy")}</button>
@@ -2323,12 +2370,12 @@ function renderRoomFeedDom() {
     `);
   }
   const liveLine = (agent) =>
-    `<div class="card-body room-live" data-agent="${agent}" style="padding:6px 12px;font-size:12px;color:var(--muted)"></div>`;
+    `<div class="card-body room-live" translate="no" data-agent="${agent}" style="padding:6px 12px;font-size:12px;color:var(--muted)"></div>`;
   if (state.roomBusy.agy) {
-    parts.push(`<article class="card pending msg-agy"><div class="card-head"><span class="spinner"></span><span class="role">${t("working")}</span></div>${liveLine("agy")}</article>`);
+    parts.push(`<article class="card pending msg-agy"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${t("working")}</span></div>${liveLine("agy")}</article>`);
   }
   if (state.roomBusy.claude) {
-    parts.push(`<article class="card pending msg-claude"><div class="card-head"><span class="spinner"></span><span class="role">${t("claudeWorking")}</span></div>${liveLine("claude")}</article>`);
+    parts.push(`<article class="card pending msg-caller from-claude"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${t("claudeWorking")}</span></div>${liveLine("claude")}</article>`);
   }
   els.roomFeed.innerHTML = parts.join("\n");
   updateRoomLive();
@@ -2557,7 +2604,7 @@ els.themeBtn.onclick = () => {
 els.exportBtn.onclick = () => {
   const visible = getFilteredEvents();
   const lines = visible.map(ev => {
-    const who = ev.event === "request" ? "Claude -> Antigravity" : `Antigravity -> Claude (${ev.event})`;
+    const who = ev.event === "request" ? `${callerName(ev)} -> Antigravity` : `Antigravity -> ${callerName(ev)} (${ev.event})`;
     return `### [${ev.ts || ""}] ${who} (${ev.tool || "ask_agy"} | ${ev.mode || ""} | ${ev.model || "default"})\n\n${ev.text || ""}\n`;
   });
   const blob = new Blob([lines.join("\n---\n\n")], { type: "text/markdown;charset=utf-8" });
@@ -2603,21 +2650,28 @@ pollJobs();
 """
 
 
-_FONT_DIR = Path(__file__).resolve().parent / "fonts"
-_FONT_FILES = ("Geist-Variable.woff2", "GeistMono-Variable.woff2")
-_font_cache: dict[str, bytes] = {}
+# Bundled files the page loads, by URL path (a fixed list, so no path tricks).
+_ASSETS = {
+    "/fonts/Geist-Variable.woff2": "font/woff2",
+    "/fonts/GeistMono-Variable.woff2": "font/woff2",
+    "/icons/claude.svg": "image/svg+xml",
+    "/icons/codex.svg": "image/svg+xml",
+    "/icons/antigravity.svg": "image/svg+xml",
+    "/icons/cursor.svg": "image/svg+xml",
+}
+_asset_cache: dict[str, bytes] = {}
 
 
-def _font_bytes(name: str) -> bytes | None:
-    """A bundled font by exact file name (a fixed list, so no path tricks), cached."""
-    if name not in _FONT_FILES:
+def _asset_bytes(path: str) -> bytes | None:
+    """A bundled font or logo, cached; None if it is not on the list."""
+    if path not in _ASSETS:
         return None
-    if name not in _font_cache:
+    if path not in _asset_cache:
         try:
-            _font_cache[name] = (_FONT_DIR / name).read_bytes()
+            _asset_cache[path] = (Path(__file__).resolve().parent / path.lstrip("/")).read_bytes()
         except OSError:
             return None
-    return _font_cache[name]
+    return _asset_cache[path]
 
 
 class _BridgeHTTPServer(ThreadingHTTPServer):
@@ -2728,10 +2782,11 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(body)
 
-    def _send_font(self, body: bytes) -> None:
+    def _send_asset(self, body: bytes, content_type: str) -> None:
         self.close_connection = True
         self.send_response(200)
-        self.send_header("Content-Type", "font/woff2")
+        self.send_header("Content-Type", content_type)
+        self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "public, max-age=604800, immutable")
         self.send_header("Connection", "close")
@@ -2818,13 +2873,12 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 headers={"Content-Security-Policy": PAGE_CSP.format(nonce=nonce)},
             )
             return
-        if path.startswith("/fonts/"):
-            name = path[len("/fonts/"):]
-            data = _font_bytes(name)
+        if path.startswith(("/fonts/", "/icons/")):
+            data = _asset_bytes(path)
             if data is None:
                 self._send_bytes(b"Not Found", "text/plain; charset=utf-8", status=404)
             else:
-                self._send_font(data)
+                self._send_asset(data, _ASSETS[path])
             return
         if path == "/api/health":
             self._send_json({
@@ -2984,7 +3038,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             self.server.on_shutdown()
             return
         if path.startswith("/api/rooms/") and path.endswith("/agent-messages"):
-            # Room tools of a bridge (Claude Desktop) post Claude's reply through here.
+            # Room tools of a bridge post their client's message through here.
             rm = self.server.room_mgr
             if not rm:
                 self._send_json({"error": "Room manager unavailable"}, status=503)
@@ -2998,6 +3052,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     sender=str(body.get("sender") or "claude"),
                     model=body.get("model") if isinstance(body.get("model"), str) else None,
                     trigger_agy=bool(body.get("trigger_agy")),
+                    name=body.get("name") if isinstance(body.get("name"), str) else None,
+                    kind=body.get("kind") if isinstance(body.get("kind"), str) else None,
                 )
                 self._send_json(rec, status=201)
             except Exception as e:

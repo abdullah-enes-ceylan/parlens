@@ -5,14 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "parlens"
 version = "2.0.0"
-description = "Hand off work from Claude to other AI agents (Google Antigravity CLI first) over MCP, and watch every step in a live local viewer."
+description = "Hand off work from Claude, Codex or any MCP client to Google Antigravity CLI, and watch every step in a live local viewer."
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE", "src/parlens/fonts/OFL.txt"]
+license-files = ["LICENSE", "src/parlens/fonts/OFL.txt", "src/parlens/icons/LICENSE.txt"]
 authors = [
     { name = "Abdullah Enes Ceylan" },
 ]
-keywords = ["mcp", "claude", "antigravity", "ai", "agents", "bridge", "viewer"]
+keywords = ["mcp", "claude", "codex", "antigravity", "ai", "agents", "bridge", "viewer"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",
@@ -49,8 +49,9 @@ agy-lens-viewer = "parlens.viewer:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-# Geist fonts for the viewer, served locally (SIL Open Font License, see fonts/OFL.txt).
-parlens = ["fonts/*.woff2", "fonts/OFL.txt"]
+# Files the viewer serves locally: Geist fonts (SIL OFL, see fonts/OFL.txt) and agent logos
+# (SVG files from lobehub/lobe-icons 1.107.0, MIT, see icons/LICENSE.txt).
+parlens = ["fonts/*.woff2", "fonts/OFL.txt", "icons/*.svg", "icons/LICENSE.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

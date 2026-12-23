@@ -191,7 +191,7 @@ def main(argv: list[str] | None = None) -> int:
 
     p_service = sub.add_parser(
         "service",
-        help="The Parlens service (live viewer + shared rooms), independent of Claude Desktop.",
+        help="The Parlens service (live viewer + shared rooms), independent of your MCP client.",
     )
     p_service.add_argument(
         "action", choices=["start", "stop", "restart", "status", "run"],

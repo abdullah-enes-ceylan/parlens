@@ -2,7 +2,7 @@
 
 > **Your agents talk. You see everything.**
 
-**Cross-platform MCP bridge connecting Claude (Desktop & Code) and other MCP clients to Google Antigravity CLI (`agy`)** — featuring quota-aware model fallback, cancellable background jobs, purpose-built delegation tools, optional allowlisted `npm` runners, and a **zero-dependency live web viewer**.
+**Cross-platform MCP bridge connecting Claude, Codex, Cursor and other MCP clients to Google Antigravity CLI (`agy`)** — featuring quota-aware model fallback, cancellable background jobs, purpose-built delegation tools, optional allowlisted `npm` runners, and a **zero-dependency live web viewer**.
 
 ---
 
@@ -22,7 +22,7 @@
 
 - Python **3.11+**
 - Authenticated **Google Antigravity CLI (`agy`)** installed on your `PATH` (or configured via `agy_path`)
-- Any MCP client (Claude Desktop, Claude Code, Cursor, etc.)
+- Any MCP client (Claude Desktop, Claude Code, Codex, Cursor, etc.)
 
 ---
 
@@ -154,11 +154,11 @@ Features included in the viewer:
 | `analyze_files` | Offload large file/log/codebase analysis (read-only `plan` mode). |
 | `adversarial_review` | Request an independent second-opinion review of code, diffs, or plans. |
 | `deep_search` | Delegate repository-wide search and git history archaeology. |
-| `agy_conversations` | List recent sessions so Claude can resume with `conversation_id`. |
+| `agy_conversations` | List recent sessions so your agent can resume one with `conversation_id`. |
 | `agy_stats` | Aggregated token, cache hit, latency, and per-model usage stats. |
 | `room_list` | List shared 3-way Group Rooms (User + Claude + Antigravity). |
 | `room_read` | Read messages from a shared Group Room (supports `since_seq`). |
-| `room_post` | Post Claude's reply into a Group Room (optionally triggering Antigravity). |
+| `room_post` | Post into a Group Room under the calling app's own name (optionally triggering Antigravity). |
 | `npm_run` *(optional)* | Allowlisted npm tasks: `install`, `ci`, `build`, `test`, `lint`, `dev`, `preview` (auto-detects localhost URLs). |
 | `npm_log` *(optional)* | Tail logs for an npm task. |
 | `npm_stop` *(optional)* | Stop a background `dev` / `preview` server and its process tree. |
@@ -238,3 +238,5 @@ python -m unittest discover -s tests -v
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+The viewer bundles the [Geist](https://github.com/vercel/geist-font) fonts (SIL Open Font License) and agent icons from [lobe-icons](https://github.com/lobehub/lobe-icons) (MIT). The Claude, Codex, Antigravity and Cursor names and logos are trademarks of their owners and are used only to show which app wrote a message. Parlens is an independent project, not affiliated with or endorsed by them.
