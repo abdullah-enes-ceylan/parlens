@@ -22,6 +22,7 @@ from typing import Any, Callable
 from . import __version__
 from .caller import caller_name
 from .config import IS_WINDOWS, ConfigError, add_allowed_root
+from .filelock import file_lock
 from .live import LiveBoard
 from .permissions import DECISIONS, answer_request, find_request, open_requests, still_the_same
 
@@ -384,19 +385,32 @@ class ViewerStore:
                     events.append(obj)
         return events
 
+    @staticmethod
+    def _ends_with_newline(path: Path) -> bool:
+        """True for a missing or empty file too."""
+        try:
+            with path.open("rb") as f:
+                f.seek(-1, os.SEEK_END)
+                return f.read(1) == b"\n"
+        except OSError:
+            return True
+
     def append_event(self, event: dict[str, Any]) -> dict[str, Any]:
         record = dict(event)
         record.setdefault("ts", _now_iso())
-        line = json.dumps(record, ensure_ascii=False)
-        md_block = self._format_markdown(record)
+        line = json.dumps(record, ensure_ascii=False) + "\n"
+        md_block = self._format_markdown(record).replace("\r\n", "\n").replace("\n", os.linesep)
 
-        with self._write_lock:
-            with self.chat_jsonl.open("a", encoding="utf-8") as f:
-                f.write(line + "\n")
-                f.flush()
-            with self.chat_md.open("a", encoding="utf-8") as f:
-                f.write(md_block)
-                f.flush()
+        # Other bridge processes append to the same files, and appending is not atomic on
+        # Windows. If one of them hangs with the lock, the event is written without it: a
+        # small risk of a mixed-up line is better than losing the event or stopping agy.
+        with self._write_lock, file_lock(self.log_dir / "chat.lock"):
+            if not self._ends_with_newline(self.chat_jsonl):
+                line = "\n" + line  # a process died while writing: don't join its line
+            with self.chat_jsonl.open("ab") as f:
+                f.write(line.encode("utf-8", "replace"))
+            with self.chat_md.open("ab") as f:
+                f.write(md_block.encode("utf-8", "replace"))
 
         with self._cond:
             self._version += 1

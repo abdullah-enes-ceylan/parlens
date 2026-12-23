@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import subprocess
 import sys
 import tempfile
 import threading
@@ -194,6 +195,81 @@ def _wait_for(pred, timeout=6.0, step=0.1):
             return value
         time.sleep(step)
     return pred()
+
+
+class TestChatLogWriting(unittest.TestCase):
+    """Every MCP server process and the service append to the same chat.jsonl and chat.md."""
+
+    WRITER = (
+        "import sys, time; from pathlib import Path; from parlens.viewer import ViewerStore\n"
+        "store, who, go = ViewerStore(Path(sys.argv[1])), sys.argv[2], Path(sys.argv[1]) / 'go'\n"
+        "print('ready', flush=True)\n"
+        "while not go.exists(): time.sleep(0.001)\n"
+        "for i in range(int(sys.argv[3])):\n"
+        "    store.append_event({'event': 'message', 'who': who, 'n': i, 'text': (who + '\u011f') * (i % 40 * 50)})\n"
+    )
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.dir = Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _spawn(self, code: str, *args: str) -> subprocess.Popen:
+        import parlens
+
+        env = {**os.environ, "PYTHONPATH": str(Path(parlens.__file__).parents[1]), "PYTHONUTF8": "1"}
+        proc = subprocess.Popen([sys.executable, "-c", code, str(self.dir), *args], stdout=subprocess.PIPE, text=True, env=env)
+        self.addCleanup(proc.stdout.close)
+        self.addCleanup(proc.wait)
+        self.addCleanup(proc.kill)
+        self.assertEqual(proc.stdout.readline().strip(), "ready")
+        return proc
+
+    def _records(self) -> list[dict]:
+        return [json.loads(line) for line in (self.dir / "chat.jsonl").read_text(encoding="utf-8").splitlines()]
+
+    def test_four_processes_lose_nothing(self) -> None:
+        procs = [self._spawn(self.WRITER, who, "100") for who in "abcd"]
+        (self.dir / "go").touch()
+        for p in procs:
+            self.assertEqual(p.wait(timeout=60), 0)
+        got = [(r["who"], r["n"]) for r in self._records()]  # every line is valid JSON
+        self.assertEqual(sorted(got), [(w, i) for w in "abcd" for i in range(100)])
+        for who in "abcd":  # and each writer's records are in order
+            self.assertEqual([n for w, n in got if w == who], list(range(100)))
+        self.assertEqual((self.dir / "chat.md").read_text(encoding="utf-8").count("### ["), 400)
+
+    def test_a_half_written_line_does_not_swallow_the_next_one(self) -> None:
+        store = ViewerStore(self.dir)
+        store.append_event({"event": "message", "text": "one"})
+        with (self.dir / "chat.jsonl").open("ab") as f:
+            f.write(b'{"event": "message", "text": "the process died he')
+        store.append_event({"event": "message", "text": "two"})
+        self.assertEqual([e["text"] for e in store.read_all_events()], ["one", "two"])
+
+    def test_a_stuck_process_does_not_stop_the_others(self) -> None:
+        from parlens import filelock
+
+        holder = self._spawn(
+            "import sys, time; from pathlib import Path; from parlens.filelock import file_lock\n"
+            "with file_lock(Path(sys.argv[1]) / 'chat.lock') as ok:\n"
+            "    assert ok; print('ready', flush=True); time.sleep(60)\n"
+        )
+        store = ViewerStore(self.dir)
+        with mock.patch.object(filelock, "LOCK_WAIT_S", 0.3):
+            started = time.monotonic()
+            store.append_event({"event": "message", "text": "still logged"})
+            self.assertLess(time.monotonic() - started, 5)
+            self.assertEqual(self._records()[0]["text"], "still logged")
+            holder.kill()  # the system frees a dead process's lock
+            holder.wait()
+            with filelock.file_lock(self.dir / "chat.lock") as ok:
+                self.assertTrue(ok)
+
+    def test_text_that_is_not_valid_unicode_is_still_logged(self) -> None:
+        store = ViewerStore(self.dir)
+        store.append_event({"event": "message", "text": "bad \ud83c half emoji"})
+        self.assertEqual(len(self._records()), 1)
 
 
 class TestMultiProcessLive(unittest.TestCase):

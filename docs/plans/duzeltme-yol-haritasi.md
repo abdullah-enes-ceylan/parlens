@@ -28,7 +28,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 | 5 | Üç işletim sisteminde otomatik test | Küçük | Bitti (24 Aralık) |
 | — | **2.0.1 sürümü** | | Karar 2 |
 | 6 | agy'ye uzun istem | Orta | Bitti (24 Aralık) |
-| 7 | Log dosyasının bozulması | Orta | Bekliyor |
+| 7 | Log dosyasının bozulması | Orta | Bitti (24 Aralık) |
 | 8 | Süreçler ve Linux/macOS | Orta | Bekliyor |
 | 9 | Kurulum deneyimi ve belgeler | Küçük | Bekliyor |
 | 10 | Viewer rahatlığı | Orta | Bekliyor |
@@ -138,6 +138,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 - **[D]** Birden çok süreç aynı anda yoğun yazınca `chat.jsonl` satırları karışıyor (zorlama testinde 1600 kaydın yaklaşık 200'ü kayboldu).
 
 **Yapılacak:** Yazarken süreçler arası dosya kilidi. Aynı testte kayıp sıfır olmalı. Kilit alınamazsa agy işi etkilenmemeli.
+**Sonuç:** Ortak kilit dosyası (`chat.lock`, `filelock.py`). Dört süreçli testte eski kod 5 turun 5'inde bozdu, yenisi hiç bozmadı. Kilit 2 saniyede alınamazsa kayıt yine yazılır.
 `chat.jsonl`'in sınırsız büyümesi (arşivleme) ayrı konuşulacak.
 
 ### Adım 8: Süreçler ve Linux/macOS

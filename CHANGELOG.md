@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Events were lost or mixed up in `chat.jsonl` and `chat.md` when several Parlens processes (Claude, Codex, the service) wrote at the same moment on Windows. Writers now take turns with a file lock, which the system frees if a process crashes. If a process hangs with it, the others continue after 2 seconds.
+- A line left half-written by a crash no longer swallows the event after it.
+- A message with a broken emoji (half of a surrogate pair) is logged instead of dropped.
+
 ## 2.0.2
 
 ### Fixed
