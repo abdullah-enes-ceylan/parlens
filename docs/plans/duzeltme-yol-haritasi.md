@@ -25,7 +25,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 | 2b | İzin paneli | Orta | Bitti (24 Aralık) |
 | 3 | Çağıranın kimliği (Codex sorunları) | Orta | Bitti (24 Aralık), amblemlerle |
 | 4 | Kaybolan iş sonucu ve oda hataları | Küçük | Bitti (24 Aralık) |
-| 5 | Üç işletim sisteminde otomatik test | Küçük | Bekliyor |
+| 5 | Üç işletim sisteminde otomatik test | Küçük | Bitti (24 Aralık) |
 | — | **2.0.1 sürümü** | | Karar 2 |
 | 6 | agy'ye uzun istem | Orta | Bekliyor |
 | 7 | Log dosyasının bozulması | Orta | Bekliyor |
