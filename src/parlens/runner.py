@@ -202,7 +202,7 @@ def describe_step(step: dict[str, Any]) -> str:
             None,
         )
         if isinstance(target, str) and ("\\" in target or "/" in target) and len(target) > 60:
-            target = Path(target).name or target  # file paths: show just the file name
+            target = re.split(r"[\\/]", target.rstrip("\\/"))[-1] or target  # file paths: show just the file name
         return f"{name}: {_short(target, 80)}" if target else str(name)
     if stype == "agent_response":
         return "writing response"

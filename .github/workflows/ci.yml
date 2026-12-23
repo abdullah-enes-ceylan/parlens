@@ -36,14 +36,14 @@ jobs:
       matrix:
         os: [ubuntu-latest, windows-latest]
         python: ["3.11", "3.14"]
-        include: ${{ fromJSON(inputs.macos && '[{"os":"macos-latest","python":"3.13"}]' || '[]') }}
+        include: ${{ fromJSON((inputs.macos || startsWith(github.ref, 'refs/heads/ci/')) && '[{"os":"macos-latest","python":"3.13"}]' || '[]') }}
     defaults:
       run:
         shell: bash
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: ${{ matrix.python }}
 
