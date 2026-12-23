@@ -1925,6 +1925,34 @@ class TestService(unittest.TestCase):
         # Stop the bridge's fallback viewer for good (it keeps watching otherwise).
         self.assertEqual(self._post("/api/yield", {}, tok)[0], 200)
 
+    def test_message_text_never_reaches_an_inline_event_handler(self) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        # Message text used to sit inside onclick="copyText(this, '...')": an apostrophe broke
+        # the Copy button and a crafted message ran as code. Buttons now carry only data-*
+        # attributes, handled by one listener.
+        self.assertEqual(re.findall(r"""<[^<>]*\son[a-z]+\s*=\s*["'][^"']*""", HTML_PAGE), [])
+        self.assertIn('data-act="copy-event"', HTML_PAGE)
+        self.assertIn('data-act="copy-room"', HTML_PAGE)
+
+    def test_page_policy_only_allows_the_pages_own_script(self) -> None:
+        self._service("tok")
+        url = f"http://127.0.0.1:{self.cfg.viewer_port}/"
+        nonces = set()
+        for _ in range(2):
+            with urllib.request.urlopen(url, timeout=5) as r:
+                policy = r.headers["Content-Security-Policy"]
+                page = r.read().decode("utf-8")
+            script_src = re.search(r"script-src ([^;]*)", policy)
+            self.assertIsNotNone(script_src)
+            nonce = re.fullmatch(r"'nonce-([A-Za-z0-9_-]{16,})'", script_src[1].strip())
+            self.assertIsNotNone(nonce, "script-src must be the nonce only (no 'unsafe-inline')")
+            tags = re.findall(r"<script\b[^>]*>", page)
+            self.assertTrue(tags)
+            self.assertEqual(set(tags), {f'<script nonce="{nonce[1]}">'})
+            nonces.add(nonce[1])
+        self.assertEqual(len(nonces), 2, "the nonce must be new for every page load")
+
     def test_viewer_serves_its_own_fonts_and_loads_nothing_from_outside(self) -> None:
         from parlens.viewer import HTML_PAGE
 

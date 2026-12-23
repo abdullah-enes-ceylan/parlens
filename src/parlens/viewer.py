@@ -8,6 +8,7 @@ import html
 import json
 import logging
 import os
+import secrets
 import socket
 import sys
 import threading
@@ -551,6 +552,13 @@ class ViewerStore:
 
 
 # --- Upgraded HTML / CSS / JS Live Viewer -----------------------------------
+
+# Only the page's own <script> (it carries this load's nonce) may run: text from a message
+# can't become code even if it were ever rendered without escaping.
+PAGE_CSP = (
+    "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+    "font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'"
+)
 
 HTML_PAGE = r"""<!DOCTYPE html>
 <html lang="en" data-theme="dark">
@@ -1205,7 +1213,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   </main>
 </div>
 
-<script>
+<script nonce="__PARLENS_NONCE__">
 // Write requests carry the token the server embedded in this page (X-Parlens-Token);
 // a page from another site can't read it, so it can't make them.
 const PARLENS_TOKEN = (document.querySelector('meta[name="parlens-token"]') || {}).content || "";
@@ -1529,7 +1537,7 @@ initSidebarControls();
 function escHtml(s) {
   return String(s ?? "")
     .replace(/&/g, "&amp;").replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+    .replace(/>/g, "&gt;").replace(/"/g, "&quot;").replace(/'/g, "&#39;");
 }
 
 function renderMarkdown(md) {
@@ -1555,7 +1563,7 @@ function renderMarkdown(md) {
   };
 
   const renderCode = (blk) =>
-    `<div class="code-wrap"><div class="code-bar"><span>${escHtml(blk.lang)}</span><button class="btn sm ghost" style="height:22px;padding:0 6px" onclick="copyCode(this)">${t("copy")}</button></div><pre><code>${escHtml(blk.code)}</code></pre></div>`;
+    `<div class="code-wrap"><div class="code-bar"><span>${escHtml(blk.lang)}</span><button class="btn sm ghost" style="height:22px;padding:0 6px" data-act="copy-code">${t("copy")}</button></div><pre><code>${escHtml(blk.code)}</code></pre></div>`;
 
   for (const line of lines) {
     const m = line.match(/^\u0000CODE(\d+)\u0000$/);
@@ -1591,34 +1599,52 @@ function renderMarkdown(md) {
   return out.join("\n").replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => renderCode(codeBlocks[Number(idx)]));
 }
 
-window.copyCode = function(btn) {
-  const code = btn.closest(".code-wrap").querySelector("code")?.textContent || "";
-  navigator.clipboard?.writeText(code).then(() => {
+function copyToClipboard(btn, text) {
+  navigator.clipboard?.writeText(text).then(() => {
+    // Remember the label once, so a second click can't restore "Copied" as the label.
+    if (btn.dataset.label === undefined) btn.dataset.label = btn.textContent;
     btn.textContent = t("copied");
-    setTimeout(() => { btn.textContent = t("copy"); }, 1400);
+    clearTimeout(btn._copyTimer);
+    btn._copyTimer = setTimeout(() => {
+      btn.textContent = btn.dataset.label;
+      delete btn.dataset.label;
+    }, 1400);
   });
-};
+}
 
-window.copyText = function(btn, encoded) {
-  const txt = decodeURIComponent(encoded);
-  navigator.clipboard?.writeText(txt).then(() => {
-    const prev = btn.textContent;
-    btn.textContent = t("copied");
-    setTimeout(() => { btn.textContent = prev; }, 1400);
-  });
-};
-
-window.toggleCollapse = function(seq) {
+function toggleCollapse(seq) {
   if (state.collapsedCards.has(seq)) state.collapsedCards.delete(seq);
   else state.collapsedCards.add(seq);
   render();
-};
+}
 
-window.cancelJob = async function(btn, jobId) {
+async function cancelJob(btn, jobId) {
   btn.disabled = true;
   btn.textContent = t("cancelling");
   try { await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (_) {}
+}
+
+// Buttons inside rendered messages say what they do in data-act and which message they
+// belong to in data-seq; the text itself is read from state. Never put message text into an
+// inline handler (onclick="..."): it would run as code. The page's CSP blocks those as well.
+const CARD_ACTIONS = {
+  "copy-event": btn => copyMessage(btn, state.events),
+  "copy-room": btn => copyMessage(btn, state.roomMessages),
+  "copy-code": btn => copyToClipboard(btn, btn.closest(".code-wrap")?.querySelector("code")?.textContent || ""),
+  "copy-id": btn => copyToClipboard(btn, btn.dataset.id),
+  "collapse": btn => toggleCollapse(Number(btn.dataset.seq)),
+  "cancel-job": btn => cancelJob(btn, btn.dataset.job),
 };
+
+function copyMessage(btn, messages) {
+  const msg = messages.find(m => String(m._seq) === btn.dataset.seq);
+  if (msg) copyToClipboard(btn, String(msg.text || ""));
+}
+
+document.addEventListener("click", (e) => {
+  const btn = e.target.closest?.("[data-act]");
+  if (btn && Object.hasOwn(CARD_ACTIONS, btn.dataset.act)) CARD_ACTIONS[btn.dataset.act](btn);
+});
 
 function folderName(p) {
   if (!p) return "-";
@@ -1845,17 +1871,15 @@ function render() {
     if (typeof ev.tokens === "number") badges.push(`<span class="badge">${ev.tokens.toLocaleString()} tok</span>`);
     if (typeof ev.steps === "number" && ev.steps > 0) badges.push(`<span class="badge">${ev.steps} ${t("stepsDone")}</span>`);
     if (ev.conversation_id) {
-      const encConv = encodeURIComponent(ev.conversation_id);
-      badges.push(`<span class="badge clickable" title="Copy conversation_id" onclick="copyText(this, '${encConv}')">${escHtml(ev.conversation_id.slice(0, 8))}</span>`);
+      badges.push(`<span class="badge clickable" title="Copy conversation_id" data-act="copy-id" data-id="${escHtml(ev.conversation_id)}">${escHtml(ev.conversation_id.slice(0, 8))}</span>`);
     }
 
     const rawText = String(ev.text || "");
     const isLong = rawText.length > 1400;
     const isCollapsed = isLong && state.collapsedCards.has(ev._seq);
     const collapseCls = isCollapsed ? "collapsed" : "";
-    const encText = encodeURIComponent(rawText);
     const collapseBtn = isLong
-      ? `<button class="btn sm ghost" style="height:24px;padding:0 7px" onclick="toggleCollapse(${ev._seq})">${isCollapsed ? t("expand") : t("collapse")}</button>`
+      ? `<button class="btn sm ghost" style="height:24px;padding:0 7px" data-act="collapse" data-seq="${escHtml(ev._seq)}">${isCollapsed ? t("expand") : t("collapse")}</button>`
       : "";
 
     const alignCls = isReq ? "msg-claude" : (isFallback ? "msg-bridge" : "msg-agy");
@@ -1866,8 +1890,8 @@ function render() {
           ${badges.join("")}
           <span class="card-actions">
             ${collapseBtn}
-            <button class="btn sm ghost" style="height:24px;padding:0 7px" onclick="copyText(this, '${encText}')">${t("copy")}</button>
-            <span class="time">${fmtTime(ev.ts)}</span>
+            <button class="btn sm ghost" style="height:24px;padding:0 7px" data-act="copy-event" data-seq="${escHtml(ev._seq)}">${t("copy")}</button>
+            <span class="time">${escHtml(fmtTime(ev.ts))}</span>
           </span>
         </div>
         <div class="card-body ${collapseCls}">${renderMarkdown(rawText)}</div>
@@ -1885,7 +1909,7 @@ function render() {
         continue;
       }
       const cancelBtn = ev.job_id
-        ? `<button class="btn sm destructive" onclick="cancelJob(this, '${escHtml(ev.job_id)}')">${t("cancelJob")}</button>`
+        ? `<button class="btn sm destructive" data-act="cancel-job" data-job="${escHtml(ev.job_id)}">${t("cancelJob")}</button>`
         : "";
       parts.push(`
         <article class="card pending" data-pending-ts="${escHtml(ev.ts)}" data-turn="${escHtml(ev.turn_id)}">
@@ -2284,15 +2308,14 @@ function renderRoomFeedDom() {
     if (m.model) badges.push(`<span class="badge">${escHtml(m.model)}</span>`);
     if (m.partial) badges.push(`<span class="badge err" title="${escHtml(t("roomPartialTip"))}">${escHtml(t("roomPartial"))}</span>`);
     if (typeof m.elapsed_s === "number") badges.push(`<span class="badge">${m.elapsed_s.toFixed(1)}s</span>`);
-    const enc = encodeURIComponent(String(m.text || ""));
     parts.push(`
       <article class="card ${alignCls}">
         <div class="card-head">
           <span class="role"><span class="role-dot ${dotCls}"></span>${label}</span>
           ${badges.join("")}
           <span class="card-actions">
-            <button class="btn sm ghost" style="height:24px;padding:0 7px" onclick="copyText(this, '${enc}')">${t("copy")}</button>
-            <span class="time">${fmtTime(m.ts)}</span>
+            <button class="btn sm ghost" style="height:24px;padding:0 7px" data-act="copy-room" data-seq="${escHtml(m._seq)}">${t("copy")}</button>
+            <span class="time">${escHtml(fmtTime(m.ts))}</span>
           </span>
         </div>
         <div class="card-body">${renderMarkdown(m.text)}</div>
@@ -2690,12 +2713,17 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         # Never write HTTP access logs to stdout (reserved for MCP stdio).
         log.debug("viewer " + format, *args)
 
-    def _send_bytes(self, body: bytes, content_type: str, status: int = 200) -> None:
+    def _send_bytes(
+        self, body: bytes, content_type: str, status: int = 200, headers: dict[str, str] | None = None
+    ) -> None:
         self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        for name, value in (headers or {}).items():
+            self.send_header(name, value)
         self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
@@ -2782,8 +2810,13 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         store = self.server.store
 
         if path in ("/", "/index.html"):
+            nonce = secrets.token_urlsafe(16)
             page = HTML_PAGE.replace("__PARLENS_TOKEN__", html.escape(self.server.token or "", quote=True), 1)
-            self._send_bytes(page.encode("utf-8"), "text/html; charset=utf-8")
+            page = page.replace("__PARLENS_NONCE__", nonce, 1)
+            self._send_bytes(
+                page.encode("utf-8"), "text/html; charset=utf-8",
+                headers={"Content-Security-Policy": PAGE_CSP.format(nonce=nonce)},
+            )
             return
         if path.startswith("/fonts/"):
             name = path[len("/fonts/"):]
