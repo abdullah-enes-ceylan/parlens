@@ -91,6 +91,9 @@ def _cmd_init(args: argparse.Namespace) -> int:
         port_raw = input(f"Live viewer port [{args.port}]: ").strip()
         port = int(port_raw) if port_raw.isdigit() else args.port
 
+    # Absolute: a relative folder would mean another place wherever Parlens is started.
+    roots = [str(Path(r).expanduser().resolve()) for r in roots]
+
     cfg = {
         "agy_path": None,
         "allowed_roots": roots,

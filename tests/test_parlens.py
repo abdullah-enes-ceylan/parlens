@@ -983,6 +983,13 @@ class TestConfigSafety(unittest.TestCase):
         with self.assertRaises(BridgeError):
             runner.check_folder(str(self.other))
 
+    def test_init_saves_absolute_folders(self) -> None:
+        os.chdir(self.proj.parent)
+        rc, out = self._cli("init", "--non-interactive", "--roots", self.proj.name, "~")
+        self.assertEqual(rc, 0, out)
+        saved = json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"]
+        self.assertEqual(saved, [str(self.proj), str(Path("~").expanduser().resolve())])
+
     def test_init_with_a_custom_path_tells_the_client_about_it(self) -> None:
         target = self.root / "mine.json"
         rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj), "-o", str(target))
@@ -2628,6 +2635,13 @@ class TestService(unittest.TestCase):
             self.assertEqual(set(tags), {f'<script nonce="{nonce[1]}">'})
             nonces.add(nonce[1])
         self.assertEqual(len(nonces), 2, "the nonce must be new for every page load")
+
+    def test_starting_the_viewer_does_not_wait_for_dns(self) -> None:
+        # http.server looks up the host's full name when it binds; on macOS that can take
+        # longer than `parlens service start` waits.
+        with mock.patch("socket.getfqdn", side_effect=AssertionError("DNS lookup")):
+            srv = self._service("tok")
+        self.assertEqual(srv.server_port, self.cfg.viewer_port)
 
     def test_viewer_serves_its_own_fonts_and_loads_nothing_from_outside(self) -> None:
         from parlens.viewer import HTML_PAGE

@@ -10,6 +10,7 @@ import logging
 import os
 import secrets
 import socket
+import socketserver
 import sys
 import threading
 import time
@@ -2768,7 +2769,10 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
     def server_bind(self) -> None:
         if IS_WINDOWS and hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
             self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-        super().server_bind()
+        # Not HTTPServer.server_bind: it also looks up the host's full name (socket.getfqdn),
+        # which we don't use and which can block for half a minute on macOS.
+        socketserver.TCPServer.server_bind(self)
+        self.server_name, self.server_port = self.server_address[:2]
 
     def __init__(
         self,

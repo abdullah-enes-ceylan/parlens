@@ -70,3 +70,7 @@ jobs:
           python -c "import urllib.request as u; [u.urlopen('http://127.0.0.1:8791'+p).read() for p in ('/', '/fonts/Geist-Variable.woff2', '/icons/codex.svg', '/api/health')]"
           parlens service status
           parlens service stop
+
+      - name: Show the service log
+        if: failure()
+        run: cat ~/.parlens/logs/service.log || true
