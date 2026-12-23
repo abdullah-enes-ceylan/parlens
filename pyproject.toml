@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "parlens"
-version = "2.0.0"
+dynamic = ["version"]
 description = "Hand off work from Claude, Codex or any MCP client to Google Antigravity CLI, and watch every step in a live local viewer."
 readme = "README.md"
 license = "MIT"
@@ -44,6 +44,9 @@ parlens-viewer = "parlens.viewer:main"
 # Legacy command names from before the rename (agy-lens -> Parlens).
 agy-lens = "parlens.cli:main"
 agy-lens-viewer = "parlens.viewer:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "parlens.__version__" }
 
 [tool.setuptools.packages.find]
 where = ["src"]

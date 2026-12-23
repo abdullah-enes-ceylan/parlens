@@ -17,7 +17,8 @@ from pathlib import Path
 from unittest import mock
 
 _SRC = Path(__file__).resolve().parents[1] / "src"
-if str(_SRC) not in sys.path:
+# PARLENS_TEST_INSTALLED=1 (CI) tests the installed package instead of this checkout.
+if not os.environ.get("PARLENS_TEST_INSTALLED") and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
 from parlens.config import BridgeConfig, load_config  # noqa: E402

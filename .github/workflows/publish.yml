@@ -10,8 +10,15 @@ permissions:
   contents: read
 
 jobs:
+  test:
+    name: Test
+    uses: ./.github/workflows/ci.yml
+    with:
+      macos: true
+
   build:
-    name: Test and build distribution
+    name: Build distribution
+    needs: test
     runs-on: ubuntu-latest
     steps:
       - name: Checkout repository
@@ -22,16 +29,19 @@ jobs:
         with:
           python-version: "3.11"
 
-      - name: Install dependencies and build tools
-        run: |
-          python -m pip install --upgrade pip
-          pip install -e . build twine
-
-      - name: Run unit tests
-        run: python -m unittest discover -s tests
+      - name: Install build tools
+        run: python -m pip install --upgrade pip build twine
 
       - name: Build sdist and wheel
         run: python -m build
+
+      - name: Check that the tag matches the package version
+        if: github.ref_type == 'tag'
+        run: |
+          test -f "dist/parlens-${GITHUB_REF_NAME#v}.tar.gz" || {
+            echo "::error::Tag $GITHUB_REF_NAME does not match __version__ in src/parlens/__init__.py ($(ls dist))"
+            exit 1
+          }
 
       - name: Validate distributions
         run: twine check --strict dist/*

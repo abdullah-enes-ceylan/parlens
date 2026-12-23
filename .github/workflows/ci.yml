@@ -1,0 +1,72 @@
+name: Tests
+
+# Builds the package, installs it and runs the tests against the installed copy, so a file
+# missing from the package fails here and not on a user's machine.
+
+on:
+  push:
+    branches: [main, "ci/**"] # ci/**: to try a change on every system before merging it
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      macos:
+        description: Also test on macOS (uses the most Actions minutes)
+        type: boolean
+        default: true
+  workflow_call: # the release workflow runs everything, macOS included
+    inputs:
+      macos:
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}-tests
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: ${{ matrix.os }}, Python ${{ matrix.python }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+        python: ["3.11", "3.14"]
+        include: ${{ fromJSON(inputs.macos && '[{"os":"macos-latest","python":"3.13"}]' || '[]') }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+
+      - name: Build and install the package
+        run: |
+          python -m pip install --quiet --upgrade pip build
+          python -m build --wheel
+          python -m pip install --quiet dist/*.whl
+
+      - name: Run the tests against the installed package
+        env:
+          PARLENS_TEST_INSTALLED: "1"
+          PYTHONUTF8: "1"
+        run: python -m unittest discover -s tests
+
+      - name: Start, use and stop the installed commands
+        run: |
+          cd "$RUNNER_TEMP"
+          mkdir -p project
+          parlens --version
+          parlens init --non-interactive --roots project --port 8791
+          parlens allow
+          parlens service start
+          python -c "import urllib.request as u; [u.urlopen('http://127.0.0.1:8791'+p).read() for p in ('/', '/fonts/Geist-Variable.woff2', '/icons/codex.svg', '/api/health')]"
+          parlens service status
+          parlens service stop
