@@ -7,14 +7,78 @@ import json
 import shutil
 import sys
 from pathlib import Path
+from typing import Any
 
 from . import __version__
-from .config import default_config_home, load_config
+from .config import (
+    ConfigError,
+    default_config_home,
+    env,
+    find_config_file,
+    load_config,
+    read_config_file,
+)
+from .live import _replace_with_retry
+
+
+def _write_config(path: Path, data: dict[str, Any]) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    _replace_with_retry(tmp, path)  # a running bridge never reads a half-written file
+
+
+def _cmd_allow(args: argparse.Namespace) -> int:
+    """List, add or remove allowed folders. Deliberately only a command, never an MCP tool:
+    an agent must not be able to widen its own access."""
+    if args.config:
+        path = Path(args.config).expanduser().resolve()
+        if not path.is_file():
+            raise ConfigError(f"Config file not found: {path}")
+    else:
+        path = find_config_file() or (default_config_home() / "config.json")
+    data = read_config_file(path) if path.is_file() else {}
+    roots = [str(r) for r in data.get("allowed_roots") or []]
+
+    changed = False
+    for raw in args.folders:
+        folder = Path(raw).expanduser().resolve()
+        same = [r for r in roots if Path(r).expanduser().resolve() == folder]
+        if args.remove:
+            if not same:
+                print(f"Not in the list: {folder}")
+                return 2
+            roots = [r for r in roots if r not in same]
+        elif not folder.is_dir():
+            print(f"Folder not found: {folder}")
+            return 2
+        elif same:
+            continue
+        else:
+            roots.append(str(folder))
+            if Path.home().resolve().is_relative_to(folder):
+                print(f"Note: {folder} contains your whole home folder, including private files.")
+        changed = True
+    if changed:
+        data["allowed_roots"] = roots
+        _write_config(path, data)
+
+    print(f"Allowed folders in {path}:")
+    for r in roots:
+        print(f"  {r}" + ("" if Path(r).expanduser().is_dir() else "   (not found)"))
+    if not roots:
+        print("  (none: only the folder Parlens is started in, never the whole home folder)")
+    if changed:
+        print("Running Parlens servers use the new list from their next call.")
+    if env("ALLOWED_ROOTS"):
+        print("Note: PARLENS_ALLOWED_ROOTS is set here and overrides this list.")
+    return 0
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
     target = Path(args.output).expanduser() if args.output else (default_config_home() / "config.json")
-    target.parent.mkdir(parents=True, exist_ok=True)
+    is_default = target.resolve() == (default_config_home() / "config.json").resolve()
+    target = target.resolve()
 
     print(f"parlens v{__version__} setup")
     print("-" * 40)
@@ -54,22 +118,23 @@ def _cmd_init(args: argparse.Namespace) -> int:
         "allow_agy_slash_commands": False,
         "log_dir": None,
     }
-    target.write_text(json.dumps(cfg, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if target.is_file():
+        backup = target.with_name(target.name + ".bak")
+        shutil.copyfile(target, backup)
+        print(f"\nThe previous config was kept as: {backup}")
+    _write_config(target, cfg)
     print(f"\nSaved config to: {target}")
 
     python_exe = sys.executable
-    snippet = {
-        "mcpServers": {
-            "parlens": {
-                "command": python_exe,
-                "args": ["-m", "parlens"],
-            }
-        }
-    }
+    entry: dict[str, Any] = {"command": python_exe, "args": ["-m", "parlens"]}
+    if not is_default:  # Parlens only finds the default path by itself
+        entry["env"] = {"PARLENS_CONFIG": str(target)}
+    snippet = {"mcpServers": {"parlens": entry}}
     print("\nClaude Desktop / MCP client config snippet:")
     print(json.dumps(snippet, indent=2))
     print("\nClaude Code quick add:")
-    print(f'  claude mcp add -s user parlens -- "{python_exe}" -m parlens')
+    env_arg = "" if is_default else f'-e PARLENS_CONFIG="{target}" '
+    print(f'  claude mcp add -s user parlens {env_arg}-- "{python_exe}" -m parlens')
     return 0
 
 
@@ -147,10 +212,23 @@ def main(argv: list[str] | None = None) -> int:
     p_init.add_argument("--no-npm", action="store_true", help="Disable optional npm tools.")
     p_init.add_argument("--non-interactive", action="store_true", help="Write config without prompting.")
 
+    p_allow = sub.add_parser("allow", help="Allow Parlens to work in a folder (without a folder: show the list).")
+    p_allow.add_argument("folders", nargs="*", metavar="folder", help="Folder to allow, with everything in it.")
+    p_allow.add_argument("--remove", action="store_true", help="Remove the folder from the list instead.")
+    p_allow.add_argument("--config", default=None, help="Config file to change (default: the one Parlens finds).")
+
     sub.add_parser("doctor", help="Check environment, agy CLI, allowed roots, and viewer status.")
 
     args = parser.parse_args(argv)
+    try:
+        return _run(args, parser)
+    except ConfigError as e:
+        # stderr: stdout belongs to the MCP protocol when a client started us.
+        print(e, file=sys.stderr)
+        return 2
 
+
+def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command in (None, "serve"):
         from .server import run_mcp_server
         run_mcp_server()
@@ -167,6 +245,9 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.command == "init":
         return _cmd_init(args)
+
+    if args.command == "allow":
+        return _cmd_allow(args)
 
     if args.command == "doctor":
         return _cmd_doctor(args)

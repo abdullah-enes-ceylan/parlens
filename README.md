@@ -54,7 +54,17 @@ python -m venv .venv
 parlens init
 ```
 
-This creates `~/.parlens/config.json` (or `./config.json` if you pass `-o config.json`) and prints ready-to-paste snippets for **Claude Desktop** and **Claude Code**.
+This creates `~/.parlens/config.json` and prints ready-to-paste snippets for **Claude Desktop** and **Claude Code**. With `-o other/path.json` the snippets also pass that path as `PARLENS_CONFIG`.
+
+Parlens only works in the folders you allow (and everything inside them). To add one later:
+
+```bash
+parlens allow ~/Projects/new-app            # add a folder
+parlens allow                               # show the list
+parlens allow --remove ~/Projects/new-app   # take it back
+```
+
+Running Parlens servers pick the change up on their next call, without a restart. An agent that asks for another folder gets an error with the exact command for you to run; there is no tool that lets an agent allow folders itself.
 
 ### 3. Verify Environment
 
@@ -158,7 +168,9 @@ Features included in the viewer:
 
 ## Configuration
 
-Copy [`config.example.json`](config.example.json) to `config.json` (in the project folder or `~/.parlens/config.json`).
+Copy [`config.example.json`](config.example.json) to `config.json` at `~/.parlens/config.json`, or anywhere else and set `PARLENS_CONFIG` to its path. A `config.json` in the folder Parlens happens to be started in is **not** read (it usually belongs to your project); a source checkout also reads the one in its own root.
+
+A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value stops Parlens with a message instead of falling back to defaults. Without any `allowed_roots`, only the folder Parlens was started in is allowed, and none at all if that is your home folder or above it.
 
 ```json
 {

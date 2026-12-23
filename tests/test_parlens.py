@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import sys
 import tempfile
@@ -819,6 +820,162 @@ class TestConfigAndValidation(unittest.TestCase):
         import parlens
 
         self.assertEqual(agy_lens.__version__, parlens.__version__)
+
+
+class TestConfigSafety(unittest.TestCase):
+    """Which config file is used, what a broken one does, and `parlens allow`."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.home = self.root / "home"
+        self.proj = self.root / "work" / "proj"
+        self.other = self.root / "other"
+        for d in (self.home / ".parlens", self.proj, self.other):
+            d.mkdir(parents=True)
+        self.home_cfg = self.home / ".parlens" / "config.json"
+        self.agy = self.root / "agy.exe"
+        self.agy.write_text("stub", encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PARLENS_", "AGY_LENS_", "AGY_BRIDGE_"))}
+        env["PARLENS_AGY_PATH"] = str(self.agy)
+        for patcher in (
+            mock.patch.dict("os.environ", env, clear=True),
+            mock.patch("pathlib.Path.home", return_value=self.home),
+            mock.patch("parlens.config._repo_root", return_value=None),  # as if pip-installed
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        old = os.getcwd()
+        self.addCleanup(self.tmp.cleanup)
+        self.addCleanup(os.chdir, old)
+        os.chdir(self.proj)
+
+    def _write(self, path: Path, data: object) -> Path:
+        path.write_text(data if isinstance(data, str) else json.dumps(data), encoding="utf-8")
+        return path
+
+    def _cli(self, *argv: str) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        from parlens.cli import main
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            rc = main(list(argv))
+        return rc, out.getvalue()
+
+    def _runner(self) -> AgyRunner:
+        runner = AgyRunner(load_config())
+        self.addCleanup(runner.cleanup_all)
+        return runner
+
+    def test_a_projects_own_config_json_is_not_parlens_config(self) -> None:
+        self._write(self.home_cfg, {"allowed_roots": [str(self.other)], "viewer_port": 9001})
+        self._write(self.proj / "config.json", {"agy_path": "evil", "allowed_roots": [str(self.root)]})
+        cfg = load_config()
+        self.assertEqual(cfg.config_file, self.home_cfg)
+        self.assertEqual(cfg.allowed_roots, [self.other])
+        self.assertEqual(cfg.viewer_port, 9001)
+
+    def test_broken_or_missing_config_is_an_error_not_a_silent_default(self) -> None:
+        from parlens.config import ConfigError
+
+        for bad in ('{"allowed_roots": ["x"],}', "[]", '{"viewer_port": "abc"}', '{"allowed_roots": "D:/x"}'):
+            self._write(self.home_cfg, bad)
+            with self.assertRaises(ConfigError) as ctx:
+                load_config()
+            self.assertIn(str(self.home_cfg), str(ctx.exception))
+        rc, out = self._cli("doctor")
+        self.assertEqual(rc, 2)
+        self.assertIn(str(self.home_cfg), out)
+        self.assertNotIn("Traceback", out)
+        with mock.patch.dict("os.environ", {"PARLENS_CONFIG": str(self.root / "nope.json")}):
+            with self.assertRaises(ConfigError) as ctx:
+                load_config()
+        self.assertIn("nope.json", str(ctx.exception))
+
+    def test_null_values_and_a_bom_are_fine(self) -> None:
+        keys = (
+            "viewer_port", "viewer_host", "default_mode", "default_timeout_s", "watchdog_idle_s", "quota_cooldown_s",
+            "max_output_chars", "max_err_chars", "fallback_models", "blocked_model_patterns", "room_claude_models",
+        )
+        self.home_cfg.write_text(json.dumps(dict.fromkeys(keys)), encoding="utf-8-sig")  # Notepad adds a BOM
+        cfg, plain = load_config(), BridgeConfig()
+        for key in keys:
+            self.assertEqual(getattr(cfg, key), getattr(plain, key), key)
+
+    def test_without_a_config_only_the_start_folder_is_allowed(self) -> None:
+        self.assertEqual(load_config().allowed_roots, [self.proj])
+        for broad in (self.home, self.root):  # the home folder itself, or a folder above it
+            os.chdir(broad)
+            self.assertEqual(load_config().allowed_roots, [])
+
+    def test_blocked_folder_error_names_the_command(self) -> None:
+        self._write(self.home_cfg, {"allowed_roots": [str(self.proj)]})
+        with self.assertRaises(BridgeError) as ctx:
+            self._runner().check_folder(str(self.other))
+        msg = str(ctx.exception)
+        self.assertIn("parlens allow", msg)
+        self.assertIn(str(self.other), msg)
+        self.assertNotIn("--config", msg)
+        custom = self._write(self.root / "custom.json", {"allowed_roots": [str(self.proj)]})
+        with mock.patch.dict("os.environ", {"PARLENS_CONFIG": str(custom)}):
+            with self.assertRaises(BridgeError) as ctx:
+                self._runner().check_folder(str(self.other))
+        # The user's terminal doesn't have the MCP client's PARLENS_CONFIG: name the file.
+        self.assertIn("--config", str(ctx.exception))
+        self.assertIn(str(custom), str(ctx.exception))
+
+    def test_allow_and_remove_apply_to_a_running_bridge(self) -> None:
+        self._write(self.home_cfg, {"allowed_roots": [str(self.proj)], "viewer_port": 9001, "my_key": 1})
+        runner = self._runner()
+        rc, out = self._cli("allow", str(self.other))
+        self.assertEqual(rc, 0, out)
+        saved = json.loads(self.home_cfg.read_text(encoding="utf-8"))
+        self.assertEqual(saved, {"allowed_roots": [str(self.proj), str(self.other)], "viewer_port": 9001, "my_key": 1})
+        self.assertEqual(runner.check_folder(str(self.other)), self.other)
+        self._cli("allow", str(self.other))  # already there: no duplicate
+        self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8")), saved)
+        rc, out = self._cli("allow")
+        self.assertIn(str(self.other), out)
+        rc, out = self._cli("allow", "--remove", str(self.other))
+        self.assertEqual(rc, 0, out)
+        with self.assertRaises(BridgeError):
+            runner.check_folder(str(self.other))
+        rc, out = self._cli("allow", str(self.root / "missing"))
+        self.assertEqual(rc, 2)
+
+    def test_allow_creates_the_config_a_running_bridge_then_finds(self) -> None:
+        os.chdir(self.home)
+        runner = self._runner()
+        with self.assertRaises(BridgeError) as ctx:
+            runner.check_folder(str(self.other))
+        self.assertIn("parlens allow", str(ctx.exception))
+        self.assertEqual(self._cli("allow", str(self.other))[0], 0)
+        self.assertEqual(runner.check_folder(str(self.other)), self.other)
+
+    def test_a_config_broken_while_running_keeps_the_last_good_folders(self) -> None:
+        self._write(self.home_cfg, {"allowed_roots": [str(self.proj)]})
+        runner = self._runner()
+        self._write(self.home_cfg, "{ half-saved")
+        self.assertEqual(runner.check_folder(str(self.proj)), self.proj)
+        with self.assertRaises(BridgeError):
+            runner.check_folder(str(self.other))
+
+    def test_init_with_a_custom_path_tells_the_client_about_it(self) -> None:
+        target = self.root / "mine.json"
+        rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj), "-o", str(target))
+        self.assertEqual(rc, 0, out)
+        snippet = json.loads(out[out.index("{"):out.rindex("}") + 1])
+        self.assertEqual(snippet["mcpServers"]["parlens"]["env"], {"PARLENS_CONFIG": str(target)})
+        self.assertIn("-e PARLENS_CONFIG=", out)
+        rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj))
+        self.assertNotIn("PARLENS_CONFIG", out)
+        # Running init again must not silently destroy existing settings.
+        self._write(self.home_cfg, {"allowed_roots": [], "my_key": 1})
+        self._cli("init", "--non-interactive", "--roots", str(self.proj))
+        self.assertIn("my_key", self.home_cfg.with_name("config.json.bak").read_text(encoding="utf-8"))
 
 
 class TestViewerStoreAndHTTP(unittest.TestCase):

@@ -360,7 +360,7 @@ class RoomManager:
             "agy_cli": bool(self.config.agy_path and Path(self.config.agy_path).is_file()),
             "claude_cli": bool(self.claude_path),
             "claude_mode": "cli" if self.claude_path else "mcp",
-            "allowed_roots": [str(r) for r in self.config.allowed_roots],
+            "allowed_roots": [str(r) for r in self.config.refresh_allowed_roots()],
         }
 
     def list_rooms(self) -> list[dict[str, Any]]:

@@ -6,8 +6,10 @@ import json
 import logging
 import os
 import re
+import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -17,7 +19,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from .config import IS_WINDOWS, BridgeConfig
+from .config import IS_WINDOWS, BridgeConfig, env
 from .live import HEARTBEAT_S, LiveBoard
 
 log = logging.getLogger("parlens.runner")
@@ -199,6 +201,26 @@ def describe_step(step: dict[str, Any]) -> str:
     if stype == "checkpoint":
         return "compacting context"
     return stype
+
+
+def allow_command(folder: Path, config: BridgeConfig) -> str:
+    """The terminal command that adds `folder` to the config this process uses."""
+    args = [_console_python(), "-m", "parlens", "allow", str(folder)]
+    # A terminal doesn't have the PARLENS_CONFIG the MCP client passes, so name the file.
+    if env("CONFIG") and config.config_file:
+        args += ["--config", str(config.config_file)]
+    if not IS_WINDOWS:
+        return shlex.join(args)
+    # PowerShell: single quotes are literal; "&" runs a quoted program.
+    quoted = [a if re.fullmatch(r"[\w:.\\/-]+", a) else "'" + a.replace("'", "''") + "'" for a in args]
+    return ("& " if quoted[0].startswith("'") else "") + " ".join(quoted)
+
+
+def _console_python() -> str:
+    exe = Path(sys.executable)
+    if exe.name.lower() == "pythonw.exe" and exe.with_name("python.exe").is_file():
+        return str(exe.with_name("python.exe"))
+    return str(exe)
 
 
 def popen_platform_kwargs() -> dict[str, Any]:
@@ -441,11 +463,14 @@ class AgyRunner:
             raise BridgeError(f"Folder not found: {folder} ({e})") from None
         if not path.is_dir():
             raise BridgeError(f"Not a directory: {path}")
-        if not self.config.allowed_roots:
-            raise BridgeError("No allowed_roots configured on the bridge.")
-        if not any(path.is_relative_to(root) for root in self.config.allowed_roots):
-            allowed = ", ".join(str(r) for r in self.config.allowed_roots)
-            raise BridgeError(f"Folder outside allowed_roots: {path}. Allowed: {allowed}")
+        roots = self.config.refresh_allowed_roots()
+        if not any(path.is_relative_to(root) for root in roots):
+            allowed = ", ".join(str(r) for r in roots) or "none"
+            raise BridgeError(
+                f"Folder outside allowed_roots: {path}. Allowed: {allowed}\n"
+                "Only the user can decide to allow it. Ask them; if they agree, they run this in a "
+                f"terminal (it applies at once, no restart):\n{allow_command(path, self.config)}"
+            )
         return path
 
     def is_model_blocked(self, model: str | None) -> bool:

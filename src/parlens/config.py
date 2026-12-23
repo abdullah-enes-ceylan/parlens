@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -11,7 +12,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+log = logging.getLogger("parlens.config")
+
 IS_WINDOWS = sys.platform == "win32"
+
+
+class ConfigError(Exception):
+    """The config file can't be used. Never fall back to defaults instead: that would drop
+    the user's allowed_roots and blocklist without a word."""
 
 # Environment variable prefixes, newest first. The project was renamed
 # agy-bridge -> agy-lens -> Parlens; the old prefixes keep working.
@@ -82,14 +90,20 @@ def discover_agy_path(configured: str | None = None) -> str | None:
 
 
 def find_config_file() -> Path | None:
-    """Find config.json by priority: env var -> cwd -> repo root -> ~/.parlens (or legacy ~/.agy-lens)."""
+    """Find config.json by priority: PARLENS_CONFIG -> repo root -> ~/.parlens (or legacy ~/.agy-lens).
+
+    The current folder is deliberately not searched: MCP clients start Parlens inside the
+    user's project, and that project's own config.json could then replace the user's
+    settings (including agy_path, the program Parlens runs).
+    """
     env_path = env("CONFIG")
     if env_path:
         p = Path(env_path).expanduser()
-        if p.is_file():
-            return p
+        if not p.is_file():
+            raise ConfigError(f"PARLENS_CONFIG points to a file that doesn't exist: {p}")
+        return p
 
-    candidates = [Path.cwd() / "config.json"]
+    candidates = []
     root = _repo_root()
     if root is not None:
         candidates.append(root / "config.json")
@@ -99,6 +113,45 @@ def find_config_file() -> Path | None:
         if cand.is_file():
             return cand
     return None
+
+
+def read_config_file(path: Path) -> dict[str, Any]:
+    """The JSON object in a config file; ConfigError says what is wrong and where."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8-sig"))  # Notepad may add a BOM
+    except OSError as e:
+        raise ConfigError(f"Cannot read the Parlens config {path}: {e}") from None
+    except ValueError as e:
+        raise ConfigError(f"The Parlens config {path} is not valid JSON: {e}") from None
+    if not isinstance(data, dict):
+        raise ConfigError(f"The Parlens config {path} must contain a JSON object {{...}}.")
+    roots = data.get("allowed_roots")
+    if roots is not None and not isinstance(roots, list):
+        raise ConfigError(f'"allowed_roots" in {path} must be a list of folders: ["..."].')
+    return data
+
+
+def _default_roots() -> list[Path]:
+    """Without configured roots: only the folder Parlens was started in, and not even that
+    when it is the home folder or above it (SSH keys, browser data, every project)."""
+    cwd, home = Path.cwd().resolve(), Path.home().resolve()
+    return [] if home.is_relative_to(cwd) else [cwd]
+
+
+def _resolve_roots(raw: dict[str, Any]) -> list[Path]:
+    configured = [str(r) for r in raw.get("allowed_roots") or [] if str(r).strip()]
+    if not configured:
+        return _default_roots()
+    return _existing_dirs(configured)
+
+
+def _existing_dirs(folders: list[str]) -> list[Path]:
+    out: list[Path] = []
+    for f in folders:
+        p = Path(f).expanduser()
+        if p.is_dir() and (rp := p.resolve()) not in out:
+            out.append(rp)
+    return out
 
 
 def _parse_bool(val: str | bool | None, default: bool) -> bool:
@@ -162,6 +215,27 @@ class BridgeConfig:
     allow_agy_slash_commands: bool = False
     log_dir: Path = field(default_factory=lambda: default_config_home() / "logs")
     config_file: Path | None = None
+    # Set by load_config: allowed_roots come from the config file and follow its changes.
+    follow_config_roots: bool = False
+    _roots_stamp: tuple[str, int, int] | None = field(default=None, repr=False, compare=False)
+
+    def refresh_allowed_roots(self) -> list[Path]:
+        """allowed_roots, re-read when the config file changed, so `parlens allow` (or an edit)
+        applies to running bridges. A file broken meanwhile keeps the last good list."""
+        if not self.follow_config_roots:
+            return self.allowed_roots
+        try:
+            path = self.config_file or find_config_file()
+            if path is None:
+                return self.allowed_roots
+            st = path.stat()
+            stamp = (str(path), st.st_mtime_ns, st.st_size)
+            if stamp != self._roots_stamp:
+                self.allowed_roots = _resolve_roots(read_config_file(path))
+                self.config_file, self._roots_stamp = path, stamp
+        except (ConfigError, OSError) as e:
+            log.warning("keeping the current allowed folders: %s", e)
+        return self.allowed_roots
 
     def compiled_blocked_patterns(self) -> list[re.Pattern[str]]:
         patterns: list[re.Pattern[str]] = []
@@ -177,13 +251,20 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     """Load configuration from config.json and environment variables."""
     cfg_file = config_path or find_config_file()
     raw: dict[str, Any] = {}
-    if cfg_file and cfg_file.is_file():
+    if cfg_file:
+        raw = read_config_file(cfg_file)
+
+    def _int(key: str, default: int, env_name: str | None = None) -> int:
+        """A whole number from the environment or the file; missing, null or "" = default."""
+        val = env(env_name) if env_name else None
+        source = f"PARLENS_{env_name}" if val else f'"{key}" in {cfg_file}'
+        val = val or raw.get(key)
+        if val is None or val == "":
+            return default
         try:
-            data = json.loads(cfg_file.read_text(encoding="utf-8"))
-            if isinstance(data, dict):
-                raw = data
-        except (OSError, json.JSONDecodeError):
-            raw = {}
+            return int(val)
+        except (TypeError, ValueError):
+            raise ConfigError(f"{source} must be a whole number, not {val!r}.") from None
 
     # Determine log directory: env -> config -> repo/logs -> ~/.parlens/logs
     env_log_dir = env("LOG_DIR")
@@ -196,30 +277,19 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         log_dir = (repo / "logs") if repo else (default_config_home() / "logs")
     log_dir.mkdir(parents=True, exist_ok=True)
 
-    # Allowed roots: env (os.pathsep-delimited) -> config -> [cwd, home]
+    # Allowed roots: env (os.pathsep-delimited) -> config -> the start folder (_default_roots)
     env_roots = env("ALLOWED_ROOTS")
-    raw_roots: list[str]
     if env_roots:
-        raw_roots = [r.strip() for r in env_roots.split(os.pathsep) if r.strip()]
-    elif isinstance(raw.get("allowed_roots"), list) and raw["allowed_roots"]:
-        raw_roots = [str(r) for r in raw["allowed_roots"] if str(r).strip()]
+        resolved_roots = _existing_dirs([r.strip() for r in env_roots.split(os.pathsep) if r.strip()])
     else:
-        raw_roots = [str(Path.cwd()), str(Path.home())]
-
-    resolved_roots: list[Path] = []
-    for r in raw_roots:
-        p = Path(r).expanduser()
-        if p.is_dir():
-            rp = p.resolve()
-            if rp not in resolved_roots:
-                resolved_roots.append(rp)
+        resolved_roots = _resolve_roots(raw)
 
     # Fallback models
     env_fallbacks = env("FALLBACK_MODELS")
     fallback_models = (
         _parse_csv(env_fallbacks)
         if env_fallbacks is not None
-        else [str(m).strip() for m in raw.get("fallback_models", []) if str(m).strip()]
+        else [str(m).strip() for m in raw.get("fallback_models") or [] if str(m).strip()]
     )
 
     # Blocked model patterns
@@ -235,14 +305,8 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     agy_path = discover_agy_path(str(agy_override) if agy_override else None)
     claude_override = env("CLAUDE_PATH") or raw.get("claude_path")
 
-    viewer_port = int(
-        env("VIEWER_PORT")
-        or str(raw.get("viewer_port", 8765))
-    )
-    viewer_host = (
-        env("VIEWER_HOST")
-        or str(raw.get("viewer_host", "127.0.0.1"))
-    )
+    viewer_port = _int("viewer_port", 8765, "VIEWER_PORT")
+    viewer_host = env("VIEWER_HOST") or str(raw.get("viewer_host") or "127.0.0.1")
 
     return BridgeConfig(
         agy_path=agy_path,
@@ -250,18 +314,18 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         allowed_roots=resolved_roots,
         default_mode=str(
             env("DEFAULT_MODE")
-            or raw.get("default_mode", "plan")
+            or raw.get("default_mode") or "plan"
         ),
         default_model=env("DEFAULT_MODEL") or raw.get("default_model"),
         default_effort=env("DEFAULT_EFFORT") or raw.get("default_effort"),
         caller_model=env("CALLER_MODEL") or raw.get("caller_model"),
         fallback_models=fallback_models,
         blocked_model_patterns=blocked,
-        quota_cooldown_s=int(raw.get("quota_cooldown_s", 300)),
-        default_timeout_s=int(env("DEFAULT_TIMEOUT_S") or raw.get("default_timeout_s", 0)),
-        watchdog_idle_s=int(env("WATCHDOG_IDLE_S") or raw.get("watchdog_idle_s", 1200)),
-        max_output_chars=int(raw.get("max_output_chars", 50_000)),
-        max_err_chars=int(raw.get("max_err_chars", 4_000)),
+        quota_cooldown_s=_int("quota_cooldown_s", 300),
+        default_timeout_s=_int("default_timeout_s", 0, "DEFAULT_TIMEOUT_S"),
+        watchdog_idle_s=_int("watchdog_idle_s", 1200, "WATCHDOG_IDLE_S"),
+        max_output_chars=_int("max_output_chars", 50_000),
+        max_err_chars=_int("max_err_chars", 4_000),
         enable_npm_tools=_parse_bool(
             env("ENABLE_NPM"),
             bool(raw.get("enable_npm_tools", True)),
@@ -291,4 +355,5 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         room_all_first=str(env("ROOM_ALL_FIRST") or raw.get("room_all_first") or "agy").strip().lower(),
         log_dir=log_dir,
         config_file=cfg_file,
+        follow_config_roots=not env_roots,
     )

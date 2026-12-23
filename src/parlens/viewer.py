@@ -19,7 +19,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
-from .config import IS_WINDOWS, load_config
+from .config import IS_WINDOWS, ConfigError
 from .live import LiveBoard
 
 log = logging.getLogger("parlens.viewer")
@@ -3208,7 +3208,10 @@ def run_standalone_viewer(
 
 
 def main() -> None:
-    run_standalone_viewer(open_browser="--open" in sys.argv)
+    try:
+        run_standalone_viewer(open_browser="--open" in sys.argv)
+    except ConfigError as e:
+        raise SystemExit(str(e)) from None
 
 
 if __name__ == "__main__":

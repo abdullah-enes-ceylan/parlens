@@ -13,7 +13,7 @@ from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
 
 from . import __version__
-from .config import BridgeConfig, load_config
+from .config import BridgeConfig, ConfigError, load_config
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
 from .room import ADDRESSING_RULE, in_room_turn, speaker_label
 from .service import ServiceClient, load_or_create_token
@@ -448,10 +448,15 @@ def create_server(
 def run_mcp_server(config: BridgeConfig | None = None) -> None:
     """Start the live viewer (if enabled) and run the MCP server over stdio."""
     _configure_logging()
-    mcp, runner, npm_mgr, store, cfg, room_mgr = create_server(config)
+    try:
+        mcp, runner, npm_mgr, store, cfg, room_mgr = create_server(config)
+    except ConfigError as e:
+        raise SystemExit(f"Parlens could not start. {e}") from None
 
     if not cfg.allowed_roots:
-        raise SystemExit("No valid allowed_roots exist. Run `parlens init` or edit config.json.")
+        # Keep running: every tool call then says how to allow a folder, which is easier to
+        # find than a server that failed to start, and applies without a restart.
+        log.warning("no folder is allowed yet; run `parlens init` or `parlens allow <folder>`")
 
     def _cleanup(*_args: Any) -> None:
         runner.cleanup_all()
