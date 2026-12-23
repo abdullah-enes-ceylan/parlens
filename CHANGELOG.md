@@ -1,0 +1,32 @@
+# Changelog
+
+## 2.0.1
+
+### Changed: please read before updating
+
+- **Only the folders you allow.** Without `allowed_roots`, Parlens used to allow your whole home folder. Now it allows only the folder it was started in, and nothing if that is your home folder or above it. Add folders with `parlens allow <folder>`.
+- **A `config.json` in the current folder is no longer read.** It could be your project's own file and replace your settings. Use `~/.parlens/config.json`, or set `PARLENS_CONFIG`.
+- **A broken config stops Parlens** with a message that names the file, instead of silently using the defaults.
+- Needs `mcp` 2.3 or newer (pip installs it).
+
+### New
+
+- **Folder permission dialog.** When an agent asks for a folder that isn't allowed, you are asked in your MCP client (if it supports elicitation) or in the viewer: this session, always, or deny.
+- `parlens allow [--remove] [folder]`. Running servers pick up the change without a restart.
+- **The calling app has its own name and logo** (Claude, Codex, Cursor or any other MCP client) in the viewer, `chat.md` and rooms. Before, everything was shown as Claude.
+- The target model is labelled "Target: ...", so it can't be read as the caller's model.
+
+### Fixed
+
+- Security: a crafted message could run as code in the viewer when you clicked Copy. The viewer now also sends a Content-Security-Policy.
+- Copy did nothing for messages with an apostrophe.
+- The result of a job that ran longer than an hour could be lost.
+- Stop could miss a room turn that was just starting.
+- Creating a room accepted blocked or invalid models; an effort chosen together with a model was ignored.
+- macOS: `parlens service start` could give up although the service was starting (slow DNS lookup).
+- `parlens init --roots` saved relative folders, and running it again overwrote your config without a backup.
+- Browsers no longer translate names, models and code in the viewer.
+
+## 2.0.0
+
+First release on PyPI.

@@ -28,10 +28,7 @@ dependencies = [
     "mcp>=2.3.0,<3",
 ]
 
-[project.urls]
-Homepage = "https://github.com/abdullah-enes-ceylan/parlens"
-Repository = "https://github.com/abdullah-enes-ceylan/parlens"
-Issues = "https://github.com/abdullah-enes-ceylan/parlens/issues"
+# No [project.urls] while the GitHub repository is private: its links would be 404 on PyPI.
 
 [project.optional-dependencies]
 dev = [

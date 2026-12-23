@@ -9,7 +9,7 @@
 ## Why Parlens?
 
 - **Zero-dependency Live Web Viewer (`http://127.0.0.1:8765`):** Shadcn-inspired Dark/Light UI with real-time SSE, collapsible & resizable sidebar, EN/TR toggle, per-session KPI cards, folder/error/fallback filters, in-UI job cancellation, filtered Markdown export, and a live `npm` log viewer tab.
-- **3-Way Group Room Mode (You + Claude + Antigravity):** Optional shared room tab, run by the Parlens service (`parlens service start --open`), where Antigravity replies on the **left**, **your messages** sit in the **center**, and **Claude** replies on the **right** — automatically using `claude` CLI when installed, or seamlessly bridging Claude Desktop via `room_list` / `room_read` / `room_post` MCP tools.
+- **3-Way Group Room Mode (You + Claude + Antigravity):** Optional shared room tab, run by the Parlens service (`parlens service start --open`), where Antigravity and Claude reply on the **left** and **your messages** are on the **right** — automatically using `claude` CLI when installed, or seamlessly bridging Claude Desktop via `room_list` / `room_read` / `room_post` MCP tools.
 - **No 60-second MCP Timeout Failures:** Long-running tasks use `ask_agy_start` + `ask_agy_result` + `ask_agy_cancel` + `ask_agy_list` so clients with short MCP call timeouts never drop work.
 - **Quota-Aware Model Fallback:** Configure `fallback_models` and `quota_cooldown_s`; when a model hits rate/quota limits, Parlens places it on cooldown and retries automatically with the next candidate.
 - **Purpose-Built Delegation Tools:** Beyond raw `ask_agy`, expose `analyze_files`, `adversarial_review`, and `deep_search` (all read-only `plan` mode by default) plus `agy_conversations` and `agy_stats` for session resumption and usage visibility.
@@ -34,11 +34,9 @@
 pip install parlens
 ```
 
-Or install from source:
+Or from a source checkout, in its folder:
 
 ```bash
-git clone https://github.com/abdullah-enes-ceylan/parlens.git
-cd parlens
 python -m venv .venv
 
 # Windows
@@ -160,6 +158,7 @@ Features included in the viewer:
 | `analyze_files` | Offload large file/log/codebase analysis (read-only `plan` mode). |
 | `adversarial_review` | Request an independent second-opinion review of code, diffs, or plans. |
 | `deep_search` | Delegate repository-wide search and git history archaeology. |
+| `agy_compact` | Compact a long Antigravity conversation before continuing it (saves input tokens). |
 | `agy_conversations` | List recent sessions so your agent can resume one with `conversation_id`. |
 | `agy_stats` | Aggregated token, cache hit, latency, and per-model usage stats. |
 | `room_list` | List shared 3-way Group Rooms (User + Claude + Antigravity). |
@@ -174,7 +173,7 @@ Features included in the viewer:
 
 ## Configuration
 
-Copy [`config.example.json`](config.example.json) to `config.json` at `~/.parlens/config.json`, or anywhere else and set `PARLENS_CONFIG` to its path. A `config.json` in the folder Parlens happens to be started in is **not** read (it usually belongs to your project); a source checkout also reads the one in its own root.
+`parlens init` creates `~/.parlens/config.json`. You can keep it anywhere else and set `PARLENS_CONFIG` to its path. A `config.json` in the folder Parlens happens to be started in is **not** read (it usually belongs to your project); a source checkout also reads the one in its own root.
 
 A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value stops Parlens with a message instead of falling back to defaults. Without any `allowed_roots`, only the folder Parlens was started in is allowed, and none at all if that is your home folder or above it.
 
@@ -243,6 +242,6 @@ python -m unittest discover -s tests -v
 
 ## License
 
-MIT — see [LICENSE](LICENSE).
+MIT (see the `LICENSE` file in the package).
 
 The viewer bundles the [Geist](https://github.com/vercel/geist-font) fonts (SIL Open Font License) and agent icons from [lobe-icons](https://github.com/lobehub/lobe-icons) (MIT). The Claude, Codex, Antigravity and Cursor names and logos are trademarks of their owners and are used only to show which app wrote a message. Parlens is an independent project, not affiliated with or endorsed by them.
