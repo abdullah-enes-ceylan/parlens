@@ -272,6 +272,171 @@ class TestChatLogWriting(unittest.TestCase):
         self.assertEqual(len(self._records()), 1)
 
 
+class TestProcesses(unittest.TestCase):
+    """Child processes, npm tasks, starting the service, and files other users must not read."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _wait_dead(self, pid_file: Path) -> bool:
+        pid = int(pid_file.read_text())
+        for _ in range(40):
+            try:
+                os.kill(pid, 0)
+                if Path(f"/proc/{pid}/stat").exists() and Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()[0] == "Z":
+                    return True
+            except ProcessLookupError:
+                return True
+            time.sleep(0.05)
+        os.kill(pid, 9)
+        return False
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX process groups")
+    def test_children_are_stopped_even_if_their_parent_already_exited(self) -> None:
+        from parlens.runner import exec_stream
+
+        pid_file = self.root / "pid"
+        child = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); time.sleep(60)"
+        code = (
+            "import subprocess, sys, pathlib\n"
+            f"p = subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+            f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))\n"
+        )
+        with mock.patch("parlens.runner.KILL_GRACE_S", 0.5), self.assertRaises(WatchdogError):
+            exec_stream([sys.executable, "-c", code], self.root, label="agy", idle_s=2)
+        self.assertTrue(self._wait_dead(pid_file), "the child kept running")
+
+    def _npm(self, script: str):
+        """An NpmManager whose `npm` is a Python script (sys.argv[1:] = npm's arguments)."""
+        from parlens.npm_tools import NpmManager
+
+        cfg = BridgeConfig(allowed_roots=[self.root], log_dir=self.root / "logs")
+        cfg.log_dir.mkdir(exist_ok=True)
+        mgr = NpmManager(cfg, lambda f: Path(f).resolve())
+        (self.root / "npm.py").write_text(script, encoding="utf-8")
+        if sys.platform == "win32":
+            npm = self.root / "npm.cmd"
+            npm.write_text(f'@"{sys.executable}" "{self.root / "npm.py"}" %*\n', encoding="utf-8")
+        else:
+            npm = self.root / "npm"
+            npm.write_text(f'#!/bin/sh\n"{sys.executable}" "{self.root / "npm.py"}" "$@"\n', encoding="utf-8")
+            npm.chmod(0o755)
+        mgr._npm = str(npm)
+        self.addCleanup(mgr.cleanup_all)
+        return mgr
+
+    def _project(self, *parts: str) -> str:
+        p = self.root.joinpath(*parts)
+        p.mkdir(parents=True)
+        (p / "package.json").write_text("{}", encoding="utf-8")
+        return str(p)
+
+    def test_projects_with_the_same_name_have_their_own_npm_log(self) -> None:
+        mgr = self._npm("import os; print('built in', os.path.basename(os.path.dirname(os.getcwd())))")
+        one, two = self._project("one", "app"), self._project("two", "app")
+        mgr.run(one, "build")
+        mgr.run(two, "build")
+        self.assertIn("built in one", mgr.log(one, "build"))
+        self.assertIn("built in two", mgr.log(two, "build"))
+
+    def test_an_npm_task_that_runs_too_long_is_stopped_with_its_children(self) -> None:
+        mgr = self._npm(
+            "import subprocess, sys\n"
+            "subprocess.run([sys.executable, '-c', \"import time, pathlib; time.sleep(4); pathlib.Path('survived').touch()\"])\n"
+        )
+        proj, started = self._project("p"), time.monotonic()
+        with mock.patch("parlens.npm_tools.NPM_SYNC_TIMEOUT_S", 1), self.assertRaises(BridgeError) as ctx:
+            mgr.run(proj, "build")
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertLess(time.monotonic() - started, 3.5)
+        time.sleep(max(0.0, 5 - (time.monotonic() - started)))
+        self.assertFalse((Path(proj) / "survived").exists())
+
+    def test_the_same_npm_task_does_not_run_twice_at_once(self) -> None:
+        mgr = self._npm("import time; time.sleep(1.5); print('done')")
+        proj, results = self._project("p"), []
+        first = threading.Thread(target=lambda: results.append(mgr.run(proj, "install")))
+        first.start()
+        time.sleep(0.5)
+        for task in ("install", "ci"):  # both write node_modules
+            with self.assertRaises(BridgeError) as ctx:
+                mgr.run(proj, task)
+            self.assertIn("already running", str(ctx.exception))
+        first.join()
+        self.assertIn("succeeded", results[0])
+        self.assertIn("succeeded", mgr.run(proj, "ci"))
+
+    def test_open_without_a_desktop_prints_the_address(self) -> None:
+        import contextlib
+        import io
+
+        from parlens.service import open_in_browser
+
+        env = {k: v for k, v in os.environ.items() if k not in ("DISPLAY", "WAYLAND_DISPLAY", "BROWSER")}
+        for platform, extra, opened in (("linux", {}, False), ("linux", {"DISPLAY": ":0"}, True), ("win32", {}, True), ("darwin", {}, True)):
+            out = io.StringIO()
+            with self.subTest(platform=platform, **extra), mock.patch.dict(os.environ, {**env, **extra}, clear=True), \
+                    mock.patch("parlens.service.sys.platform", platform), mock.patch("webbrowser.open") as browser, \
+                    contextlib.redirect_stdout(out):
+                open_in_browser("http://127.0.0.1:8765")
+                self.assertEqual(browser.called, opened)
+                self.assertEqual("ssh -L 8765:127.0.0.1:8765" in out.getvalue(), not opened)
+
+    def test_start_says_why_the_service_crashed(self) -> None:
+        import contextlib
+        import io
+
+        from parlens import service
+
+        cfg = BridgeConfig(allowed_roots=[self.root], log_dir=self.root / "logs", viewer_port=_free_port())
+        cfg.log_dir.mkdir()
+        real = subprocess.Popen
+
+        def crash(cmd, **kw):  # before the service could open its log
+            return real([sys.executable, "-c", "raise ImportError('mcp is broken')"], **kw)
+
+        out = io.StringIO()
+        with mock.patch.object(service.subprocess, "Popen", side_effect=crash), contextlib.redirect_stdout(out):
+            self.assertEqual(service.start_service(cfg), 1)
+        self.assertIn("ImportError: mcp is broken", out.getvalue())
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX file permissions")
+    def test_other_users_cannot_read_the_logs_or_the_token(self) -> None:
+        from parlens.config import write_config_file
+        from parlens.service import load_or_create_token, token_path
+
+        def mode(p: Path) -> int:
+            return p.stat().st_mode & 0o777
+
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
+        home = self.root / "home"
+        cfg_file = home / ".parlens" / "config.json"
+        shared = self.root / "shared"
+        shared.mkdir()
+        shared.chmod(0o755)
+        with mock.patch.dict(os.environ, {"HOME": str(home), "PARLENS_CONFIG": str(cfg_file)}):
+            own = str(home / ".parlens" / "logs")
+            write_config_file(cfg_file, {"allowed_roots": [str(self.root)], "log_dir": own})
+            logs = load_config().log_dir
+            self.assertEqual(mode(logs), 0o700)
+            logs.chmod(0o755)  # as older versions created it
+            token_path(logs).write_text("old", encoding="utf-8")
+            token_path(logs).chmod(0o644)
+            load_config()
+            self.assertEqual(load_or_create_token(logs), "old")
+            self.assertEqual((mode(logs), mode(token_path(logs))), (0o700, 0o600))
+            # A folder the user chose keeps its permissions; the token in it is still private.
+            write_config_file(cfg_file, {"allowed_roots": [str(self.root)], "log_dir": str(shared)})
+            load_or_create_token(load_config().log_dir)
+            self.assertEqual((mode(shared), mode(token_path(shared))), (0o755, 0o600))
+            cfg_file.chmod(0o600)  # and saving the config keeps the permissions it had
+            write_config_file(cfg_file, {})
+            self.assertEqual(mode(cfg_file), 0o600)
+
+
 class TestMultiProcessLive(unittest.TestCase):
     """Several bridge processes share one viewer: live state, jobs and cancel go through files."""
 

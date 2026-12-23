@@ -190,8 +190,7 @@ def exec_stream(
         except subprocess.TimeoutExpired:
             kill_process_tree(proc)
     except BaseException:
-        if proc.poll() is None:
-            kill_process_tree(proc)
+        kill_process_tree(proc)
         raise
     return proc.returncode if proc.returncode is not None else -1, "".join(out_parts), "".join(err_parts)
 
@@ -254,9 +253,47 @@ def popen_platform_kwargs() -> dict[str, Any]:
     return {"start_new_session": True}
 
 
+KILL_GRACE_S = 5.0  # time to exit after SIGTERM, before SIGKILL
+
+
+def _group_alive(pgid: int) -> bool:
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except (ProcessLookupError, PermissionError):  # macOS: EPERM when only zombies are left
+        return False
+
+
+def _kill_group(proc: subprocess.Popen[Any]) -> None:
+    """POSIX: stop the whole process group of a process started with popen_platform_kwargs().
+
+    Its id is the pid of the process that started it and stays valid while any member lives,
+    so this also reaches children whose parent has already exited.
+    """
+    pgid = proc.pid
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except (ProcessLookupError, PermissionError):
+        return
+    deadline = time.monotonic() + KILL_GRACE_S
+    while time.monotonic() < deadline:
+        proc.poll()  # reap it, or the group never looks empty
+        if not _group_alive(pgid):
+            return
+        time.sleep(0.05)
+    try:
+        os.killpg(pgid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
 def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
-    """Terminate a process and all of its children on Windows or POSIX."""
-    if proc.poll() is not None:
+    """Terminate a process started with popen_platform_kwargs() and all of its children.
+
+    Call it while the process runs or right after it exited (later, its id may belong to
+    another one). On Windows the children of a process that already exited can't be found.
+    """
+    if IS_WINDOWS and proc.poll() is not None:
         return
     try:
         if IS_WINDOWS:
@@ -267,12 +304,7 @@ def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
                 timeout=10,
             )
         else:
-            pgid = os.getpgid(proc.pid)
-            os.killpg(pgid, signal.SIGTERM)
-            try:
-                proc.wait(timeout=5)
-            except subprocess.TimeoutExpired:
-                os.killpg(pgid, signal.SIGKILL)
+            _kill_group(proc)
         proc.wait(timeout=10)
     except (OSError, subprocess.TimeoutExpired) as e:
         log.warning("process tree did not exit cleanly pid=%s: %s", proc.pid, e)

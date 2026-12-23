@@ -7,6 +7,11 @@
 - Events were lost or mixed up in `chat.jsonl` and `chat.md` when several Parlens processes (Claude, Codex, the service) wrote at the same moment on Windows. Writers now take turns with a file lock, which the system frees if a process crashes. If a process hangs with it, the others continue after 2 seconds.
 - A line left half-written by a crash no longer swallows the event after it.
 - A message with a broken emoji (half of a surrogate pair) is logged instead of dropped.
+- Linux and macOS: other users of the computer could read the log folder and the service token. New log folders, and existing ones in `~/.parlens`, are now private. For a log folder you chose yourself, `parlens doctor` says if others can open it.
+- Linux and macOS: stopping agy or Claude also stops child processes whose parent has already exited.
+- npm tools: projects with the same folder name no longer share a log file, a task that times out is stopped with its child processes, and the same task can't run twice at once in a project.
+- `parlens service start --open` on a Linux server without a desktop prints the address and the SSH command instead of starting a text browser.
+- `parlens service start` shows the reason when the service crashes before it can open its log.
 
 ## 2.0.2
 

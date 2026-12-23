@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import hashlib
 import logging
 import os
 import re
 import shutil
 import subprocess
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -51,7 +53,9 @@ class NpmManager:
         self.config = config
         self._check_folder = check_folder_fn
         self._npm = shutil.which("npm")
-        self._procs: dict[tuple[str, str], subprocess.Popen[Any]] = {}
+        self._procs: dict[tuple[str, str], subprocess.Popen[Any]] = {}  # background tasks
+        self._running: dict[tuple[str, str], subprocess.Popen[Any] | None] = {}  # calls in progress
+        self._lock = threading.Lock()
 
     def _env(self) -> dict[str, str]:
         env = os.environ.copy()
@@ -68,7 +72,9 @@ class NpmManager:
 
     def _log_path(self, cwd: Path, task: str) -> Path:
         safe = re.sub(r"[^A-Za-z0-9._-]", "_", cwd.name)[:60]
-        return self.config.log_dir / f"{safe}-{task}.log"
+        # The path's hash keeps two projects with the same folder name apart.
+        digest = hashlib.sha256(os.path.normcase(str(cwd)).encode("utf-8", "replace")).hexdigest()[:6]
+        return self.config.log_dir / f"{safe}-{digest}-{task}.log"
 
     def _tail(self, path: Path, lines: int) -> str:
         if not path.is_file():
@@ -80,6 +86,19 @@ class NpmManager:
         if task not in NPM_TASKS:
             raise BridgeError(f"Invalid npm task: {task}. Allowed: {sorted(NPM_TASKS)}")
         cwd = self._project(folder)
+        # install and ci both rewrite node_modules, so they exclude each other too.
+        slot = (str(cwd), "install" if task == "ci" else task)
+        with self._lock:
+            if slot in self._running:
+                raise BridgeError(f"npm {task} is already running in {cwd}. Wait for it to finish.")
+            self._running[slot] = None
+        try:
+            return self._run(cwd, task, slot)
+        finally:
+            with self._lock:
+                self._running.pop(slot, None)
+
+    def _run(self, cwd: Path, task: str, slot: tuple[str, str]) -> str:
         args, background = NPM_TASKS[task]
         key = (str(cwd), task)
         log_path = self._log_path(cwd, task)
@@ -121,27 +140,39 @@ class NpmManager:
         log.info("npm %s folder=%s", task, cwd)
         started = time.monotonic()
         try:
-            result = subprocess.run(
+            proc = subprocess.Popen(
                 cmd,
                 cwd=cwd,
                 stdin=subprocess.DEVNULL,
-                capture_output=True,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
                 text=True,
                 encoding="utf-8",
                 errors="replace",
                 env=self._env(),
-                timeout=NPM_SYNC_TIMEOUT_S,
                 shell=False,
+                **popen_platform_kwargs(),
             )
+        except OSError as e:
+            raise BridgeError(f"Could not start npm: {e}") from None
+        with self._lock:
+            self._running[slot] = proc
+        try:
+            stdout, stderr = proc.communicate(timeout=NPM_SYNC_TIMEOUT_S)
         except subprocess.TimeoutExpired:
+            kill_process_tree(proc)
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass  # something still holds its output open
             raise BridgeError(f"npm {task} timed out after {NPM_SYNC_TIMEOUT_S}s.") from None
 
-        output = (result.stdout + "\n" + result.stderr).strip()
+        output = (stdout + "\n" + stderr).strip()
         log_path.write_text(output, encoding="utf-8")
         elapsed = time.monotonic() - started
         tail = "\n".join(output.splitlines()[-NPM_LOG_TAIL_DEFAULT:])
-        if result.returncode != 0:
-            raise BridgeError(f"npm {task} failed with code {result.returncode} ({elapsed:.0f}s)\n{tail}")
+        if proc.returncode != 0:
+            raise BridgeError(f"npm {task} failed with code {proc.returncode} ({elapsed:.0f}s)\n{tail}")
         return f"npm {task} succeeded ({elapsed:.0f}s)\n{tail}"
 
     def log(self, folder: str, task: str, lines: int = NPM_LOG_TAIL_DEFAULT) -> str:
@@ -201,6 +232,9 @@ class NpmManager:
         return self._tail(target, max(1, min(lines, 1000)))
 
     def cleanup_all(self) -> None:
-        for proc in list(self._procs.values()):
-            kill_process_tree(proc)
+        with self._lock:
+            procs = [*self._procs.values(), *(p for p in self._running.values() if p is not None)]
+        for proc in procs:
+            if proc.poll() is None:  # the id of one that ended long ago may be another process now
+                kill_process_tree(proc)
         self._procs.clear()

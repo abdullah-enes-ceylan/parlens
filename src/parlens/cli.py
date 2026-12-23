@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import shlex
 import shutil
 import sys
 from pathlib import Path
@@ -16,6 +17,7 @@ from .config import (
     env,
     find_config_file,
     load_config,
+    others_can_open,
     read_config_file,
     write_config_file,
 )
@@ -142,6 +144,8 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     print(f"Python        : {sys.version.split()[0]} ({sys.executable})")
     print(f"Config file   : {cfg.config_file or '(defaults / env)'}")
     print(f"Log directory : {cfg.log_dir}")
+    if others_can_open(cfg.log_dir):
+        print(f"                Other users of this computer can open it. To prevent that: chmod 700 {shlex.quote(str(cfg.log_dir))}")
 
     if cfg.agy_path and Path(cfg.agy_path).is_file():
         print(f"agy CLI       : OK ({cfg.agy_path})")

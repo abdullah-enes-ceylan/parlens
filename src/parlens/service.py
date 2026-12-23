@@ -27,6 +27,7 @@ import secrets
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import urllib.error
@@ -83,17 +84,27 @@ def load_or_create_token(log_dir: Path) -> str:
     Every Parlens process with the same config reads the same file. Creation is exclusive,
     so two processes starting at once still end up with one token.
     """
-    existing = read_token(log_dir)
-    if existing:
-        return existing
     path = token_path(log_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        with path.open("x", encoding="utf-8") as f:
-            f.write(secrets.token_urlsafe(32))
-    except FileExistsError:
-        pass
+    if not path.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+        try:
+            fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                f.write(secrets.token_urlsafe(32))
+    elif not IS_WINDOWS and path.stat().st_mode & 0o077:
+        try:
+            path.chmod(0o600)  # older versions left it readable for other users
+        except OSError as e:
+            log.warning("other users can read %s: %s", path, e)
     tok = read_token(log_dir)
+    for _ in range(20):
+        if tok:
+            break
+        time.sleep(0.05)  # another process has created it and is about to write it
+        tok = read_token(log_dir)
     if not tok:
         raise BridgeError(f"Could not create the service token at {path}")
     return tok
@@ -273,12 +284,14 @@ def run_service(
 
     log.info("Parlens service %s running at %s (pid %s, logs in %s)", _version(), url, os.getpid(), cfg.log_dir)
     if open_browser:
-        import webbrowser
-        webbrowser.open(url)
+        open_in_browser(url)
     try:
         server.serve_forever()
     except KeyboardInterrupt:
         pass
+    except Exception as e:
+        log.exception("the Parlens service crashed: %s: %s", type(e).__name__, e)
+        return 1
     finally:
         room_mgr.cleanup_all()
         runner.cleanup_all()
@@ -293,6 +306,18 @@ def _version() -> str:
 
 
 # --- Control commands (used by Parlens-Service.bat) ----------------------------------------
+
+def open_in_browser(url: str) -> None:
+    if sys.platform.startswith("linux") and not any(os.environ.get(v) for v in ("DISPLAY", "WAYLAND_DISPLAY", "BROWSER")):
+        # On a server Python would start a text browser in this terminal, or nothing at all.
+        port = url.rsplit(":", 1)[-1].strip("/")
+        print(f"This computer has no desktop, so open {url} yourself.")
+        print(f"From another computer, first run there: ssh -L {port}:127.0.0.1:{port} <this computer>")
+        return
+    import webbrowser
+
+    webbrowser.open(url)
+
 
 def _pythonw() -> str:
     """pythonw.exe next to this interpreter on Windows (no console window), else python."""
@@ -311,8 +336,7 @@ def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float =
     if client.service_running():
         print(f"The Parlens service is already running at {url}")
         if open_browser:
-            import webbrowser
-            webbrowser.open(url)
+            open_in_browser(url)
         return 0
     env = dict(os.environ)
     if cfg.config_file:
@@ -329,23 +353,36 @@ def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float =
         kwargs["start_new_session"] = True
     log_file = Path(cfg.log_dir) / SERVICE_LOG
     log_start = log_file.stat().st_size if log_file.is_file() else 0
-    proc = subprocess.Popen(
-        [_pythonw(), "-m", "parlens", "service", "run", "--quiet"],
-        env=env, stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True, **kwargs,
-    )
+    # What it prints before it can open its log (e.g. a broken installation) goes here.
+    with tempfile.TemporaryFile() as early:
+        proc = subprocess.Popen(
+            [_pythonw(), "-m", "parlens", "service", "run", "--quiet"],
+            env=env, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=early, close_fds=True, **kwargs,
+        )
+        return _wait_until_up(proc, client, open_browser, wait_s, log_file, log_start, early)
+
+
+def _wait_until_up(
+    proc: subprocess.Popen[Any], client: ServiceClient, open_browser: bool, wait_s: float,
+    log_file: Path, log_start: int, early: Any,
+) -> int:
+    url = client.base
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
         h = client.health(timeout=1.0)
         if h and h.get("service"):
             print(f"The Parlens service is running at {url}")
             if open_browser:
-                import webbrowser
-                webbrowser.open(url)
+                open_in_browser(url)
             return 0
         if proc.poll() is not None:
             # It exited without serving: say why instead of waiting out the timeout.
-            reason = _last_error(log_file, log_start) or f"It exited with code {proc.returncode}."
+            early.seek(0)
+            printed = early.read().decode("utf-8", errors="replace").strip()
+            reason = _last_error(log_file, log_start) or "\n".join(
+                [f"It exited with code {proc.returncode}.", *printed.splitlines()[-5:]]
+            )
             _print_failure(reason, log_file)
             return 1
         time.sleep(0.5)

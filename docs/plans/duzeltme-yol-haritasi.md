@@ -29,7 +29,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 | — | **2.0.1 sürümü** | | Karar 2 |
 | 6 | agy'ye uzun istem | Orta | Bitti (24 Aralık) |
 | 7 | Log dosyasının bozulması | Orta | Bitti (24 Aralık) |
-| 8 | Süreçler ve Linux/macOS | Orta | Bekliyor |
+| 8 | Süreçler ve Linux/macOS | Orta | Bitti (24 Aralık) |
 | 9 | Kurulum deneyimi ve belgeler | Küçük | Bekliyor |
 | 10 | Viewer rahatlığı | Orta | Bekliyor |
 | — | **Sonraki sürüm** | | |
@@ -148,6 +148,8 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 - **[K]** Ekransız Linux'ta `--open` sorun çıkarabilir; servis erken çökerse nedeni kayboluyor.
 - **[K]** npm araçları: aynı adlı iki proje aynı log dosyasına yazıyor, eşzamanlı çağrıda kilit yok, süre dolunca alt süreçler kalabiliyor.
 
+**Sonuç:** Log klasörü (0700) ve token (0600) kullanıcıya özel, grup üzerinden süreç durdurma, npm için ayrı log + kilit + süre dolunca alt süreçleri durdurma, ekransız `--open`, çökme nedeni. 148 test Windows'ta ve Ubuntu'da (WSL) geçti. Windows'ta ana süreci önceden kapanmış alt süreçler hâlâ bulunamıyor.
+
 ### Adım 9: Kurulum deneyimi ve belgeler
 
 - `parlens init` ve README'ye Codex ve genel MCP örneği.
@@ -181,5 +183,6 @@ Bölüm B bitince ayrı bir plan yazılacak. Adım 3'teki çağıran kaydı ve A
 
 ## Kapsam dışı
 
+- Viewer'ı aynı bilgisayardaki başka kullanıcılara karşı kapatma: Parlens kişisel bilgisayar için, paylaşılan sunucular hedef değil (Enes'in kararı, 24 Aralık).
 - Aynı makinedeki kötü niyetli programlara karşı tam koruma: böyle bir program agy'yi zaten doğrudan çalıştırabilir.
 - Dosya bölme ya da baştan yazma: `viewer.py` büyük, ama düzeltmelerle karıştırılmayacak.

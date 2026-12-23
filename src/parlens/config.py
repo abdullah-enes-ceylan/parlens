@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import sys
 import threading
 import uuid
@@ -47,6 +48,30 @@ def _repo_root() -> Path | None:
     if (candidate / "pyproject.toml").is_file():
         return candidate
     return None
+
+
+def make_private_dir(path: Path) -> None:
+    """Create the log folder so that only this user can open it (it holds every chat).
+
+    One that older versions created in ~/.parlens is closed to others as well. A folder the
+    user chose, or shares with a group, keeps its permissions: `parlens doctor` mentions it.
+    """
+    if not path.exists():
+        path.mkdir(parents=True, exist_ok=True)
+    elif IS_WINDOWS or not path.resolve().is_relative_to(default_config_home().resolve()):
+        return
+    if IS_WINDOWS:
+        return  # new folders inherit the permissions of the user's own folder
+    try:
+        st = path.stat()
+        if st.st_uid == os.geteuid() and not st.st_mode & (stat.S_ISGID | stat.S_IWGRP):
+            path.chmod(0o700)
+    except OSError as e:
+        log.warning("could not restrict %s to this user: %s", path, e)
+
+
+def others_can_open(path: Path) -> bool:
+    return not IS_WINDOWS and path.is_dir() and bool(path.stat().st_mode & 0o077)
 
 
 def default_config_home() -> Path:
@@ -142,6 +167,8 @@ def write_config_file(path: Path, data: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_name(f".{path.name}.{uuid.uuid4().hex[:8]}.tmp")
     tmp.write_text(json.dumps(data, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    if path.is_file():
+        shutil.copymode(path, tmp)
     _replace_with_retry(tmp, path)  # a running bridge never reads a half-written file
 
 
@@ -303,7 +330,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     else:
         repo = _repo_root()
         log_dir = (repo / "logs") if repo else (default_config_home() / "logs")
-    log_dir.mkdir(parents=True, exist_ok=True)
+    make_private_dir(log_dir)
 
     # Allowed roots: env (os.pathsep-delimited) -> config -> the start folder (_default_roots)
     env_roots = env("ALLOWED_ROOTS")
