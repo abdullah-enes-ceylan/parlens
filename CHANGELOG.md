@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- Viewer: search and export work on every tab. They now apply to the open room or npm log; before, they always meant the live stream.
+- Viewer: a notice appears when the connection to Parlens is lost.
+
+### Fixed
+
+- Viewer: several texts were hard to read in the light theme.
+- Viewer: the keyboard focus was hardly visible, got lost when the page redrew a button, and went into the hidden menu. The width of the menu can be changed with the arrow keys.
+- Viewer: errors when cancelling a job, stopping a room, changing its members or settings, copying, or loading a conversation or log were not shown.
+- Viewer: errors and room notes were in English on the Turkish page, and some texts stayed in the old language after switching. Notes already written in a room stay as they are.
+
 ## 2.6.0
 
 ### Security

@@ -44,7 +44,7 @@ class BridgeError(Exception):
     reason: str | None = None  # what went wrong, without the output and ids in the full message
     partial: str = ""  # what the agent had written until then
     model: str | None = None  # the model that ran, if known
-    code: str | None = None
+    code: str | None = None  # names the error for the viewer, which has its text in two languages
 
     def __init__(self, *args: Any, code: str | None = None, **values: Any) -> None:
         super().__init__(*args)

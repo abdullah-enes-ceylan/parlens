@@ -2858,6 +2858,14 @@ class TestViewerPage(unittest.TestCase):
             with self.subTest(key=key):
                 self.assertEqual(set(re.findall(r"\{\w+\}", en[key])), set(re.findall(r"\{\w+\}", tr[key])))
 
+    def test_every_error_code_has_a_text(self) -> None:
+        import parlens
+
+        source = "".join(p.read_text(encoding="utf-8") for p in Path(parlens.__file__).parent.glob("*.py"))
+        codes = set(re.findall(r'\bcode="(\w+)"', source))
+        self.assertGreater(len(codes), 20)
+        self.assertEqual({k.removeprefix("errors.") for k in self._texts("en") if k.startswith("errors.")}, codes)
+
     def test_no_request_fails_without_a_word(self) -> None:
         # What the user starts goes through post(), which always gives back an error to show.
         script = self.page[self.page.index("<script"):]

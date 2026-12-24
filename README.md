@@ -162,7 +162,7 @@ Features included in the viewer:
 - Conversation sidebar with folder & event filters, keyboard shortcuts (`/` to search, `Esc` to clear)
 - One-click **Cancel** button on every running call
 - Collapsible long messages, copy buttons, click-to-copy `conversation_id`
-- Filtered `.md` export (exports only the currently selected/filtered view)
+- Search and export for the open tab: a conversation or room as `.md`, an npm log as it is (only what the search and filter show)
 - Dedicated **npm Logs** tab to inspect `dev` / `preview` / `build` outputs
 
 ---
