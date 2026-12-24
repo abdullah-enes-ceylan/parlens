@@ -28,7 +28,7 @@ from .backends import (
 )
 from .caller import UNKNOWN_NAME, describe_client
 from .config import BridgeConfig
-from .live import _replace_with_retry
+from .live import _ends_with_newline, _read_with_retry, _replace_with_retry
 from .runner import (
     ALLOWED_MODES,
     CANCELLED_TEXT,
@@ -211,6 +211,8 @@ class RoomManager:
         self._turn_cancel: dict[tuple[str, str], threading.Event] = {}
         # (room_id, agent) -> the runner's job of its current turn
         self._jobs: dict[tuple[str, str], str] = {}
+        # room_id -> (file size in bytes, line count) so _append_locked doesn't re-read the file
+        self._room_lines: dict[str, tuple[int, int]] = {}
 
     def _notify(self) -> None:
         with self._cond:
@@ -224,13 +226,19 @@ class RoomManager:
             return self._version
 
     def _load_index(self) -> dict[str, dict[str, Any]]:
-        if not self.index_path.is_file():
-            return {}
         try:
-            data = json.loads(self.index_path.read_text(encoding="utf-8"))
-            return data if isinstance(data, dict) else {}
-        except (OSError, json.JSONDecodeError):
+            raw = _read_with_retry(self.index_path)
+        except FileNotFoundError:
             return {}
+        except (OSError, UnicodeDecodeError) as e:
+            raise BridgeError(f"Cannot read {self.index_path}: {e}. Nothing was changed.") from None
+        try:
+            data = json.loads(raw)
+        except json.JSONDecodeError as e:
+            raise BridgeError(f"{self.index_path} is not valid JSON ({e}). Nothing was changed.") from None
+        if not isinstance(data, dict):
+            raise BridgeError(f"{self.index_path} must be a JSON object. Nothing was changed.")
+        return data
 
     def _save_index(self, data: dict[str, dict[str, Any]]) -> None:
         # Atomic: a crash or a concurrent reader never sees a half-written index.
@@ -623,20 +631,41 @@ class RoomManager:
         self._notify()
         return rec
 
+    @staticmethod
+    def _count_lines(path: Path) -> int:
+        try:
+            with path.open("r", encoding="utf-8", errors="replace") as f:
+                return sum(1 for _ in f)
+        except FileNotFoundError:
+            return 0
+
     def _append_locked(self, room_id: str, msg: dict[str, Any]) -> dict[str, Any]:
         path = self._room_file(room_id)
         rec = dict(msg)
         rec.setdefault("ts", _now_iso())
         rec.setdefault("id", uuid.uuid4().hex[:10])
-        with path.open("a", encoding="utf-8") as f:
-            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+        try:
+            size = path.stat().st_size
+        except FileNotFoundError:
+            size = 0
+        cached = self._room_lines.get(room_id)
+        lines = cached[1] if cached is not None and cached[0] == size else self._count_lines(path)
+        prefix = "\n" if size > 0 and not _ends_with_newline(path) else ""
+        raw = (prefix + json.dumps(rec, ensure_ascii=False) + "\n").encode("utf-8", "replace")
+        with path.open("ab") as f:
+            f.write(raw)
             f.flush()
-        index = self._load_index()
-        if room_id in index:
-            index[room_id]["updated_at"] = rec["ts"]
-            index[room_id]["message_count"] = int(index[room_id].get("message_count", 0)) + 1
-            self._save_index(index)
-            rec["_seq"] = index[room_id]["message_count"]  # line number in the room file
+        seq = lines + 1
+        self._room_lines[room_id] = (size + len(raw), seq)
+        rec["_seq"] = seq  # real line number in the room file
+        try:
+            index = self._load_index()
+            if room_id in index:
+                index[room_id]["updated_at"] = rec["ts"]
+                index[room_id]["message_count"] = seq
+                self._save_index(index)
+        except (BridgeError, OSError) as e:
+            log.warning("room %s: message saved, but could not update index: %s", room_id, e)
         return rec
 
     def _update_room_meta(self, room_id: str, **updates: Any) -> None:
@@ -686,14 +715,17 @@ class RoomManager:
             return []
         agents = self._agents_from_meta(self._load_index().get(room_id) or {})
         slot = self._busy.setdefault(room_id, {})
+        msgs: list[dict[str, Any]] | None = None
         ready: list[str] = []
         for agent in agents:
             if not queues.get(agent) or slot.get(agent) or self._blocked_seq(room_id, agent, agents) is not None:
                 continue
+            if msgs is None:
+                msgs = self.get_messages(room_id)
             queues.pop(agent)
             slot[agent] = True
             self._turn_cancel[(room_id, agent)] = threading.Event()
-            self._running.setdefault(room_id, {})[agent] = self._describe_turn(room_id, agent, agents[agent])
+            self._running.setdefault(room_id, {})[agent] = self._describe_turn(room_id, agent, agents[agent], msgs)
             ready.append(agent)
         return ready
 
@@ -707,10 +739,13 @@ class RoomManager:
             self._running.get(room_id, {}), after,
         )
 
-    def _describe_turn(self, room_id: str, agent: str, settings: dict[str, Any]) -> dict[str, Any]:
+    def _describe_turn(
+        self, room_id: str, agent: str, settings: dict[str, Any], msgs: list[dict[str, Any]] | None = None
+    ) -> dict[str, Any]:
         """What a starting turn covers (every message so far) and what it is about, for the
         other agents' status line and for whoever waits for it."""
-        msgs = self.get_messages(room_id)
+        if msgs is None:
+            msgs = self.get_messages(room_id)
         on = next(
             (m for m in reversed(msgs)
              if m.get("sender") == "user" and (not isinstance(m.get("targets"), list) or agent in m["targets"])),
@@ -769,20 +804,28 @@ class RoomManager:
         agent again: messages that queued up meanwhile all go in its next turn."""
         with self._lock:
             run = self._running.get(room_id, {}).pop(agent, None)
-            if run is None:  # not a claimed turn: it covered everything
-                msgs = self.get_messages(room_id)
-                upto = msgs[-1]["_seq"] if msgs else 0
-            else:
-                upto = int(run["upto"])
             self._turn_cancel.pop((room_id, agent), None)
             self._busy.setdefault(room_id, {})[agent] = False
             shared = self._shared.get(room_id, [])
+            if run is None:  # not a claimed turn: it covered everything
+                try:
+                    msgs = self.get_messages(room_id)
+                    upto = msgs[-1]["_seq"] if msgs else 0
+                except (BridgeError, OSError) as e:
+                    log.warning("room %s: could not read messages at end of %s turn: %s", room_id, agent, e)
+                    upto = max((m.seq for m in shared), default=0)
+            else:
+                upto = int(run["upto"])
             for msg in shared:
                 if msg.seq <= upto and agent in msg.pending:
                     msg.pending.remove(agent)
                     msg.done.append((agent, failed))
             self._shared[room_id] = [msg for msg in shared if msg.pending]
-        self._start_ready(room_id)
+        try:
+            self._start_ready(room_id)
+        except (BridgeError, OSError) as e:
+            log.warning("room %s: could not start waiting turns after %s: %s", room_id, agent, e)
+            self._notify()
 
     def _build_room_context(
         self,
@@ -992,43 +1035,46 @@ class RoomManager:
 
         No total time limit: the turn is stopped only after `watchdog_idle_s` of silence or by
         the user; either way the text written so far is kept."""
-        settings, upto, cancel_ev = self._begin_turn(room_id, agent)
-        # Read after _begin_turn: a previous turn may have stored a new session / last_seq.
-        meta = self.get_room(room_id)
-        session_field, seen_field = ROOM_AGENTS[agent].session_fields
-        name, sender = AGENT_NAMES[agent], ROOM_AGENTS[agent].sender
-        session = meta.get(session_field)
-        since = int(meta.get(seen_field) or 0) if session else 0
         started = time.monotonic()
         failed = False
-
-        def _attempt(session: str | None, since_seq: int) -> tuple[AgentOutcome, int]:
-            if cancel_ev.is_set():
-                raise BridgeError(CANCELLED_TEXT)
-            prompt, included_seq = self._build_room_context(
-                room_id, for_agent=name, own_sender=sender, since_seq=since_seq, upto_seq=upto
-            )
-            job_id = self.runner.start_job(
-                prompt=prompt,
-                folder=meta["folder"],
-                model=settings.get("model"),
-                mode=settings.get("mode") or "plan",
-                effort=settings.get("effort"),
-                conversation_id=session,
-                tool_name=f"room_{agent}",
-                agent=agent,
-            )
-            with self._lock:
-                self._jobs[(room_id, agent)] = job_id
-            if cancel_ev.is_set():  # Stop came while the job was being started
-                self.runner.cancel_job(job_id)
-            try:
-                return self.runner.wait_job(job_id), included_seq
-            finally:
-                with self._lock:
-                    self._jobs.pop((room_id, agent), None)
+        settings: dict[str, Any] = {}
+        name = AGENT_NAMES.get(agent, agent)
+        sender = ROOM_AGENTS[agent].sender if agent in ROOM_AGENTS else agent
 
         try:
+            settings, upto, cancel_ev = self._begin_turn(room_id, agent)
+            # Read after _begin_turn: a previous turn may have stored a new session / last_seq.
+            meta = self.get_room(room_id)
+            session_field, seen_field = ROOM_AGENTS[agent].session_fields
+            session = meta.get(session_field)
+            since = int(meta.get(seen_field) or 0) if session else 0
+
+            def _attempt(session: str | None, since_seq: int) -> tuple[AgentOutcome, int]:
+                if cancel_ev.is_set():
+                    raise BridgeError(CANCELLED_TEXT)
+                prompt, included_seq = self._build_room_context(
+                    room_id, for_agent=name, own_sender=sender, since_seq=since_seq, upto_seq=upto
+                )
+                job_id = self.runner.start_job(
+                    prompt=prompt,
+                    folder=meta["folder"],
+                    model=settings.get("model"),
+                    mode=settings.get("mode") or "plan",
+                    effort=settings.get("effort"),
+                    conversation_id=session,
+                    tool_name=f"room_{agent}",
+                    agent=agent,
+                )
+                with self._lock:
+                    self._jobs[(room_id, agent)] = job_id
+                if cancel_ev.is_set():  # Stop came while the job was being started
+                    self.runner.cancel_job(job_id)
+                try:
+                    return self.runner.wait_job(job_id), included_seq
+                finally:
+                    with self._lock:
+                        self._jobs.pop((room_id, agent), None)
+
             if session and not self._has_news_for(room_id, sender, since, upto):
                 return  # a queued message was already read by the turn that just ended
             try:
@@ -1057,22 +1103,28 @@ class RoomManager:
             no_reply = e.info if isinstance(e, NoReplyError) else None
             partial = e.partial if isinstance(e, BridgeError) else ""
             if partial:  # watchdog or Stop: keep what it had written so far
-                self._append_message(room_id, {
-                    "sender": sender,
-                    "model": getattr(e, "model", None) or settings.get("model") or "default",
-                    "elapsed_s": elapsed,
-                    "partial": True,
-                    "text": partial,
-                })
+                try:
+                    self._append_message(room_id, {
+                        "sender": sender,
+                        "model": getattr(e, "model", None) or settings.get("model") or "default",
+                        "elapsed_s": elapsed,
+                        "partial": True,
+                        "text": partial,
+                    })
+                except Exception as write_err:
+                    log.warning("room %s: could not save partial reply for %s: %s", room_id, agent, write_err)
             text = f"{name} error: {getattr(e, 'reason', None) or e}"
-            self._append_message(room_id, {
-                "sender": "system",
-                "status": "ERROR",
-                "elapsed_s": elapsed,
-                "text": no_reply_text(no_reply) if no_reply
-                else text + (" (its partial reply is above)" if partial else ""),
-                **({"no_reply": no_reply} if no_reply else {}),
-            })
+            try:
+                self._append_message(room_id, {
+                    "sender": "system",
+                    "status": "ERROR",
+                    "elapsed_s": elapsed,
+                    "text": no_reply_text(no_reply) if no_reply
+                    else text + (" (its partial reply is above)" if partial else ""),
+                    **({"no_reply": no_reply} if no_reply else {}),
+                })
+            except Exception as write_err:
+                log.warning("room %s: could not write error message for %s: %s", room_id, agent, write_err)
         finally:
             self._finish_turn(room_id, agent, failed)
 

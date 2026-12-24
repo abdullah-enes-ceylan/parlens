@@ -24,7 +24,7 @@ from .backends import agent_name
 from .caller import caller_name
 from .config import IS_WINDOWS, ConfigError, add_allowed_root
 from .filelock import file_lock
-from .live import LiveBoard
+from .live import LiveBoard, _ends_with_newline, tail_lines
 from .permissions import DECISIONS, answer_request, find_request, open_requests, still_the_same
 
 log = logging.getLogger("parlens.viewer")
@@ -397,16 +397,6 @@ class ViewerStore:
                     events.append(obj)
         return events
 
-    @staticmethod
-    def _ends_with_newline(path: Path) -> bool:
-        """True for a missing or empty file too."""
-        try:
-            with path.open("rb") as f:
-                f.seek(-1, os.SEEK_END)
-                return f.read(1) == b"\n"
-        except OSError:
-            return True
-
     def append_event(self, event: dict[str, Any]) -> dict[str, Any]:
         record = dict(event)
         record.setdefault("ts", _now_iso())
@@ -419,7 +409,7 @@ class ViewerStore:
         # Windows. If one of them hangs with the lock, the event is written without it: a
         # small risk of a mixed-up line is better than losing the event or stopping agy.
         with self._write_lock, file_lock(self.log_dir / "chat.lock"):
-            if not self._ends_with_newline(self.chat_jsonl):
+            if not _ends_with_newline(self.chat_jsonl):
                 line = "\n" + line  # a process died while writing: don't join its line
             with self.chat_jsonl.open("ab") as f:
                 f.write(line.encode("utf-8", "replace"))
@@ -431,6 +421,10 @@ class ViewerStore:
             self._version += 1
             self._cond.notify_all()
         return record
+
+    def wake(self) -> None:
+        with self._cond:
+            self._cond.notify_all()
 
     def wait_for_update(self, last_version: int, timeout: float = 0.5) -> int:
         with self._cond:
@@ -567,22 +561,33 @@ class ViewerStore:
         items: list[dict[str, Any]] = []
         if not self.log_dir.is_dir():
             return items
-        for p in sorted(self.log_dir.glob("*.log"), key=lambda f: f.stat().st_mtime, reverse=True):
+        try:
+            paths = list(self.log_dir.glob("*.log"))
+        except OSError:
+            return items
+        for p in paths:
+            if p.name.lower() == "service.log":  # Parlens' own log, not an npm task
+                continue
             try:
                 st = p.stat()
-                items.append({"name": p.name, "size": st.st_size, "mtime": st.st_mtime})
             except OSError:
                 continue
+            items.append({"name": p.name, "size": st.st_size, "mtime": st.st_mtime})
+        items.sort(key=lambda item: item["mtime"], reverse=True)
         return items
 
     def read_npm_log(self, name: str, lines: int = 250) -> str:
         if "/" in name or "\\" in name or ".." in name or not name.endswith(".log"):
             return "(invalid log name)"
+        if name.lower() == "service.log":
+            return "(log not found)"
         target = (self.log_dir / name).resolve()
         if target.parent != self.log_dir.resolve() or not target.is_file():
             return "(log not found)"
-        text = target.read_text(encoding="utf-8", errors="replace")
-        return "\n".join(text.splitlines()[-max(1, min(lines, 1000)) :]) or "(empty)"
+        text = tail_lines(target, max(1, min(lines, 1000)))
+        if text is None:
+            return "(log not found)"
+        return text or "(empty)"
 
 
 # --- Upgraded HTML / CSS / JS Live Viewer -----------------------------------
@@ -3148,6 +3153,7 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
         self.is_service = is_service
         self.on_yield: Callable[[], None] | None = None  # bridge viewer: give the port to the service
         self.on_shutdown: Callable[[], None] | None = None  # service: stop the process
+        self._closing = threading.Event()
         self.live_board = LiveBoard(store.log_dir / "live")
         super().__init__(server_address, handler_cls)
         # Host names a browser may legitimately use to reach this viewer (DNS-rebinding guard).
@@ -3155,6 +3161,19 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
         self.allowed_hosts = set(_LOOPBACK_HOSTS)
         if bound not in _WILDCARD_HOSTS:
             self.allowed_hosts.add(bound.strip("[]"))
+
+    def begin_close(self) -> None:
+        """Signal open SSE streams to end so browsers reconnect to the new server."""
+        self._closing.set()
+        self.store.wake()
+
+    def shutdown(self) -> None:
+        self.begin_close()
+        super().shutdown()
+
+    def server_close(self) -> None:
+        self.begin_close()
+        super().server_close()
 
     # --- Live state merged across bridge processes ------------------------------
 
@@ -3412,10 +3431,15 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     "rooms": [], "rooms_available": False, "service": False,
                 })
                 return
-            self._send_json({
-                "capabilities": rm.capabilities(), "rooms": rm.list_rooms(),
-                "rooms_available": True, "service": bool(self.server.is_service),
-            })
+            try:
+                payload = {
+                    "capabilities": rm.capabilities(), "rooms": rm.list_rooms(),
+                    "rooms_available": True, "service": bool(self.server.is_service),
+                }
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=500)
+                return
+            self._send_json(payload)
             return
         if path.startswith("/api/rooms/") and path.endswith("/messages"):
             rm = self.server.room_mgr
@@ -3427,9 +3451,11 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             try:
                 room = rm.get_room(room_id)
                 msgs = rm.get_messages(room_id, since_seq=int(since_raw) if since_raw.isdigit() else 0)
-                self._send_json({"room": room, "messages": msgs})
             except Exception as e:
-                self._send_json({"error": str(e)}, status=404)
+                status = 404 if "Room not found" in str(e) else 500
+                self._send_json({"error": str(e)}, status=status)
+                return
+            self._send_json({"room": room, "messages": msgs})
             return
         if path == "/api/permissions":
             self._send_json({"requests": open_requests(store.log_dir)})
@@ -3622,10 +3648,12 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         self._send_json({"ok": True})
 
     def _handle_sse(self, query: str = "") -> None:
+        # An SSE stream ends by closing the connection; without this HTTP/1.1 waits for another request.
+        self.close_connection = True
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
-        self.send_header("Connection", "keep-alive")
+        self.send_header("Connection", "close")
         self.end_headers()
 
         store = self.server.store
@@ -3647,7 +3675,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         last_version = -1
 
         try:
-            while True:
+            while not self.server._closing.is_set():
                 new_events, offset, file_seq = store.read_events_from_offset(offset, file_seq)
                 if file_seq < sent_seq:
                     sent_seq = 0
@@ -3671,6 +3699,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     self.wfile.flush()
                     last_ping = time.monotonic()
 
+                if self.server._closing.is_set():
+                    break
                 # Instant wakeup for in-process appends; 0.35s ceiling for cross-process writes
                 last_version = store.wait_for_update(last_version, timeout=0.35)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
@@ -3708,6 +3738,7 @@ def start_viewer_in_background(
             current["server"] = None
         # Leave the freed port to the service that asked for it; come back only if it's gone.
         current["hold_until"] = time.monotonic() + YIELD_HOLD_S
+        server.begin_close()
         threading.Thread(target=_stop, name="parlens-viewer-yield", daemon=True).start()
 
     def _try_start() -> _BridgeHTTPServer | None:

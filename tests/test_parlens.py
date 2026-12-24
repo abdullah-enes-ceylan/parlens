@@ -400,7 +400,10 @@ class TestProcesses(unittest.TestCase):
         mgr = self._npm("print('ok')")
         mgr.run(self._project("p"), "build")
         (self.root / "logs" / "service.log").write_text("x", encoding="utf-8")
-        self.assertEqual([re.sub("-[0-9a-f]{6}-", "-", i["name"]) for i in mgr.list_logs()], ["p-build.log"])
+        store = ViewerStore(self.root / "logs")
+        self.assertEqual([re.sub("-[0-9a-f]{6}-", "-", i["name"]) for i in store.list_npm_logs()], ["p-build.log"])
+        self.assertFalse(hasattr(mgr, "list_logs"))
+        self.assertFalse(hasattr(mgr, "read_log_by_name"))
 
     def test_the_same_npm_task_does_not_run_twice_at_once(self) -> None:
         mgr = self._npm("import time; time.sleep(1.5); print('done')")
@@ -1362,6 +1365,22 @@ class TestMultiProcessLive(unittest.TestCase):
                 return False
 
         self.assertTrue(_wait_for(health, timeout=8))
+
+    def test_snapshots_skips_bad_json_shapes(self) -> None:
+        from parlens.live import LiveBoard
+
+        board = LiveBoard(self.root / "live")
+        board.publish("good-1", [{"turn_id": "t1"}], [])
+        bad = {
+            "list.json": "[]",
+            "str.json": '"hello"',
+            "bad-hb.json": '{"instance": "bad", "heartbeat": "soon", "runs": []}',
+            "bool-hb.json": '{"instance": "bad2", "heartbeat": true, "runs": []}',
+            "nan-hb.json": '{"instance": "bad3", "heartbeat": NaN, "runs": []}',
+        }
+        for name, text in bad.items():
+            (board.dir / name).write_text(text, encoding="utf-8")
+        self.assertEqual([s["instance"] for s in board.snapshots()], ["good-1"])
 
 
 class TestEmptyReply(unittest.TestCase):
@@ -2844,6 +2863,23 @@ class TestFolderPermission(unittest.TestCase):
         for tool in asyncio.run(go()):
             self.assertFalse({"access", "decision", "allow"} & set(tool.input_schema.get("properties", {})), tool.name)
 
+    def test_open_requests_skips_bad_json_shapes(self) -> None:
+        from parlens.permissions import open_requests
+
+        self.runner.permissions.request_in_viewer(self.new, None, "http://127.0.0.1:1")
+        pdir = self.cfg.log_dir / "permissions"
+        bad = {
+            "list.json": "[]",
+            "bad-ts.json": '{"id": "0123456789abcdef", "folder": "/tmp/x", "ts": "soon"}',
+            "bool-ts.json": '{"id": "0123456789abcde0", "folder": "/tmp/x", "ts": true}',
+            "no-ts.json": '{"id": "0123456789abcde1", "folder": "/tmp/x"}',
+            "bad-folder.json": '{"id": "0123456789abcde2", "folder": ["x"], "ts": 9999999999}',
+        }
+        for name, text in bad.items():
+            (pdir / name).write_text(text, encoding="utf-8")
+        reqs = open_requests(self.cfg.log_dir)
+        self.assertEqual([r["folder"] for r in reqs], [str(self.new)])
+
 
 class TestViewerStoreAndHTTP(unittest.TestCase):
     def setUp(self) -> None:
@@ -3100,6 +3136,126 @@ class TestViewerStoreAndHTTP(unittest.TestCase):
             srv.shutdown()
             srv.server_close()
 
+    def test_npm_logs_excludes_service_log_tolerates_vanished_file_and_tails_from_end(self) -> None:
+        from parlens.npm_tools import NpmManager
+
+        (self.log_dir / "service.log").write_text("parlens log\n", encoding="utf-8")
+        (self.log_dir / "demo-dev.log").write_text("hello\n", encoding="utf-8")
+        big = self.log_dir / "big-build.log"
+        lines = [f"line-{i:05d} " + ("x" * 80) for i in range(4500)]
+        big.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+        names = [item["name"] for item in self.store.list_npm_logs()]
+        self.assertNotIn("service.log", names)
+        self.assertEqual(set(names), {"demo-dev.log", "big-build.log"})
+        self.assertEqual(self.store.read_npm_log("service.log"), "(log not found)")
+
+        # A file deleted between glob and stat must not fail the listing.
+        vanished = self.log_dir / "gone-dev.log"
+        with mock.patch.object(Path, "glob", return_value=[vanished, self.log_dir / "demo-dev.log"]):
+            self.assertEqual([item["name"] for item in self.store.list_npm_logs()], ["demo-dev.log"])
+
+        # Reading a big log reads only the end, both in ViewerStore and NpmManager._tail.
+        real_open = Path.open
+
+        class _CountingFile:
+            def __init__(self, f):
+                self._f = f
+                self.count = 0
+
+            def read(self, n=-1):
+                chunk = self._f.read(n)
+                self.count += len(chunk)
+                return chunk
+
+            def __getattr__(self, name):
+                return getattr(self._f, name)
+
+            def __enter__(self):
+                self._f.__enter__()
+                return self
+
+            def __exit__(self, *args):
+                return self._f.__exit__(*args)
+
+        opened: list[_CountingFile] = []
+
+        def counting_open(p, *args, **kwargs):
+            cf = _CountingFile(real_open(p, *args, **kwargs))
+            opened.append(cf)
+            return cf
+
+        cfg = BridgeConfig(allowed_roots=[self.log_dir.parent], log_dir=self.log_dir)
+        npm = NpmManager(cfg, lambda f: Path(f).resolve())
+        with mock.patch.object(Path, "open", counting_open):
+            viewer_tail = self.store.read_npm_log("big-build.log", lines=5)
+            npm_tail = npm._tail(big, 5)
+        expected = "\n".join(lines[-5:])
+        self.assertEqual(viewer_tail, expected)
+        self.assertEqual(npm_tail, expected)
+        self.assertEqual(len(opened), 2)
+        for cf in opened:
+            self.assertLess(cf.count, big.stat().st_size // 10)
+
+    def test_sse_stream_ends_when_server_yields_or_stops(self) -> None:
+        import http.client
+
+        from parlens.viewer import _BridgeHTTPServer, _ViewerHandler
+
+        def open_sse(port: int) -> tuple[http.client.HTTPConnection, http.client.HTTPResponse]:
+            since = self.store.last_seq()
+            conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+            conn.request("GET", f"/events?since={since}", headers={"Host": f"127.0.0.1:{port}"})
+            resp = conn.getresponse()
+            self.assertEqual(resp.status, 200)
+            self.store.append_event({"event": "request", "turn_id": f"t-{port}", "text": "ping"})
+            buf = b""
+            while b"\n\n" not in buf:
+                line = resp.fp.readline()
+                self.assertTrue(line, "SSE closed before initial event")
+                buf += line
+            return conn, resp
+
+        # Fallback viewer yielding to the service closes open SSE streams.
+        fallback = start_viewer_in_background(self.store, host="127.0.0.1", port=0, token="tok")
+        assert fallback is not None
+        fport = fallback.server_address[1]
+        conn, resp = open_sse(fport)
+        try:
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{fport}/api/yield", data=b"{}", method="POST",
+                headers={"Content-Type": "application/json", "X-Parlens-Token": "tok"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+            self.assertEqual(resp.read(), b"")
+        finally:
+            conn.close()
+            fallback.shutdown()
+            fallback.server_close()
+
+        # Service shutting down also closes open SSE streams.
+        svc = _BridgeHTTPServer(("127.0.0.1", 0), _ViewerHandler, store=self.store, token="tok", is_service=True)
+        threading.Thread(target=svc.serve_forever, daemon=True).start()
+        sport = svc.server_address[1]
+        conn2, resp2 = open_sse(sport)
+        try:
+            svc.on_shutdown = lambda: (
+                svc.begin_close(),
+                threading.Thread(target=svc.shutdown, daemon=True).start(),
+            )
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{sport}/api/shutdown", data=b"{}", method="POST",
+                headers={"Content-Type": "application/json", "X-Parlens-Token": "tok"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as r:
+                self.assertEqual(r.status, 200)
+            self.assertEqual(resp2.read(), b"")
+        finally:
+            conn2.close()
+            svc.shutdown()
+            svc.server_close()
+
 
 class TestRoomManager(unittest.TestCase):
     def setUp(self) -> None:
@@ -3295,6 +3451,118 @@ class TestRoomManager(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
+
+    def test_corrupt_or_unreadable_index_is_never_overwritten(self) -> None:
+        room = self.rooms.create_room("keep", str(self.proj), mode="plan")
+        rid = room["room_id"]
+        good_text = self.rooms.index_path.read_text(encoding="utf-8")
+
+        for bad in ("{broken", "[]", '"text"'):
+            with self.subTest(bad=bad):
+                self.rooms.index_path.write_text(bad, encoding="utf-8")
+                for fn in (
+                    self.rooms.list_rooms,
+                    lambda: self.rooms.get_room(rid),
+                    lambda: self.rooms.create_room("new", str(self.proj)),
+                ):
+                    with self.assertRaises(BridgeError) as ctx:
+                        fn()
+                    self.assertIn(str(self.rooms.index_path), str(ctx.exception))
+                    self.assertIn("Nothing was changed", str(ctx.exception))
+                self.assertEqual(self.rooms.index_path.read_text(encoding="utf-8"), bad)
+
+        # Transient PermissionError (Windows sharing violation) is retried and succeeds.
+        self.rooms.index_path.write_text(good_text, encoding="utf-8")
+        real_read_text = Path.read_text
+        calls = {"n": 0}
+
+        def flaky_read(p, *args, **kwargs):
+            if p == self.rooms.index_path and calls["n"] == 0:
+                calls["n"] += 1
+                raise PermissionError("sharing violation")
+            return real_read_text(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "read_text", flaky_read):
+            self.assertEqual([r["room_id"] for r in self.rooms.list_rooms()], [rid])
+        self.assertEqual(calls["n"], 1)
+
+        # Persistent PermissionError raises BridgeError without overwriting.
+        with mock.patch.object(Path, "read_text", side_effect=PermissionError("denied")):
+            with self.assertRaises(BridgeError) as ctx:
+                self.rooms.create_room("new", str(self.proj))
+        self.assertIn(str(self.rooms.index_path), str(ctx.exception))
+        self.assertIn("Nothing was changed", str(ctx.exception))
+        self.assertEqual(self.rooms.index_path.read_text(encoding="utf-8"), good_text)
+
+        # A missing index is still empty.
+        self.rooms.index_path.unlink()
+        self.assertEqual(self.rooms.list_rooms(), [])
+
+    def test_rooms_http_api_reports_corrupt_index(self) -> None:
+        srv = start_viewer_in_background(
+            ViewerStore(self.cfg.log_dir), host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rooms
+        )
+        assert srv is not None
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        self.rooms.index_path.write_text("{broken", encoding="utf-8")
+        try:
+            for path in ("/api/rooms", "/api/rooms/abcd1234/messages"):
+                with self.assertRaises(urllib.error.HTTPError) as ctx:
+                    urllib.request.urlopen(base + path, timeout=5)
+                with ctx.exception as err:
+                    self.assertEqual(err.code, 500)
+                    body = json.loads(err.read().decode("utf-8"))
+                self.assertIn("index.json", body["error"])
+                self.assertIn("Nothing was changed", body["error"])
+
+            req = urllib.request.Request(
+                base + "/api/rooms", data=json.dumps({"name": "x", "folder": str(self.proj)}).encode(),
+                method="POST", headers={"Content-Type": "application/json"},
+            )
+            with self.assertRaises(urllib.error.HTTPError) as ctx:
+                urllib.request.urlopen(req, timeout=5)
+            with ctx.exception as err:
+                self.assertEqual(err.code, 400)
+                body = json.loads(err.read().decode("utf-8"))
+            self.assertIn("Nothing was changed", body["error"])
+            self.assertEqual(self.rooms.index_path.read_text(encoding="utf-8"), "{broken")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+    def test_append_handles_unterminated_line_and_keeps_seq_in_step(self) -> None:
+        rid = self.rooms.create_room("Crash", str(self.proj), mode="plan")["room_id"]
+        rec1 = self.rooms._append_message(rid, {"sender": "user", "text": "one"})
+        self.assertEqual(rec1["_seq"], 1)
+
+        # Simulate a crash mid-write (no trailing newline) and a stale message_count in index.json.
+        with self.rooms._room_file(rid).open("ab") as f:
+            f.write(b'{"sender": "user", "text": "half')
+        self.rooms._update_room_meta(rid, message_count=0)
+
+        # Fresh RoomManager counts once, starts a new line, and keeps _seq and message_count in step.
+        rm2 = RoomManager(self.cfg, self.runner)
+        self.addCleanup(rm2.cleanup_all)
+        rec2 = rm2._append_message(rid, {"sender": "user", "text": "two"})
+        self.assertEqual(rec2["_seq"], 3)
+        msgs = rm2.get_messages(rid)
+        self.assertEqual([(m["_seq"], m["text"]) for m in msgs], [(1, "one"), (3, "two")])
+        self.assertEqual(rm2.get_room(rid)["message_count"], 3)
+
+        # Subsequent appends use the cached line count instead of re-reading the whole file.
+        with mock.patch.object(rm2, "_count_lines", side_effect=AssertionError("re-counted")):
+            rec3 = rm2._append_message(rid, {"sender": "user", "text": "three"})
+        self.assertEqual(rec3["_seq"], 4)
+        self.assertEqual(rm2.get_messages(rid)[-1]["_seq"], 4)
+        self.assertEqual(rm2.get_room(rid)["message_count"], 4)
+
+        # An external partial write invalidates the cached size and still stays in step.
+        with rm2._room_file(rid).open("ab") as f:
+            f.write(b'{"sender": "user", "text": "again')
+        rec4 = rm2._append_message(rid, {"sender": "user", "text": "four"})
+        self.assertEqual(rec4["_seq"], 6)
+        self.assertEqual(rm2.get_messages(rid)[-1]["_seq"], 6)
+        self.assertEqual(rm2.get_room(rid)["message_count"], 6)
 
 
 AGY_MODELS_RAW = (
@@ -4405,6 +4673,43 @@ class TestRoomTurnOrder(RoomSettingsCase):
                 finish(rnd.choice(sorted(running)))
             self.assertEqual((seed, waiting), (seed, set()))
 
+    def test_turn_error_before_run_still_finishes_and_frees_agent(self) -> None:
+        # Failure in _begin_turn (corrupt index) must free the agent and record an error in the room.
+        rid = self._writers_room()
+        started = self._record_starts()
+        self.rm.post_user_message(rid, "hi", target="agy")
+        self.assertEqual(started, ["agy"])
+        self.assertTrue(self.rm._busy[rid]["agy"])
+        self.rm.index_path.write_text("{broken", encoding="utf-8")
+        self.rm._run_turn(rid, "agy")
+        self.assertFalse(self.rm._busy[rid]["agy"])
+        self.assertEqual(self.rm.index_path.read_text(encoding="utf-8"), "{broken")
+        err = self.rm.get_messages(rid)[-1]
+        self.assertEqual((err["sender"], err["status"]), ("system", "ERROR"))
+        self.assertIn("index.json", err["text"])
+
+        # Failure while reading meta must still run _finish_turn and unblock waiting agents.
+        self.rm.index_path.unlink()
+        rid2 = self._writers_room()
+        started.clear()
+        self.rm._update_room_meta(rid2, agy_conversation_id="11111111-1111-1111-1111-111111111111", agy_last_seq="bad")
+        self.rm.post_user_message(rid2, "@all go")
+        self.assertEqual(started, ["agy"])
+        self.rm._run_turn(rid2, "agy")
+        self.assertFalse(self.rm.get_room(rid2)["busy"]["agy"])
+        self.assertEqual(started, ["agy", "claude"])
+        self.assertEqual(self.rm.get_messages(rid2)[-1]["status"], "ERROR")
+
+        # _finish_turn itself frees the agent in memory even if files cannot be read right then.
+        self.rm._busy[rid2]["agy"] = True
+        self.rm._running.get(rid2, {}).pop("agy", None)
+        self.rm._queued.setdefault(rid2, {})["claude"] = ["m1"]
+        with mock.patch.object(self.rm, "get_messages", side_effect=OSError("locked")), \
+                mock.patch.object(self.rm, "_load_index", side_effect=BridgeError("unreadable")):
+            self.rm._finish_turn(rid2, "agy", failed=True)
+        self.assertFalse(self.rm._busy[rid2]["agy"])
+
+
 class TestService(unittest.TestCase):
     """The Parlens service owns the rooms; bridges keep a fallback viewer and talk to it over HTTP."""
 
@@ -4700,6 +5005,87 @@ class TestService(unittest.TestCase):
         with self.assertRaises(BridgeError) as ctx:
             _bind(self.cfg, "127.0.0.1", self.cfg.viewer_port, lambda: (_ for _ in ()).throw(OSError()), attempts=2)
         self.assertIn("older version", str(ctx.exception))
+
+    def test_bind_checks_the_port_being_bound_not_config_port(self) -> None:
+        import dataclasses
+        import socket
+
+        from parlens.service import ServiceClient, _bind, load_or_create_token
+        from parlens.viewer import _BridgeHTTPServer, _ViewerHandler
+
+        tok = load_or_create_token(self.cfg.log_dir)
+        fallback = start_viewer_in_background(
+            ViewerStore(self.cfg.log_dir), host="127.0.0.1", port=0,
+            runner=self.runner, token=tok,
+        )
+        assert fallback is not None
+        self.servers.append(fallback)
+        cfg_fallback = dataclasses.replace(self.cfg, viewer_port=fallback.server_address[1])
+
+        # Hold another port with a non-Parlens socket: _bind must check that port, not cfg.viewer_port.
+        blocker = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        blocker.bind(("127.0.0.1", 0))
+        blocker.listen(1)
+        blocked_port = blocker.getsockname()[1]
+        self.addCleanup(blocker.close)
+
+        fail_factory = lambda: (_ for _ in ()).throw(OSError("in use"))
+        with self.assertRaises(BridgeError) as ctx:
+            _bind(cfg_fallback, "127.0.0.1", blocked_port, fail_factory, attempts=2)
+        self.assertIn(str(blocked_port), str(ctx.exception))
+        # The fallback viewer on cfg.viewer_port was NOT asked to yield.
+        self.assertIsNotNone(ServiceClient(cfg_fallback).health())
+
+        # Even when a Parlens service runs on cfg.viewer_port, binding blocked_port must not think it's there.
+        svc = _BridgeHTTPServer(
+            ("127.0.0.1", 0), _ViewerHandler, store=ViewerStore(self.cfg.log_dir),
+            runner=self.runner, room_mgr=self.rooms, token=tok, is_service=True,
+        )
+        threading.Thread(target=svc.serve_forever, daemon=True).start()
+        self.servers.append(svc)
+        cfg_svc = dataclasses.replace(self.cfg, viewer_port=svc.server_address[1])
+        self.assertTrue(ServiceClient(cfg_svc).service_running())
+        with self.assertRaises(BridgeError) as ctx:
+            _bind(cfg_svc, "127.0.0.1", blocked_port, fail_factory, attempts=2)
+        self.assertIn(str(blocked_port), str(ctx.exception))
+
+        # A service actually running on the port being bound IS detected there.
+        self.assertIsNone(_bind(cfg_fallback, "127.0.0.1", svc.server_address[1], fail_factory, attempts=2))
+
+    def test_empty_token_file_is_recovered_safely(self) -> None:
+        from parlens.service import load_or_create_token, token_path
+
+        path = token_path(self.cfg.log_dir)
+        real_sleep = time.sleep
+        for content in ("", "   \n"):
+            with self.subTest(content=content):
+                path.write_text(content, encoding="utf-8")
+                if sys.platform != "win32":
+                    path.chmod(0o644)
+                barrier = threading.Barrier(4)
+                results: list[str] = []
+                errors: list[BaseException] = []
+
+                def worker() -> None:
+                    barrier.wait()
+                    try:
+                        results.append(load_or_create_token(self.cfg.log_dir))
+                    except BaseException as exc:
+                        errors.append(exc)
+
+                with mock.patch("parlens.service.time.sleep", lambda _: real_sleep(0.001)):
+                    threads = [threading.Thread(target=worker) for _ in range(4)]
+                    for t in threads:
+                        t.start()
+                    for t in threads:
+                        t.join(timeout=15)
+                self.assertEqual(errors, [])
+                self.assertEqual(len(results), 4)
+                self.assertEqual(len(set(results)), 1)
+                self.assertGreaterEqual(len(results[0]), 32)
+                self.assertEqual(path.read_text(encoding="utf-8"), results[0])
+                if sys.platform != "win32":
+                    self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
 if __name__ == "__main__":
