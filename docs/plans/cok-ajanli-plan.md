@@ -4,9 +4,9 @@ _Hazırlanma: 2026-12-24. Claude hazırladı, Neon high görüş verdi (sohbet `
 
 ## Hedef
 
-Bugün yön tek: her MCP istemcisi yalnızca Antigravity'yi (agy) çalıştırabiliyor. Hedef:
+Başlangıçta yön tekti: her MCP istemcisi yalnızca Antigravity'yi (agy) çalıştırabiliyordu. Hedefe 2.3.0 ile ulaşıldı; odalar 6. adımda:
 
-| Çağıran | Bugün | Hedef |
+| Çağıran | Başlangıç | Hedef |
 | --- | --- | --- |
 | Claude | agy | agy, Codex |
 | Codex | agy | agy, Claude |
@@ -87,6 +87,32 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 | 1 | Codex nerede denenecek? | Karar verildi: bu bilgisayarda (Enes kurdu) |
 | 2 | Kurulu ajanlar kendiliğinden açık mı olsun? | Evet; varsayılan salt okunur, ayardan kapatılabilir |
 | 3 | Aynı klasöre ikinci yazma işi | Reddet, bekletme |
+
+## Adım 6: Codex odalarda (öneri, karar bekliyor)
+
+`room.py` ve viewer iki ajan varsayıyor. Bulunan yerler:
+
+- `ROOM_AGENTS`, `SENDER_OF`, `resolve_targets` (`@agy`, `@claude`, `@all`) ve `{"agy": ..., "claude": ...}` diye elle yazılmış sözlükler.
+- "Diğer ajan" tek kişi sayılıyor: `_turn_order`, `_finish_turn`, `_coordination_notes`.
+- `_run_claude_cli_turn` Claude'a özel; oturum bilgisi `claude_session_id` / `claude_last_seq` alanlarında.
+- `_agents_from_meta` eski odalarda Codex ayarı bulamaz; ayarları varsayılana döndürmeden eklemeli.
+- Viewer'da ayar çubuğu, `@` düğmeleri, meşgul durumu ve canlı satır iki ajan için yazılmış.
+- Codex bugün MCP istemcisi olarak odaya "konuk" diye yazıyor; odanın kendi Codex'iyle karışmamalı.
+
+Önerilen alt adımlar (her biri ayrı dal):
+
+| # | İş | Davranış değişir mi? |
+| --- | --- | --- |
+| 6a | Odadaki Claude çalıştırmasını ortak yola (`Backend`) taşı | Hayır |
+| 6b | "Diğer ajan" mantığını ikiden fazla ajana genelleştir | Hayır |
+| 6c | Codex'i ekle: `@codex`, ayarlar, eski odalar | Evet |
+| 6d | Viewer: ayar çubuğu, düğme, renk, canlı satır | Evet |
+
+Enes'in vereceği kararlar:
+
+1. `@all` Codex'i kendiliğinden kapsasın mı, yoksa Codex odaya ayrıca mı eklensin?
+2. Üçü de yazabiliyorsa `@all` sırası ne olsun? (Bugün `room_all_first` önce, diğeri sonra.)
+3. Eski odalara Codex eklensin mi, yoksa yalnızca yeni odalarda mı olsun?
 
 
 ## Kapsam dışı
