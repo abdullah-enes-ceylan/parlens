@@ -42,7 +42,15 @@ from .runner import (
 
 log = logging.getLogger("parlens.room")
 
-MENTION_ALL_RE = re.compile(r"@(all|herkes|both|ikisi)\b", re.I)
+_APOSTROPHES = "'\u2019"
+
+
+def _mention_re(names: str) -> re.Pattern[str]:
+    # Skip addresses, longer words (@claude.ai, @claude-code, x@all) and possessives (@claude's, @claude'un).
+    return re.compile(rf"(?<!\w)@({names})(?![\w{_APOSTROPHES}]|[.-]\w)", re.I)
+
+
+MENTION_ALL_RE = _mention_re("all|herkes|both|ikisi")
 
 # Error notices are included in agent context, but only this many characters of them.
 SYSTEM_NOTE_CHARS = 300
@@ -65,14 +73,14 @@ class RoomAgent:
 # only place in this file to add one to.
 ROOM_AGENTS: dict[str, RoomAgent] = {
     "agy": RoomAgent(
-        AgyBackend, "antigravity", re.compile(r"@(agy|antigravity|gemini)\b", re.I),
+        AgyBackend, "antigravity", _mention_re("agy|antigravity|gemini"),
         ("agy_conversation_id", "agy_last_seq"),
     ),
     "claude": RoomAgent(
-        ClaudeBackend, "claude", re.compile(r"@claude\b", re.I), ("claude_session_id", "claude_last_seq"),
+        ClaudeBackend, "claude", _mention_re("claude"), ("claude_session_id", "claude_last_seq"),
     ),
     "codex": RoomAgent(
-        CodexBackend, "codex", re.compile(r"@codex\b", re.I), ("codex_session_id", "codex_last_seq"),
+        CodexBackend, "codex", _mention_re("codex"), ("codex_session_id", "codex_last_seq"),
     ),
 }
 DEFAULT_MEMBERS = ("agy", "claude")  # also of rooms from before they had a list of members
@@ -551,6 +559,60 @@ class RoomManager:
             self._append_message(room_id, {"sender": "system", "status": "SETTINGS", "agent": "agy", "text": note})
         return meta
 
+    def rename_room(self, room_id: str, name: str) -> dict[str, Any]:
+        """Rename a room without posting a message."""
+        clean = (name if isinstance(name, str) else "").strip()[:80]
+        if not clean:
+            raise BridgeError("Room name cannot be empty.")
+        changed = False
+        with self._lock:
+            index = self._load_index()
+            meta = index.get(room_id)
+            if not meta:
+                raise BridgeError(f"Room not found: {room_id!r}")
+            if meta.get("name") != clean:
+                meta["name"] = clean
+                self._save_index(index)
+                changed = True
+        if changed:
+            self._notify()
+        return self.get_room(room_id)
+
+    def delete_room(self, room_id: str) -> dict[str, Any]:
+        """Move a room into <rooms_dir>/deleted/ and take it out of the index so it can be undone by hand."""
+        with self._lock:
+            index = self._load_index()
+            meta = index.get(room_id)
+            if not meta:
+                raise BridgeError(f"Room not found: {room_id!r}")
+            src = self._room_file(room_id)
+            if any(self._busy.get(room_id, {}).values()) or any(self._queued.get(room_id, {}).values()):
+                raise BridgeError(
+                    "An agent is still working or has messages waiting in this room. Wait until it is done, or press Stop."
+                )
+            # Write the saved entry and move the messages before touching index.json:
+            # a crash in between leaves the messages safely on disk.
+            deleted_dir = self.rooms_dir / "deleted"
+            deleted_dir.mkdir(parents=True, exist_ok=True)
+            tmp_meta = deleted_dir / f".{room_id}.json.{os.getpid()}.tmp"
+            tmp_meta.write_text(json.dumps(meta, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+            _replace_with_retry(tmp_meta, deleted_dir / f"{room_id}.json")
+            if src.is_file():
+                _replace_with_retry(src, deleted_dir / f"{room_id}.jsonl")
+            del index[room_id]
+            self._save_index(index)
+            self._busy.pop(room_id, None)
+            self._queued.pop(room_id, None)
+            self._shared.pop(room_id, None)
+            self._running.pop(room_id, None)
+            self._room_lines.pop(room_id, None)
+            for key in [k for k in self._turn_cancel if k[0] == room_id]:
+                self._turn_cancel.pop(key, None)
+            for key in [k for k in self._jobs if k[0] == room_id]:
+                self._jobs.pop(key, None)
+        self._notify()
+        return {"ok": True, "room_id": room_id}
+
     def set_member(self, room_id: str, agent: str, present: bool) -> dict[str, Any]:
         """Add an agent to a room, or take it out. Its settings and its conversation are kept,
         so that it goes on where it was if it comes back."""
@@ -641,6 +703,18 @@ class RoomManager:
 
     def _append_locked(self, room_id: str, msg: dict[str, Any]) -> dict[str, Any]:
         path = self._room_file(room_id)
+        index: dict[str, dict[str, Any]] | None = None
+        index_err: Exception | None = None
+        try:
+            index = self._load_index()
+        except (BridgeError, OSError) as e:
+            index_err = e
+        # Refuse to recreate a deleted room's file; if index.json itself is unreadable, still
+        # allow recording an error in a room whose file already exists.
+        if index is not None and room_id not in index:
+            raise BridgeError(f"Room not found: {room_id!r}")
+        if index is None and not path.is_file():
+            raise BridgeError(f"Room not found: {room_id!r}")
         rec = dict(msg)
         rec.setdefault("ts", _now_iso())
         rec.setdefault("id", uuid.uuid4().hex[:10])
@@ -658,14 +732,15 @@ class RoomManager:
         seq = lines + 1
         self._room_lines[room_id] = (size + len(raw), seq)
         rec["_seq"] = seq  # real line number in the room file
-        try:
-            index = self._load_index()
-            if room_id in index:
+        if index is not None:
+            try:
                 index[room_id]["updated_at"] = rec["ts"]
                 index[room_id]["message_count"] = seq
                 self._save_index(index)
-        except (BridgeError, OSError) as e:
-            log.warning("room %s: message saved, but could not update index: %s", room_id, e)
+            except (BridgeError, OSError) as e:
+                log.warning("room %s: message saved, but could not update index: %s", room_id, e)
+        elif index_err is not None:
+            log.warning("room %s: message saved, but could not update index: %s", room_id, index_err)
         return rec
 
     def _update_room_meta(self, room_id: str, **updates: Any) -> None:
@@ -713,7 +788,10 @@ class RoomManager:
         queues = self._queued.get(room_id, {})
         if not any(queues.values()):
             return []
-        agents = self._agents_from_meta(self._load_index().get(room_id) or {})
+        meta = self._load_index().get(room_id)
+        if not meta:
+            return []
+        agents = self._agents_from_meta(meta)
         slot = self._busy.setdefault(room_id, {})
         msgs: list[dict[str, Any]] | None = None
         ready: list[str] = []
@@ -775,7 +853,10 @@ class RoomManager:
         It reads what arrived since it was claimed too, but stops before a shared message on
         which it has to wait for another agent: having read it, it would act on it."""
         with self._lock:
-            agents = self._agents_from_meta(self._load_index().get(room_id) or {})
+            meta = self._load_index().get(room_id)
+            if not meta:
+                raise BridgeError(f"Room not found: {room_id!r}")
+            agents = self._agents_from_meta(meta)
             self._busy.setdefault(room_id, {})[agent] = True
             runs = self._running.setdefault(room_id, {})
             if agent not in runs:  # run directly, not through _claim_ready
@@ -805,22 +886,24 @@ class RoomManager:
         with self._lock:
             run = self._running.get(room_id, {}).pop(agent, None)
             self._turn_cancel.pop((room_id, agent), None)
-            self._busy.setdefault(room_id, {})[agent] = False
-            shared = self._shared.get(room_id, [])
-            if run is None:  # not a claimed turn: it covered everything
-                try:
-                    msgs = self.get_messages(room_id)
-                    upto = msgs[-1]["_seq"] if msgs else 0
-                except (BridgeError, OSError) as e:
-                    log.warning("room %s: could not read messages at end of %s turn: %s", room_id, agent, e)
-                    upto = max((m.seq for m in shared), default=0)
-            else:
-                upto = int(run["upto"])
-            for msg in shared:
-                if msg.seq <= upto and agent in msg.pending:
-                    msg.pending.remove(agent)
-                    msg.done.append((agent, failed))
-            self._shared[room_id] = [msg for msg in shared if msg.pending]
+            if room_id in self._busy:
+                self._busy[room_id][agent] = False
+            shared = self._shared.get(room_id)
+            if shared is not None:
+                if run is None:  # not a claimed turn: it covered everything
+                    try:
+                        msgs = self.get_messages(room_id)
+                        upto = msgs[-1]["_seq"] if msgs else 0
+                    except (BridgeError, OSError) as e:
+                        log.warning("room %s: could not read messages at end of %s turn: %s", room_id, agent, e)
+                        upto = max((m.seq for m in shared), default=0)
+                else:
+                    upto = int(run["upto"])
+                for msg in shared:
+                    if msg.seq <= upto and agent in msg.pending:
+                        msg.pending.remove(agent)
+                        msg.done.append((agent, failed))
+                self._shared[room_id] = [msg for msg in shared if msg.pending]
         try:
             self._start_ready(room_id)
         except (BridgeError, OSError) as e:

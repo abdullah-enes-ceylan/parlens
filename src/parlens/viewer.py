@@ -3620,6 +3620,29 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             rm.cancel_room(room_id)
             self._send_json({"ok": True, "room_id": room_id})
             return
+        if path.startswith("/api/rooms/") and path.endswith("/rename"):
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_json({"error": "Room manager unavailable"}, status=503)
+                return
+            room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/rename")])
+            body = self._read_json_body()
+            try:
+                self._send_json(rm.rename_room(room_id, body.get("name") if isinstance(body.get("name"), str) else ""))
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=400)
+            return
+        if path.startswith("/api/rooms/") and path.endswith("/delete"):
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_json({"error": "Room manager unavailable"}, status=503)
+                return
+            room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/delete")])
+            try:
+                self._send_json(rm.delete_room(room_id))
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=400)
+            return
         self._send_bytes(b"Not Found", "text/plain; charset=utf-8", status=404)
 
     def _answer_permission(self, request_id: str) -> None:

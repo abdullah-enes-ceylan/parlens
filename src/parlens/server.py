@@ -575,7 +575,8 @@ def create_server(
             if not rooms:
                 return "No rooms created yet. Create one from the parlens web UI (Group Room tab)."
             lines = [
-                f"{r['room_id']} | {r['name']} | {r['folder']} | {r.get('message_count', 0)} msgs | updated={r.get('updated_at', '')}"
+                f"{r['room_id']} | {r['name']} | {r['folder']} | members={','.join(room_members(r))} | "
+                f"{r.get('message_count', 0)} msgs | updated={r.get('updated_at', '')}"
                 for r in rooms
             ]
             return "\n".join(lines)

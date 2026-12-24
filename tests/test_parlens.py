@@ -3486,6 +3486,97 @@ class TestRoomManager(unittest.TestCase):
         self.assertEqual(resolve_targets("hey @claude and @gemini"), {"claude", "agy"})
         self.assertEqual(resolve_targets("@herkes bakın"), {"claude", "agy"})
         self.assertEqual(resolve_targets("note only", explicit_target="none"), set())
+        self.assertEqual(resolve_targets("just a note", explicit_target=None), set())
+        # End-of-sentence punctuation and parentheses count.
+        self.assertEqual(resolve_targets("ask @claude."), {"claude"})
+        self.assertEqual(resolve_targets("@claude, check this"), {"claude"})
+        self.assertEqual(resolve_targets("(@codex)"), {"codex"})
+        # Addresses, longer words and possessives (straight or typographic apostrophe) do not count.
+        for ignored in (
+            "support@claude.ai",
+            "a@codex.dev",
+            "@claude.ai",
+            "x@all",
+            "@claudecode",
+            "@claude-code",
+            "@claude's idea",
+            "@claude'un fikri",
+            "@claude\u2019s idea",
+            "@claude\u2019un fikri",
+            "@herkes'in",
+        ):
+            with self.subTest(text=ignored):
+                self.assertEqual(resolve_targets(ignored), set())
+        # A real mention in the same message still counts, and an explicit target always wins.
+        self.assertEqual(resolve_targets("@claude's idea — @claude please check"), {"claude"})
+        self.assertEqual(resolve_targets("support@claude.ai", explicit_target="claude"), {"claude"})
+        self.assertEqual(resolve_targets("@claude", explicit_target="agy"), {"agy"})
+
+    def test_rename_room(self) -> None:
+        rid = self.rooms.create_room("Old", str(self.proj), mode="plan")["room_id"]
+        self.rooms.post_user_message(rid, "hi", target="none")
+        renamed = self.rooms.rename_room(rid, "  New Name  ")
+        self.assertEqual(renamed, self.rooms.get_room(rid))
+        self.assertEqual(renamed["name"], "New Name")
+        self.assertEqual(self.rooms.list_rooms()[0]["name"], "New Name")
+        self.assertEqual(len(self.rooms.get_messages(rid)), 1)  # no system message posted
+        long_name = self.rooms.rename_room(rid, "  " + "x" * 95 + "  ")
+        self.assertEqual(long_name["name"], "x" * 80)
+        for bad in ("", "   "):
+            with self.assertRaises(BridgeError):
+                self.rooms.rename_room(rid, bad)
+        with self.assertRaises(BridgeError):
+            self.rooms.rename_room("missing1", "Valid")
+        self.assertEqual(self.rooms.get_room(rid)["name"], "x" * 80)
+
+    def test_delete_room_archives_clears_state_and_blocks_late_writes(self) -> None:
+        keep_id = self.rooms.create_room("Keep", str(self.proj), mode="plan")["room_id"]
+        drop_id = self.rooms.create_room("Drop", str(self.proj), mode="plan")["room_id"]
+        self.rooms.post_user_message(drop_id, "saved msg", target="none")
+        saved_entry = self.rooms._load_index()[drop_id]
+        room_file = self.rooms.rooms_dir / f"{drop_id}.jsonl"
+        deleted_dir = self.rooms.rooms_dir / "deleted"
+
+        # A crash while saving index.json still leaves the messages and entry safely in deleted/.
+        with mock.patch.object(self.rooms, "_save_index", side_effect=OSError("disk full")):
+            with self.assertRaises(OSError):
+                self.rooms.delete_room(drop_id)
+        self.assertTrue((deleted_dir / f"{drop_id}.jsonl").is_file())
+        self.assertTrue((deleted_dir / f"{drop_id}.json").is_file())
+        self.assertIn("saved msg", (deleted_dir / f"{drop_id}.jsonl").read_text(encoding="utf-8"))
+
+        # Retrying finishes removing the room from index.json without losing the archived messages.
+        self.assertEqual(self.rooms.delete_room(drop_id), {"ok": True, "room_id": drop_id})
+        self.assertFalse(room_file.exists())
+        self.assertEqual(json.loads((deleted_dir / f"{drop_id}.json").read_text(encoding="utf-8")), saved_entry)
+        self.assertIn("saved msg", (deleted_dir / f"{drop_id}.jsonl").read_text(encoding="utf-8"))
+        self.assertEqual([r["room_id"] for r in self.rooms.list_rooms()], [keep_id])
+        with self.assertRaises(BridgeError):
+            self.rooms.get_room(drop_id)
+        with self.assertRaises(BridgeError):
+            self.rooms.delete_room(drop_id)
+
+        # In-memory state is cleared and late writes or turns must not recreate the room file.
+        for state in (self.rooms._busy, self.rooms._queued, self.rooms._shared, self.rooms._running, self.rooms._room_lines):
+            self.assertNotIn(drop_id, state)
+        for keyed in (self.rooms._turn_cancel, self.rooms._jobs):
+            self.assertFalse(any(rid == drop_id for rid, _ in keyed))
+        with self.assertRaises(BridgeError):
+            self.rooms._append_message(drop_id, {"sender": "user", "text": "late"})
+        with self.assertRaises(BridgeError):
+            self.rooms.post_user_message(drop_id, "late", target="none")
+        self.rooms._run_turn(drop_id, "agy")
+        self.assertFalse(room_file.exists())
+        self.assertNotIn(drop_id, self.rooms._busy)
+        self.assertNotIn(drop_id, self.rooms._shared)
+
+        # Undo by hand: restore the entry and move the file back.
+        os.replace(deleted_dir / f"{drop_id}.jsonl", room_file)
+        idx = self.rooms._load_index()
+        idx[drop_id] = json.loads((deleted_dir / f"{drop_id}.json").read_text(encoding="utf-8"))
+        self.rooms._save_index(idx)
+        self.assertEqual(self.rooms.get_room(drop_id)["name"], "Drop")
+        self.assertEqual([m["text"] for m in self.rooms.get_messages(drop_id)], ["saved msg"])
 
     def test_create_and_post_room_messages(self) -> None:
         room = self.rooms.create_room("PR Review", str(self.proj), mode="plan")
@@ -4554,6 +4645,42 @@ class TestRoomMembers(RoomSettingsCase):
         self.assertEqual(speaker_label(msg, ["agy", "claude", "codex"]), "USER → Antigravity, Claude")
         self.assertEqual(speaker_label(msg, ["claude", "codex"]), "USER → Antigravity, Claude")
 
+    def test_delete_room_is_refused_while_busy_or_waiting(self) -> None:
+        from parlens.room import _replace_with_retry
+
+        self._starts()
+        rid = self._room("agy", "claude", mode="accept-edits")
+        self.rm.post_user_message(rid, "@all go")  # agy works, claude waits
+        with self.assertRaises(BridgeError) as err:
+            self.rm.delete_room(rid)
+        self.assertIn("Stop", str(err.exception))
+        self.assertTrue((self.rm.rooms_dir / f"{rid}.jsonl").is_file())
+        self.rm.cancel_room(rid)  # claude is no longer waiting, agy is still stopping
+        with self.assertRaises(BridgeError):
+            self.rm.delete_room(rid)
+        self.rm._finish_turn(rid, "agy")
+        self.assertEqual(self.rm.delete_room(rid), {"ok": True, "room_id": rid})
+        for state in (self.rm._busy, self.rm._queued, self.rm._shared, self.rm._running, self.rm._room_lines):
+            self.assertNotIn(rid, state)
+
+        # Queued-only (not busy) is refused too, and a move error leaves the room intact.
+        rid2 = self._room("agy", "claude")
+        self.rm._queued[rid2] = {"claude": ["m1"]}
+        with self.assertRaises(BridgeError):
+            self.rm.delete_room(rid2)
+        self.rm._queued.pop(rid2, None)
+
+        def fail_jsonl(src: Path, dst: Path) -> None:
+            if dst.suffix == ".jsonl":
+                raise PermissionError("locked")
+            _replace_with_retry(src, dst)
+
+        with mock.patch("parlens.room._replace_with_retry", side_effect=fail_jsonl):
+            with self.assertRaises(PermissionError):
+                self.rm.delete_room(rid2)
+        self.assertEqual(self.rm.get_room(rid2)["room_id"], rid2)
+        self.assertTrue((self.rm.rooms_dir / f"{rid2}.jsonl").is_file())
+
 
 class TestRoomTurnOrder(RoomSettingsCase):
     """Who starts when: messages to busy agents, @all to agents that write, Stop."""
@@ -5020,7 +5147,9 @@ class TestService(unittest.TestCase):
             blocks = res[0] if isinstance(res, tuple) else getattr(res, "content", res)
             return "\n".join(getattr(b, "text", str(b)) for b in blocks)
 
-        self.assertIn(room_id, call("room_list", {}))
+        listed = call("room_list", {})
+        self.assertIn(room_id, listed)
+        self.assertIn("members=agy,claude", listed)
         self.assertIn("first", call("room_read", {"room_id": room_id}))
         self.assertIn("Posted", call("room_post", {"room_id": room_id, "text": "from desktop"}))
         msgs = self.rooms.get_messages(room_id)
@@ -5029,12 +5158,45 @@ class TestService(unittest.TestCase):
         # since_seq is passed through: only the newer message comes back.
         later = call("room_read", {"room_id": room_id, "since_seq": msgs[0]["_seq"]})
         self.rooms._update_room_meta(room_id, members=["claude", "codex"])  # a room without agy
+        self.assertIn("members=claude,codex", call("room_list", {}))
         header = call("room_read", {"room_id": room_id}).splitlines()[0]
         self.assertIn("Claude: sonnet, plan", header)
         self.assertIn("Codex: default, plan", header)
         self.assertNotIn("Antigravity", header)
         self.assertIn("from desktop", later)
         self.assertNotIn("first", later)
+
+    def test_rename_and_delete_room_over_http(self) -> None:
+        from parlens.service import load_or_create_token
+
+        tok = load_or_create_token(self.cfg.log_dir)
+        self._service(tok)
+        rid = self.rooms.create_room("orig", str(self.root))["room_id"]
+        rename_path, delete_path = f"/api/rooms/{rid}/rename", f"/api/rooms/{rid}/delete"
+
+        for path, body in ((rename_path, {"name": "x"}), (delete_path, {})):
+            self.assertEqual(self._post(path, body, None)[0], 403)
+            self.assertEqual(self._post(path, body, "wrong")[0], 403)
+
+        status, room = self._post(rename_path, {"name": "  Renamed  "}, tok)
+        self.assertEqual((status, room["name"]), (200, "Renamed"))
+        self.assertEqual(room, self.rooms.get_room(rid))
+        for bad in ({"name": ""}, {"name": "   "}, {}, {"name": None}):
+            self.assertEqual(self._post(rename_path, bad, tok)[0], 400, bad)
+        self.assertEqual(self._post("/api/rooms/unknown99/rename", {"name": "x"}, tok)[0], 400)
+
+        self.rooms._busy[rid] = {"agy": True}
+        status, err = self._post(delete_path, {}, tok)
+        self.assertEqual(status, 400)
+        self.assertIn("error", err)
+        self.rooms._busy[rid] = {"agy": False}
+        status, res = self._post(delete_path, {}, tok)
+        self.assertEqual((status, res), (200, {"ok": True, "room_id": rid}))
+        self.assertEqual(self._post(delete_path, {}, tok)[0], 400)
+        deleted = self.rooms.rooms_dir / "deleted"
+        self.assertTrue((deleted / f"{rid}.jsonl").is_file())
+        self.assertTrue((deleted / f"{rid}.json").is_file())
+        self.assertFalse((self.rooms.rooms_dir / f"{rid}.jsonl").exists())
 
     @mock.patch("parlens.viewer.YIELD_HOLD_S", 1.5)
     def test_bridge_viewer_hands_the_port_to_the_service_and_takes_it_back(self) -> None:
