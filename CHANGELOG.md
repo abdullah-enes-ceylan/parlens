@@ -7,10 +7,14 @@
 - Another website could show the viewer inside its own page and trick you into clicking "Always allow" on a folder question. The viewer can no longer be shown in a frame.
 - agy could change files in read-only `plan` mode if your own agy settings allow terminal commands or MCP tools. Both are now always refused in `plan` mode.
 - An agent started by Parlens no longer gets the npm tools: a read-only one could change files through a project's scripts.
+- `parlens init` offered your whole home folder when run there without a `Projects` or `Desktop` folder, for example on a Linux whose desktop folder has another name. It now finds that folder, and otherwise offers none.
+- A setting written as text, such as `"allow_agy_slash_commands": "false"`, counted as true. It now means what it says.
 
 ### Changed
 
 - When agy may not run a command in `plan` mode, it is now told so and answers without it, instead of often ending without a reply.
+- A wrong type in the config, such as text for `blocked_model_patterns`, stops Parlens with a message. Before, such a block was ignored without a word.
+- `parlens init` warns about a folder that doesn't exist and about an invalid port.
 
 ## 2.5.0
 
