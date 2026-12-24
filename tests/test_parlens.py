@@ -485,6 +485,86 @@ class TestProcesses(unittest.TestCase):
             self.assertEqual(mode(cfg_file), 0o600)
 
 
+class TestShortcut(unittest.TestCase):
+    """`parlens shortcut`: an entry in the application menu on Linux."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.entry = self.root / "data" / "applications" / "parlens.desktop"
+
+    def _run(self, *args: str, platform: str = "linux", python: str = "/opt/venv/bin/python", **extra: str) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        from parlens.cli import main
+
+        out = io.StringIO()
+        env = {k: v for k, v in os.environ.items() if not k.endswith("_CONFIG")}
+        env.update({"XDG_DATA_HOME": str(self.root / "data"), "PATH": "/home/u/.nvm/bin:/usr/bin", **extra})
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("parlens.shortcut.sys.platform", platform), \
+                mock.patch("parlens.shortcut.sys.executable", python), \
+                mock.patch("parlens.shortcut.Path.home", return_value=self.root / "home"), \
+                contextlib.redirect_stdout(out):
+            return main(["shortcut", *args]), out.getvalue()
+
+    def _entry(self) -> dict[str, str]:
+        lines = self.entry.read_text(encoding="utf-8").splitlines()
+        self.assertEqual(lines[0], "[Desktop Entry]")
+        return dict(ln.split("=", 1) for ln in lines[1:])
+
+    def _command(self) -> list[str]:
+        """Exec, read the way the Desktop Entry Specification says."""
+        value = self._entry()["Exec"].replace("\\\\", "\\")
+        args = re.findall(r'"((?:\\.|[^"\\])*)"', value)
+        return [re.sub(r"\\(.)", r"\1", a).replace("%%", "%") for a in args]
+
+    def test_it_starts_the_service_and_opens_the_viewer(self) -> None:
+        rc, out = self._run()
+        self.assertEqual(rc, 0)
+        self.assertIn(str(self.entry), out)
+        self.assertEqual(self._command(), [
+            "env", "PATH=/home/u/.nvm/bin:/usr/bin",  # the menu doesn't read .bashrc, where nvm adds codex
+            "/opt/venv/bin/python", "-m", "parlens", "service", "start", "--open"])
+        entry = self._entry()
+        self.assertEqual((entry["Type"], entry["Name"], entry["Terminal"]), ("Application", "Parlens", "false"))
+        self.assertTrue(Path(entry["Icon"]).is_file())
+        self.assertNotIn(b"\r", self.entry.read_bytes())
+
+    def test_special_characters_in_paths(self) -> None:
+        python = '/home/u/my "$x` 100% \\ dir/python'
+        self.assertEqual(self._run(python=python)[0], 0)
+        self.assertEqual(self._command()[2], python)
+
+    def test_it_keeps_the_config_chosen_with_parlens_config(self) -> None:
+        cfg = self.root / "other.json"
+        cfg.write_text("{}", encoding="utf-8")
+        self.assertEqual(self._run(PARLENS_CONFIG=str(cfg))[0], 0)
+        self.assertIn(f"PARLENS_CONFIG={cfg}", self._command())
+
+    def test_a_snap_terminal_does_not_hide_it(self) -> None:
+        # The terminal of VS Code's snap points XDG_DATA_HOME into the snap, where no menu looks.
+        self.assertEqual(self._run(XDG_DATA_HOME="/home/u/snap/code/200/.local/share")[0], 0)
+        self.assertTrue((self.root / "home" / ".local" / "share" / "applications" / "parlens.desktop").is_file())
+
+    def test_remove(self) -> None:
+        self._run()
+        self.assertEqual(self._run("--remove")[0], 0)
+        self.assertFalse(self.entry.exists())
+        rc, out = self._run("--remove")
+        self.assertEqual(rc, 0)
+        self.assertIn("no Parlens shortcut", out)
+
+    def test_other_systems(self) -> None:
+        for platform in ("win32", "darwin"):
+            with self.subTest(platform=platform):
+                rc, out = self._run(platform=platform)
+                self.assertEqual(rc, 1)
+                self.assertIn("only on Linux", out)
+                self.assertFalse(self.entry.exists())
+
+
 class TestAgentBackends(unittest.TestCase):
     """What differs between the agent CLIs: the command, the output and what it means."""
 

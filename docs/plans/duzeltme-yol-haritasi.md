@@ -158,7 +158,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 - "AL" logosu; "npm Logları" sekmesinde görünen `service.log`.
 - Linux menü kısayolu (daha önce "sonra" denmişti).
 
-**Sonuç:** Kısayol dışındakiler yapıldı; kısayol yalnızca isteyen olursa. Codex ayarı resmî belgeye göre yazıldı, gerçek Codex'te denenmedi.
+**Sonuç:** Kısayol dışındakiler yapıldı; Linux menü kısayolu sonradan eklendi (`parlens shortcut`). Codex ayarı resmî belgeye göre yazıldı, gerçek Codex'te denenmedi.
 
 ### Adım 10: Viewer rahatlığı
 

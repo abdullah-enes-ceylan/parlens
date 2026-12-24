@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### New
+
+- Linux: `parlens shortcut` adds Parlens to the application menu. It starts the service and opens the viewer; `parlens shortcut --remove` takes it away.
+
 ### Changed
 
 - `chat.md`, the text copy of the log, is no longer written unless you set `"chat_md": true`. The viewer never used it, and it took as much space as the log itself. A `chat.md` you already have stays as it is.

@@ -135,6 +135,8 @@ parlens service run            # run it in this console instead (same as `parlen
 
 If you installed via `pip install parlens`, you can run `parlens service start --open` directly on **Windows, macOS, and Linux** — no script required.
 
+On Linux, `parlens shortcut` adds Parlens to your application menu; clicking it does the same as that command. It remembers the `PATH` and `PARLENS_CONFIG` of the terminal you run it in, so run it again if you move Parlens or if it no longer finds `codex` or `claude`. If a click opens nothing, run `parlens service start --open` in a terminal to see why. `parlens shortcut --remove` removes it (do this before uninstalling Parlens).
+
 For source / `.venv` installs, the repository also includes interactive one-step starters:
 
 - **Windows (`Parlens-Service.bat`):** Put it next to `.venv` (and `config.json`, if used) and double-click it (or create a desktop shortcut).

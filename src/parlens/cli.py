@@ -1,4 +1,4 @@
-"""Command-line interface for parlens (serve, service, viewer, init, doctor)."""
+"""Command-line interface for parlens (serve, service, viewer, shortcut, init, allow, doctor)."""
 
 from __future__ import annotations
 
@@ -324,6 +324,9 @@ def main(argv: list[str] | None = None) -> int:
     p_viewer.add_argument("--host", default=None, help="Bind host (default from config: 127.0.0.1).")
     p_viewer.add_argument("--port", type=int, default=None, help="Bind port (default from config: 8765).")
 
+    p_shortcut = sub.add_parser("shortcut", help="Add Parlens to the application menu (Linux).")
+    p_shortcut.add_argument("--remove", action="store_true", help="Remove it from the menu instead.")
+
     p_init = sub.add_parser("init", help="Create config.json and print MCP client setup snippets.")
     p_init.add_argument("-o", "--output", default=None, help="Target path for config.json.")
     p_init.add_argument("--roots", nargs="*", help="Allowed root directories (for --non-interactive).")
@@ -361,6 +364,10 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         from .viewer import run_standalone_viewer
         run_standalone_viewer(open_browser=args.open, host=args.host, port=args.port)
         return 0
+
+    if args.command == "shortcut":
+        from .shortcut import shortcut_command
+        return shortcut_command(remove=args.remove)
 
     if args.command == "init":
         return _cmd_init(args)
