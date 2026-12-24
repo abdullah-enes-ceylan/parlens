@@ -44,13 +44,19 @@ class BridgeError(Exception):
     reason: str | None = None  # what went wrong, without the output and ids in the full message
     partial: str = ""  # what the agent had written until then
     model: str | None = None  # the model that ran, if known
+    code: str | None = None
+
+    def __init__(self, *args: Any, code: str | None = None, **values: Any) -> None:
+        super().__init__(*args)
+        self.code = code
+        self.values: dict[str, Any] = values
 
 
 class FolderNotAllowed(BridgeError):
     """A folder outside allowed_roots that the user hasn't allowed for this session either."""
 
     def __init__(self, path: Path, message: str) -> None:
-        super().__init__(message)
+        super().__init__(message, code="folder_not_allowed", folder=str(path))
         self.path = path
 
 

@@ -3381,6 +3381,24 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         payload = json.dumps(data, ensure_ascii=False).encode("utf-8")
         self._send_bytes(payload, "application/json; charset=utf-8", status=status)
 
+    def _send_error(
+        self,
+        error: str | BaseException,
+        status: int,
+        code: str | None = None,
+        extra: dict[str, Any] | None = None,
+        **values: Any,
+    ) -> None:
+        if isinstance(error, BaseException) and code is None:
+            code = getattr(error, "code", None)
+            if not values:
+                values = dict(getattr(error, "values", None) or {})
+        body: dict[str, Any] = {**(extra or {}), "error": str(error)}
+        if code:
+            body["code"] = code
+            body["values"] = values
+        self._send_json(body, status=status)
+
     _MAX_BODY = 2_000_000
 
     def _drain_body(self) -> bytes:
@@ -3438,7 +3456,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
 
     def _reject(self, reason: str) -> None:
         log.warning("viewer rejected %s %s from %s: %s", self.command, self.path, self.client_address[0], reason)
-        self._send_json({"error": f"Forbidden: {reason}"}, status=403)
+        self._send_error(f"Forbidden: {reason}", 403)
 
     def do_GET(self) -> None:
         if not self._host_ok():
@@ -3540,7 +3558,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if path == "/api/room-options":
             rm = self.server.room_mgr
             if not rm:
-                self._send_json({"error": "Room manager unavailable"}, status=503)
+                self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
                 return
             qs = urllib.parse.parse_qs(parsed.query)
             refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
@@ -3561,14 +3579,14 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     "rooms_available": True, "service": bool(self.server.is_service),
                 }
             except Exception as e:
-                self._send_json({"error": str(e)}, status=500)
+                self._send_error(e, 500)
                 return
             self._send_json(payload)
             return
         if path.startswith("/api/rooms/") and path.endswith("/messages"):
             rm = self.server.room_mgr
             if not rm:
-                self._send_json({"error": "Room manager unavailable"}, status=503)
+                self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
                 return
             room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/messages")])
             since_raw = (urllib.parse.parse_qs(parsed.query).get("since_seq") or ["0"])[0]
@@ -3576,8 +3594,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 room = rm.get_room(room_id)
                 msgs = rm.get_messages(room_id, since_seq=int(since_raw) if since_raw.isdigit() else 0)
             except Exception as e:
-                status = 404 if "Room not found" in str(e) else 500
-                self._send_json({"error": str(e)}, status=status)
+                status = 404 if getattr(e, "code", None) == "room_not_found" else 500
+                self._send_error(e, status)
                 return
             self._send_json({"room": room, "messages": msgs})
             return
@@ -3620,14 +3638,14 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if path == "/api/yield":
             # The Parlens service is starting and wants the port this bridge's viewer holds.
             if self.server.is_service or not self.server.token or self.server.on_yield is None:
-                self._send_json({"error": "not a fallback viewer"}, status=409)
+                self._send_error("not a fallback viewer", 409)
                 return
             self._send_json({"ok": True, "pid": os.getpid()})
             self.server.on_yield()
             return
         if path == "/api/shutdown":
             if not self.server.is_service or not self.server.token or self.server.on_shutdown is None:
-                self._send_json({"error": "not the Parlens service"}, status=409)
+                self._send_error("not the Parlens service", 409)
                 return
             self._send_json({"ok": True, "pid": os.getpid()})
             self.server.on_shutdown()
@@ -3636,7 +3654,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             # Room tools of a bridge post their client's message through here.
             rm = self.server.room_mgr
             if not rm:
-                self._send_json({"error": "Room manager unavailable"}, status=503)
+                self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
                 return
             room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/agent-messages")])
             body = self._read_json_body()
@@ -3652,20 +3670,24 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(rec, status=201)
             except Exception as e:
-                self._send_json({"error": str(e)}, status=400)
+                self._send_error(e, 400)
             return
         if path.startswith("/api/permissions/"):
             self._answer_permission(urllib.parse.unquote(path[len("/api/permissions/"):]))
             return
         if path.startswith("/api/jobs/") and path.endswith("/cancel"):
             job_id = urllib.parse.unquote(path[len("/api/jobs/") : -len("/cancel")])
-            ok = self.server.cancel_any_job(job_id)
-            self._send_json({"ok": ok, "job_id": job_id}, status=200 if ok else 404)
+            if self.server.cancel_any_job(job_id):
+                self._send_json({"ok": True, "job_id": job_id})
+            else:
+                self._send_error(
+                    "This job is not running any more.", 404, code="job_gone", extra={"ok": False, "job_id": job_id}
+                )
             return
         if path == "/api/rooms":
             rm = self.server.room_mgr
             if not rm:
-                self._send_json({"error": "Room manager unavailable"}, status=503)
+                self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
                 return
             body = self._read_json_body()
             try:
@@ -3679,12 +3701,12 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(room, status=201)
             except Exception as e:
-                self._send_json({"error": str(e)}, status=400)
+                self._send_error(e, 400)
             return
         if path.startswith("/api/rooms/") and path.endswith("/messages"):
             rm = self.server.room_mgr
             if not rm:
-                self._send_json({"error": "Room manager unavailable"}, status=503)
+                self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
                 return
             room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/messages")])
             body = self._read_json_body()
@@ -3696,12 +3718,12 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(rec, status=201)
             except Exception as e:
-                self._send_json({"error": str(e)}, status=400)
+                self._send_error(e, 400)
             return
         if path.startswith("/api/rooms/") and path.endswith("/members"):
             rm = self.server.room_mgr
             if not rm:
-                self._send_json({"error": "Room manager unavailable"}, status=503)
+                self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
                 return
             room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/members")])
             body = self._read_json_body()
@@ -3710,12 +3732,12 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     raise ValueError("`member` must be true (join) or false (leave).")
                 self._send_json(rm.set_member(room_id, str(body.get("agent") or ""), body["member"]))
             except Exception as e:
-                self._send_json({"error": str(e)}, status=400)
+                self._send_error(e, 400)
             return
         if path.startswith("/api/rooms/") and path.endswith("/settings"):
             rm = self.server.room_mgr
             if not rm:
-                self._send_json({"error": "Room manager unavailable"}, status=503)
+                self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
                 return
             room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/settings")])
             body = self._read_json_body()
@@ -3729,12 +3751,12 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 )
                 self._send_json(res)
             except Exception as e:
-                self._send_json({"error": str(e)}, status=400)
+                self._send_error(e, 400)
             return
         if path.startswith("/api/rooms/") and path.endswith("/cancel"):
             rm = self.server.room_mgr
             if not rm:
-                self._send_json({"error": "Room manager unavailable"}, status=503)
+                self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
                 return
             room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/cancel")])
             rm.cancel_room(room_id)
@@ -3743,25 +3765,25 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if path.startswith("/api/rooms/") and path.endswith("/rename"):
             rm = self.server.room_mgr
             if not rm:
-                self._send_json({"error": "Room manager unavailable"}, status=503)
+                self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
                 return
             room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/rename")])
             body = self._read_json_body()
             try:
                 self._send_json(rm.rename_room(room_id, body.get("name") if isinstance(body.get("name"), str) else ""))
             except Exception as e:
-                self._send_json({"error": str(e)}, status=400)
+                self._send_error(e, 400)
             return
         if path.startswith("/api/rooms/") and path.endswith("/delete"):
             rm = self.server.room_mgr
             if not rm:
-                self._send_json({"error": "Room manager unavailable"}, status=503)
+                self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
                 return
             room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/delete")])
             try:
                 self._send_json(rm.delete_room(room_id))
             except Exception as e:
-                self._send_json({"error": str(e)}, status=400)
+                self._send_error(e, 400)
             return
         self._send_bytes(b"Not Found", "text/plain; charset=utf-8", status=404)
 
@@ -3770,17 +3792,19 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         log_dir = self.server.store.log_dir
         request = find_request(log_dir, request_id)
         if request is None:
-            self._send_json({"error": "This request is gone (answered, expired or withdrawn)."}, status=404)
+            self._send_error("This request is gone (answered, expired or withdrawn).", 404, code="permission_gone")
             return
         decision = self._read_json_body().get("decision")
         if decision not in DECISIONS:
-            self._send_json({"error": f"decision must be one of {', '.join(DECISIONS)}"}, status=400)
+            self._send_error(f"decision must be one of {', '.join(DECISIONS)}", 400)
             return
         if decision == "always" and not request.get("can_save"):
-            self._send_json({"error": "PARLENS_ALLOWED_ROOTS sets the folders here; change it there."}, status=400)
+            self._send_error("PARLENS_ALLOWED_ROOTS sets the folders here; change it there.", 400, code="permission_env")
             return
         if decision != "deny" and not still_the_same(request["folder"]):
-            self._send_json({"error": "This folder has changed or is gone since the question was asked."}, status=409)
+            self._send_error(
+                "This folder has changed or is gone since the question was asked.", 409, code="permission_folder_changed"
+            )
             return
         try:
             if decision == "always":
@@ -3789,7 +3813,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 add_allowed_root(Path(target) if target else own, Path(request["folder"]))
             answer_request(log_dir, request, decision)
         except (ConfigError, OSError) as e:
-            self._send_json({"error": str(e)}, status=500)
+            self._send_error(e, 500)
             return
         log.info("folder permission %s: %s", decision, request["folder"])
         self._send_json({"ok": True})

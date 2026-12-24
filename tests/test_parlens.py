@@ -5061,6 +5061,231 @@ class TestRoomTurnOrder(RoomSettingsCase):
         self.assertFalse(self.rm._busy[rid2]["agy"])
 
 
+class TestErrorCodes(RoomSettingsCase):
+    """Machine-readable error codes and structured room-note fields for the viewer."""
+
+    def _assert_code(self, fn, code: str, **values) -> BridgeError:
+        with self.assertRaises(BridgeError) as ctx:
+            fn()
+        self.assertEqual((ctx.exception.code, ctx.exception.values), (code, values))
+        return ctx.exception
+
+    def test_bridge_error_code_and_values(self) -> None:
+        from parlens.backends import FolderNotAllowed, QuotaError
+
+        plain = BridgeError("plain")
+        self.assertEqual((str(plain), plain.code, plain.values), ("plain", None, {}))
+        bare = BridgeError()
+        self.assertEqual((str(bare), bare.code, bare.values), ("", None, {}))
+
+        coded = BridgeError("Room not found: 'x'", code="room_not_found")
+        self.assertEqual((str(coded), coded.code, coded.values), ("Room not found: 'x'", "room_not_found", {}))
+
+        with_vals = BridgeError("busy", code="member_busy", agent="codex")
+        self.assertEqual((str(with_vals), with_vals.code, with_vals.values), ("busy", "member_busy", {"agent": "codex"}))
+
+        fna = FolderNotAllowed(self.root, "not allowed")
+        self.assertEqual(
+            (str(fna), fna.path, fna.code, fna.values),
+            ("not allowed", self.root, "folder_not_allowed", {"folder": str(self.root)}),
+        )
+
+        info = {"agent": "agy", "mode": "plan", "denied": False, "command": None, "detail": None}
+        nr = NoReplyError("no reply", info)
+        self.assertEqual((str(nr), nr.info, nr.code, nr.values), ("no reply", info, None, {}))
+
+        for cls in (QuotaError, WatchdogError):
+            err = cls("boom")
+            self.assertEqual((str(err), err.code, err.values), ("boom", None, {}))
+
+    def test_room_and_folder_error_codes(self) -> None:
+        from parlens.room import MAX_MESSAGE_BYTES
+
+        self.runner.backends["codex"] = CodexBackend("codex")
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        rid3 = self.rm.create_room("r3", str(self.root), members=["agy", "claude", "codex"])["room_id"]
+
+        self._assert_code(lambda: self.rm.get_room("missing99"), "room_not_found")
+        self._assert_code(lambda: self.rm.rename_room(rid, "   "), "room_name_empty")
+
+        self.rm._busy[rid] = {"agy": True}
+        self._assert_code(lambda: self.rm.delete_room(rid), "room_busy")
+        self.rm._busy[rid] = {"agy": False}
+
+        self.rm._busy[rid3] = {"codex": True}
+        self._assert_code(lambda: self.rm.set_member(rid3, "codex", False), "member_busy", agent="codex")
+        self.rm._busy[rid3] = {"codex": False}
+
+        self._assert_code(lambda: self.rm.create_room("r", str(self.root), members=["claude"]), "too_few_members")
+        self._assert_code(lambda: self.rm.set_member(rid, "claude", False), "too_few_members")
+
+        self._assert_code(lambda: self.rm.update_agent_settings(rid, "gpt", mode="plan"), "agent_unknown", agent="gpt")
+        self._assert_code(lambda: self.rm.update_agent_settings(rid, "codex", mode="plan"), "agent_not_in_room", agent="codex")
+
+        self._assert_code(lambda: self.rm.update_agent_settings(rid, "agy", model="bad model;"), "model_invalid", model="bad model;")
+        self._assert_code(
+            lambda: self.rm.update_agent_settings(rid, "agy", model="gemini-pro-orchestrator-argon"),
+            "model_blocked", model="gemini-pro-orchestrator-argon",
+        )
+        self._assert_code(
+            lambda: self.rm.update_agent_settings(rid, "agy", model="gemini-nope-high"),
+            "model_unknown", model="gemini-nope-high",
+        )
+        self._assert_code(lambda: self.rm.update_agent_settings(rid, "agy", mode="yolo"), "mode_invalid", mode="yolo")
+        self._assert_code(lambda: self.rm.update_agent_settings(rid, "agy", effort="turbo"), "effort_invalid", effort="turbo")
+        self._assert_code(
+            lambda: self.rm.update_agent_settings(rid, "agy", model="gemini-4-neon-high", effort="medium"),
+            "effort_invalid", effort="medium",
+        )
+
+        self._assert_code(lambda: self.rm.post_user_message(rid, "   "), "message_empty")
+        big = "a" * (MAX_MESSAGE_BYTES + 1)
+        self._assert_code(
+            lambda: self.rm.post_user_message(rid, big, target="none"),
+            "message_too_long", size=MAX_MESSAGE_BYTES + 1, limit=MAX_MESSAGE_BYTES,
+        )
+
+        missing = str(self.root / "no-such-dir")
+        self._assert_code(lambda: self.rm.create_room("r", missing), "folder_missing", folder=missing)
+        not_dir = self.root / "file.txt"
+        not_dir.write_text("x", encoding="utf-8")
+        self._assert_code(lambda: self.rm.create_room("r", str(not_dir)), "folder_missing", folder=str(not_dir))
+
+        other = tempfile.TemporaryDirectory()
+        self.addCleanup(other.cleanup)
+        outside = Path(other.name).resolve()
+        self._assert_code(lambda: self.rm.create_room("r", str(outside)), "folder_not_allowed", folder=str(outside))
+
+        del self.runner.backends["codex"]
+        self._assert_code(lambda: self.rm.set_member(rid, "codex", True), "agent_missing", agent="codex")
+        del self.runner.backends["claude"]
+        self._assert_code(lambda: self.rm.update_agent_settings(rid, "claude", model="opus"), "claude_desktop_model")
+
+        self.rm.index_path.write_text("{broken", encoding="utf-8")
+        with self.assertRaises(BridgeError) as ctx:
+            self.rm.list_rooms()
+        self.assertEqual(ctx.exception.code, "rooms_unreadable")
+        self.assertEqual(ctx.exception.values, {"detail": str(ctx.exception)})
+
+    def test_http_error_codes_and_statuses(self) -> None:
+        srv = start_viewer_in_background(
+            ViewerStore(self.cfg.log_dir), host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rm
+        )
+        assert srv is not None
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+
+        def call(method: str, path: str, body: dict | None = None, url: str = base) -> tuple[int, dict]:
+            data = json.dumps(body).encode() if body is not None else None
+            headers = {"Content-Type": "application/json"} if body is not None else {}
+            req = urllib.request.Request(url + path, data=data, method=method, headers=headers)
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read() or b"{}")
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code, json.loads(e.read() or b"{}")
+
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        status, res = call("POST", f"/api/rooms/{rid}/settings", {"agent": "agy", "mode": "yolo"})
+        self.assertEqual(status, 400)
+        self.assertIn("Invalid mode", res["error"])
+        self.assertEqual((res["code"], res["values"]), ("mode_invalid", {"mode": "yolo"}))
+
+        status, res = call("GET", "/api/rooms/missing99/messages")
+        self.assertEqual(status, 404)
+        self.assertIn("Room not found", res["error"])
+        self.assertEqual((res["code"], res["values"]), ("room_not_found", {}))
+
+        status, res = call("POST", "/api/jobs/unknown-job/cancel", {})
+        self.assertEqual(status, 404)
+        self.assertEqual(res, {
+            "ok": False,
+            "job_id": "unknown-job",
+            "error": "This job is not running any more.",
+            "code": "job_gone",
+            "values": {},
+        })
+
+        status, res = call("POST", "/api/permissions/0000000000000000", {"decision": "deny"})
+        self.assertEqual(status, 404)
+        self.assertEqual((res["code"], res["values"]), ("permission_gone", {}))
+
+        target = self.root / "perm-dir"
+        target.mkdir()
+        self.runner.permissions.request_in_viewer(target, None, base, can_save=False)
+        req_id = call("GET", "/api/permissions")[1]["requests"][0]["id"]
+        status, res = call("POST", f"/api/permissions/{req_id}", {"decision": "always"})
+        self.assertEqual(status, 400)
+        self.assertEqual((res["code"], res["values"]), ("permission_env", {}))
+        target.rmdir()
+        status, res = call("POST", f"/api/permissions/{req_id}", {"decision": "session"})
+        self.assertEqual(status, 409)
+        self.assertEqual((res["code"], res["values"]), ("permission_folder_changed", {}))
+
+        fallback = start_viewer_in_background(
+            ViewerStore(self.cfg.log_dir), host="127.0.0.1", port=0, runner=self.runner, room_mgr=None
+        )
+        assert fallback is not None
+        self.addCleanup(lambda: (fallback.shutdown(), fallback.server_close()))
+        status, res = call("GET", "/api/room-options", url=f"http://127.0.0.1:{fallback.server_address[1]}")
+        self.assertEqual(status, 503)
+        self.assertEqual((res["error"], res["code"], res["values"]), ("Room manager unavailable", "rooms_unavailable", {}))
+
+        self.rm.index_path.write_text("{broken", encoding="utf-8")
+        status, res = call("GET", f"/api/rooms/{rid}/messages")
+        self.assertEqual(status, 500)
+        self.assertEqual((res["code"], res["values"]), ("rooms_unreadable", {"detail": res["error"]}))
+
+    def test_room_notes_have_structured_values(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        self.rm.update_agent_settings(rid, "claude", model="opus", mode="auto")
+        note = self.rm.get_messages(rid)[-1]
+        self.assertEqual((note["status"], note["agent"]), ("SETTINGS", "claude"))
+        self.assertEqual(note["settings"], {"model": "opus", "mode": "auto"})
+        self.assertIn("Claude settings:", note["text"])
+
+        del self.runner.backends["claude"]
+        self.rm.post_user_message(rid, "@claude hi")
+        wait_note = self.rm.get_messages(rid)[-1]
+        self.assertTrue(wait_note["waiting_desktop"])
+        self.assertIn("Waiting for Claude via MCP", wait_note["text"])
+
+        err = BridgeError("full wrapper")
+        err.reason = "quota is used up"
+        with mock.patch.object(self.runner, "start_job", return_value="j1"), \
+                mock.patch.object(self.runner, "wait_job", side_effect=err):
+            self.rm._run_turn(rid, "agy")
+        fail_note = self.rm.get_messages(rid)[-1]
+        self.assertEqual(
+            (fail_note["status"], fail_note["agent"], fail_note["failed"], fail_note["reason"]),
+            ("ERROR", "agy", True, "quota is used up"),
+        )
+        self.assertNotIn("partial_above", fail_note)
+        self.assertEqual(fail_note["text"], "Antigravity error: quota is used up")
+
+        events = [{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "First half"}}]
+        stop = WatchdogError("Watchdog: agy produced no output for 1200s")
+        with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(events, raise_exc=stop)):
+            self.rm._run_turn(rid, "agy")
+        partial_note = self.rm.get_messages(rid)[-1]
+        self.assertEqual(
+            (partial_note["status"], partial_note["agent"], partial_note["failed"],
+             partial_note["reason"], partial_note["partial_above"]),
+            ("ERROR", "agy", True, str(stop), True),
+        )
+        self.assertEqual(partial_note["text"], f"Antigravity error: {stop} (its partial reply is above)")
+
+        info = {"agent": "agy", "mode": "plan", "denied": False, "command": None, "detail": None}
+        with mock.patch.object(self.runner, "start_job", return_value="j2"), \
+                mock.patch.object(self.runner, "wait_job", side_effect=NoReplyError("hdr", info)):
+            self.rm._run_turn(rid, "agy")
+        nr_note = self.rm.get_messages(rid)[-1]
+        self.assertEqual(nr_note["no_reply"], info)
+        self.assertNotIn("failed", nr_note)
+        self.assertNotIn("agent", nr_note)
+
+
 class TestService(unittest.TestCase):
     """The Parlens service owns the rooms; bridges keep a fallback viewer and talk to it over HTTP."""
 

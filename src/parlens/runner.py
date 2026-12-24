@@ -694,9 +694,9 @@ class AgyRunner:
         try:
             path = Path(folder).expanduser().resolve(strict=True)
         except (OSError, RuntimeError) as e:
-            raise BridgeError(f"Folder not found: {folder} ({e})") from None
+            raise BridgeError(f"Folder not found: {folder} ({e})", code="folder_missing", folder=folder) from None
         if not path.is_dir():
-            raise BridgeError(f"Not a directory: {path}")
+            raise BridgeError(f"Not a directory: {path}", code="folder_missing", folder=folder)
         roots = self.config.refresh_allowed_roots()
         if any(path.is_relative_to(root) for root in roots):
             self.permissions.withdraw(path)  # allowed another way while the question was open

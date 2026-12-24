@@ -239,13 +239,16 @@ class RoomManager:
         except FileNotFoundError:
             return {}
         except (OSError, UnicodeDecodeError) as e:
-            raise BridgeError(f"Cannot read {self.index_path}: {e}. Nothing was changed.") from None
+            msg = f"Cannot read {self.index_path}: {e}. Nothing was changed."
+            raise BridgeError(msg, code="rooms_unreadable", detail=msg) from None
         try:
             data = json.loads(raw)
         except json.JSONDecodeError as e:
-            raise BridgeError(f"{self.index_path} is not valid JSON ({e}). Nothing was changed.") from None
+            msg = f"{self.index_path} is not valid JSON ({e}). Nothing was changed."
+            raise BridgeError(msg, code="rooms_unreadable", detail=msg) from None
         if not isinstance(data, dict):
-            raise BridgeError(f"{self.index_path} must be a JSON object. Nothing was changed.")
+            msg = f"{self.index_path} must be a JSON object. Nothing was changed."
+            raise BridgeError(msg, code="rooms_unreadable", detail=msg)
         return data
 
     def _save_index(self, data: dict[str, dict[str, Any]]) -> None:
@@ -276,10 +279,14 @@ class RoomManager:
     def _check_member(self, agent: Any) -> None:
         """Refuse an agent that could not answer in a room."""
         if not isinstance(agent, str) or agent not in ROOM_AGENTS:
-            raise BridgeError(f"Unknown agent: {agent!r}. Allowed: {', '.join(ROOM_AGENTS)}")
+            raise BridgeError(
+                f"Unknown agent: {agent!r}. Allowed: {', '.join(ROOM_AGENTS)}",
+                code="agent_unknown", agent=str(agent),
+            )
         if not self._installed(agent) and agent != "claude":  # Claude can also answer through Claude Desktop
             raise BridgeError(
-                f"{AGENT_NAMES[agent]} CLI not found. Install it, or set {agent}_path in config.json, and restart Parlens."
+                f"{AGENT_NAMES[agent]} CLI not found. Install it, or set {agent}_path in config.json, and restart Parlens.",
+                code="agent_missing", agent=agent,
             )
 
     def list_rooms(self) -> list[dict[str, Any]]:
@@ -412,11 +419,11 @@ class RoomManager:
     def _check_model(self, agent: str, model: str, ids: set[str] | None) -> None:
         """Refuse a model that is malformed (it becomes a command-line argument), blocked or unknown."""
         if not ROOM_AGENTS[agent].backend.model_re.fullmatch(model):
-            raise BridgeError(f"Invalid {AGENT_NAMES[agent]} model: {model!r}")
+            raise BridgeError(f"Invalid {AGENT_NAMES[agent]} model: {model!r}", code="model_invalid", model=model)
         if self.runner.is_model_blocked(model):
-            raise BridgeError(f"Model is blocked by bridge policy: {model}")
+            raise BridgeError(f"Model is blocked by bridge policy: {model}", code="model_blocked", model=model)
         if ids is not None and model not in ids:
-            raise BridgeError(f"Unknown Antigravity model: {model} (see agy models).")
+            raise BridgeError(f"Unknown Antigravity model: {model} (see agy models).", code="model_unknown", model=model)
 
     def update_agent_settings(
         self,
@@ -429,14 +436,19 @@ class RoomManager:
         """Change one agent's model / effort / mode. Applies from that agent's next turn
         (a running turn keeps its settings) and posts a note every agent will see."""
         if agent not in ROOM_AGENTS:
-            raise BridgeError(f"Invalid agent: {agent!r}. Allowed: {', '.join(ROOM_AGENTS)}")
-        if not self._can_run(agent) and (model is not None or effort is not None):
             raise BridgeError(
-                "Claude runs through Claude Desktop (MCP) here; Desktop decides its model." if agent == "claude"
-                else f"{AGENT_NAMES[agent]} CLI not found."
+                f"Invalid agent: {agent!r}. Allowed: {', '.join(ROOM_AGENTS)}",
+                code="agent_unknown", agent=str(agent),
             )
+        if not self._can_run(agent) and (model is not None or effort is not None):
+            if agent == "claude":
+                raise BridgeError(
+                    "Claude runs through Claude Desktop (MCP) here; Desktop decides its model.",
+                    code="claude_desktop_model",
+                )
+            raise BridgeError(f"{AGENT_NAMES[agent]} CLI not found.", code="agent_missing", agent=agent)
         if mode is not None and mode not in ALLOWED_MODES:
-            raise BridgeError(f"Invalid mode: {mode}. Allowed: {', '.join(MODE_ORDER)}")
+            raise BridgeError(f"Invalid mode: {mode}. Allowed: {', '.join(MODE_ORDER)}", code="mode_invalid", mode=mode)
 
         model = model.strip() if isinstance(model, str) else None
         effort = (effort.strip().lower() or None) if isinstance(effort, str) else None
@@ -445,16 +457,16 @@ class RoomManager:
             self._check_model(agent, model, ids)
         levels = ROOM_AGENTS[agent].backend.effort_levels
         if effort and effort not in levels:
-            raise BridgeError(f"Invalid effort: {effort}. Allowed: {', '.join(levels)}")
+            raise BridgeError(f"Invalid effort: {effort}. Allowed: {', '.join(levels)}", code="effort_invalid", effort=effort)
 
         with self._lock:
             index = self._load_index()
             meta = index.get(room_id)
             if not meta:
-                raise BridgeError(f"Room not found: {room_id!r}")
+                raise BridgeError(f"Room not found: {room_id!r}", code="room_not_found")
             agents = self._agents_from_meta(meta)
             if agent not in agents:
-                raise BridgeError(f"{AGENT_NAMES[agent]} is not in this room.")
+                raise BridgeError(f"{AGENT_NAMES[agent]} is not in this room.", code="agent_not_in_room", agent=agent)
             cur = agents[agent]
             new = dict(cur)
             if model:
@@ -471,16 +483,16 @@ class RoomManager:
                 if m and effort and effort != m["level"]:  # an explicit effort wins over the id's level
                     target = f"{m['base']}-{effort}"
                     if ids is not None and target not in ids:
-                        raise BridgeError(f"{m['base']} has no '{effort}' effort level.")
+                        raise BridgeError(f"{m['base']} has no '{effort}' effort level.", code="effort_invalid", effort=effort)
                     new["model"], m = target, EFFORT_SUFFIX_RE.match(target)
                 if m:
                     new["effort"] = m["level"]
             if mode is not None:
                 new["mode"] = mode
+            changed = {k: new.get(k) for k in ("model", "effort", "mode") if cur.get(k) != new.get(k)}
             changes = [
-                f"{k} {cur.get(k) or 'default'} → {new.get(k) or 'default'}"
-                for k in ("model", "effort", "mode")
-                if cur.get(k) != new.get(k)
+                f"{k} {cur.get(k) or 'default'} → {v or 'default'}"
+                for k, v in changed.items()
             ]
             if changes:
                 agents[agent] = new
@@ -492,6 +504,7 @@ class RoomManager:
                 "sender": "system",
                 "status": "SETTINGS",
                 "agent": agent,
+                "settings": changed,
                 "text": f"{AGENT_NAMES[agent]} settings: {', '.join(changes)}. Applies from its next turn.",
             })
             self._start_ready(room_id)  # an agent that now only reads has nobody to wait for
@@ -513,9 +526,9 @@ class RoomManager:
             self._check_member(agent)
         chosen = set(DEFAULT_MEMBERS if members is None else members)
         if len(chosen) < 2:
-            raise BridgeError("A room needs at least two agents.")
+            raise BridgeError("A room needs at least two agents.", code="too_few_members")
         if mode is not None and mode not in ALLOWED_MODES:
-            raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}")
+            raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}", code="mode_invalid", mode=mode)
         if agy_model:
             self._check_model("agy", agy_model, self.runner._available_model_ids())
         if claude_model:
@@ -563,13 +576,13 @@ class RoomManager:
         """Rename a room without posting a message."""
         clean = (name if isinstance(name, str) else "").strip()[:80]
         if not clean:
-            raise BridgeError("Room name cannot be empty.")
+            raise BridgeError("Room name cannot be empty.", code="room_name_empty")
         changed = False
         with self._lock:
             index = self._load_index()
             meta = index.get(room_id)
             if not meta:
-                raise BridgeError(f"Room not found: {room_id!r}")
+                raise BridgeError(f"Room not found: {room_id!r}", code="room_not_found")
             if meta.get("name") != clean:
                 meta["name"] = clean
                 self._save_index(index)
@@ -584,11 +597,12 @@ class RoomManager:
             index = self._load_index()
             meta = index.get(room_id)
             if not meta:
-                raise BridgeError(f"Room not found: {room_id!r}")
+                raise BridgeError(f"Room not found: {room_id!r}", code="room_not_found")
             src = self._room_file(room_id)
             if any(self._busy.get(room_id, {}).values()) or any(self._queued.get(room_id, {}).values()):
                 raise BridgeError(
-                    "An agent is still working or has messages waiting in this room. Wait until it is done, or press Stop."
+                    "An agent is still working or has messages waiting in this room. Wait until it is done, or press Stop.",
+                    code="room_busy",
                 )
             # Write the saved entry and move the messages before touching index.json:
             # a crash in between leaves the messages safely on disk.
@@ -620,7 +634,10 @@ class RoomManager:
         if present:
             self._check_member(agent)
         elif agent not in ROOM_AGENTS:
-            raise BridgeError(f"Unknown agent: {agent!r}. Allowed: {', '.join(ROOM_AGENTS)}")
+            raise BridgeError(
+                f"Unknown agent: {agent!r}. Allowed: {', '.join(ROOM_AGENTS)}",
+                code="agent_unknown", agent=str(agent),
+            )
         if (agent in members) == present:
             return self.get_room(room_id)
         # Outside the lock: it may ask agy for its models.
@@ -636,10 +653,11 @@ class RoomManager:
             else:
                 now.discard(agent)
                 if len(now) < 2:
-                    raise BridgeError("A room needs at least two agents.")
+                    raise BridgeError("A room needs at least two agents.", code="too_few_members")
                 if self._busy.get(room_id, {}).get(agent) or self._queued.get(room_id, {}).get(agent):
                     raise BridgeError(
-                        f"{AGENT_NAMES[agent]} is still working or has messages waiting. Wait until it is done, or press Stop."
+                        f"{AGENT_NAMES[agent]} is still working or has messages waiting. Wait until it is done, or press Stop.",
+                        code="member_busy", agent=agent,
                     )
             meta["members"] = [a for a in ROOM_AGENTS if a in now]
             self._save_index(index)
@@ -657,7 +675,7 @@ class RoomManager:
             index = self._load_index()
             meta = index.get(room_id)
         if not meta:
-            raise BridgeError(f"Room not found: {room_id!r}")
+            raise BridgeError(f"Room not found: {room_id!r}", code="room_not_found")
         meta = dict(meta)
         members = meta["members"] = room_members(meta)
         meta["busy"] = self._busy_snapshot(room_id, members)
@@ -712,9 +730,9 @@ class RoomManager:
         # Refuse to recreate a deleted room's file; if index.json itself is unreadable, still
         # allow recording an error in a room whose file already exists.
         if index is not None and room_id not in index:
-            raise BridgeError(f"Room not found: {room_id!r}")
+            raise BridgeError(f"Room not found: {room_id!r}", code="room_not_found")
         if index is None and not path.is_file():
-            raise BridgeError(f"Room not found: {room_id!r}")
+            raise BridgeError(f"Room not found: {room_id!r}", code="room_not_found")
         rec = dict(msg)
         rec.setdefault("ts", _now_iso())
         rec.setdefault("id", uuid.uuid4().hex[:10])
@@ -855,7 +873,7 @@ class RoomManager:
         with self._lock:
             meta = self._load_index().get(room_id)
             if not meta:
-                raise BridgeError(f"Room not found: {room_id!r}")
+                raise BridgeError(f"Room not found: {room_id!r}", code="room_not_found")
             agents = self._agents_from_meta(meta)
             self._busy.setdefault(room_id, {})[agent] = True
             runs = self._running.setdefault(room_id, {})
@@ -1030,12 +1048,13 @@ class RoomManager:
     @staticmethod
     def _check_message(text: str) -> None:
         if not text or not text.strip():
-            raise BridgeError("Message cannot be empty.")
+            raise BridgeError("Message cannot be empty.", code="message_empty")
         size = len(text.encode("utf-8", "replace"))
         if size > MAX_MESSAGE_BYTES:
             raise BridgeError(
                 f"Message too long: {size:,} bytes, the limit is {MAX_MESSAGE_BYTES:,}. "
-                "Put the long part in a file in the room's folder and mention the file."
+                "Put the long part in a file in the room's folder and mention the file.",
+                code="message_too_long", size=size, limit=MAX_MESSAGE_BYTES,
             )
 
     def post_user_message(
@@ -1073,6 +1092,7 @@ class RoomManager:
             # Claude through Claude Desktop (MCP): it has to be asked there.
             self._append_message(room_id, {
                 "sender": "system",
+                "waiting_desktop": True,
                 "text": (
                     f"Waiting for Claude via MCP (`claude` CLI not installed). "
                     f"Ask Claude Desktop to call `room_read(room_id='{room_id}')` and `room_post(...)`."
@@ -1094,7 +1114,10 @@ class RoomManager:
         self._check_message(text)
         members = self.get_room(room_id)["members"]  # raises for an unknown room
         if trigger_agy and "agy" not in members:
-            raise BridgeError("Antigravity is not in this room; post without trigger_agy.")
+            raise BridgeError(
+                "Antigravity is not in this room; post without trigger_agy.",
+                code="agent_not_in_room", agent="agy",
+            )
         guest: dict[str, Any] = {}
         if sender == "guest":
             who = describe_client(name) or {"name": UNKNOWN_NAME}
@@ -1196,7 +1219,13 @@ class RoomManager:
                     })
                 except Exception as write_err:
                     log.warning("room %s: could not save partial reply for %s: %s", room_id, agent, write_err)
-            text = f"{name} error: {getattr(e, 'reason', None) or e}"
+            reason = str(getattr(e, "reason", None) or e)
+            text = f"{name} error: {reason}"
+            extra: dict[str, Any] = (
+                {"no_reply": no_reply}
+                if no_reply
+                else {"agent": agent, "failed": True, "reason": reason, **({"partial_above": True} if partial else {})}
+            )
             try:
                 self._append_message(room_id, {
                     "sender": "system",
@@ -1204,7 +1233,7 @@ class RoomManager:
                     "elapsed_s": elapsed,
                     "text": no_reply_text(no_reply) if no_reply
                     else text + (" (its partial reply is above)" if partial else ""),
-                    **({"no_reply": no_reply} if no_reply else {}),
+                    **extra,
                 })
             except Exception as write_err:
                 log.warning("room %s: could not write error message for %s: %s", room_id, agent, write_err)
