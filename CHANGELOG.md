@@ -7,6 +7,7 @@
 - Codex can be in a room, next to agy and Claude or instead of one of them: `@codex`. Read-only unless you choose another mode, as everywhere.
 - A room has members, two or all three of agy, Claude and Codex, chosen when it is created; agents can also join and leave later. Rooms you already have keep agy and Claude.
 - `room_codex_model` sets Codex's model in new rooms (empty: Codex's own default).
+- The room screen shows who is in the room, with buttons to add or remove an agent, and a line of settings for each. Codex's models are the ones your account offers. An app that writes into a room through MCP is marked "guest".
 
 ### Changed
 

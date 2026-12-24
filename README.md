@@ -9,7 +9,7 @@
 ## Why Parlens?
 
 - **Zero-dependency Live Web Viewer (`http://127.0.0.1:8765`):** Shadcn-inspired Dark/Light UI with real-time SSE, collapsible & resizable sidebar, EN/TR toggle, per-session KPI cards, folder/error/fallback filters, in-UI job cancellation, filtered Markdown export, and a live `npm` log viewer tab.
-- **3-Way Group Room Mode (You + Claude + Antigravity):** Optional shared room tab, run by the Parlens service (`parlens service start --open`), where Antigravity and Claude reply on the **left** and **your messages** are on the **right** — automatically using `claude` CLI when installed, or seamlessly bridging Claude Desktop via `room_list` / `room_read` / `room_post` MCP tools.
+- **Group Rooms (you + agy, Claude and Codex):** Optional shared room tab, run by the Parlens service (`parlens service start --open`). Choose two or all three agents for a room and change that whenever you like; their replies are on the **left**, **your messages** on the **right**. Each agent runs through its own CLI; without the `claude` CLI, Claude can answer through Claude Desktop (MCP).
 - **No 60-second MCP Timeout Failures:** Long-running tasks use `ask_agy_start` + `ask_agy_result` + `ask_agy_cancel` + `ask_agy_list` so clients with short MCP call timeouts never drop work.
 - **Quota-Aware Model Fallback:** Configure `fallback_models` and `quota_cooldown_s`; when a model hits rate/quota limits, Parlens places it on cooldown and retries automatically with the next candidate.
 - **Purpose-Built Delegation Tools:** Beyond raw `ask_agy`, expose `analyze_files`, `adversarial_review`, and `deep_search` (all read-only `plan` mode by default) plus `agy_conversations` and `agy_stats` for session resumption and usage visibility.

@@ -967,10 +967,31 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .room-feed .card.msg-agy {
     border-color: rgba(56, 189, 248, 0.28);
   }
+  .members { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+  .member {
+    display: inline-flex; align-items: center; gap: 6px; height: 28px; padding: 0 10px; color: var(--text);
+    border: 1px solid var(--border); border-radius: 999px; background: var(--card); font: inherit; font-size: 12px; font-weight: 500;
+  }
+  .member .role-icon { width: 14px; height: 14px; }
+  .member .warn { color: #f59e0b; cursor: help; }
+  .member .leave {
+    border: none; background: transparent; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1;
+    padding: 4px 3px; margin-right: -5px; border-radius: 999px;
+  }
+  .member .leave:hover, .member .leave:focus-visible { color: var(--text); background: var(--muted-bg); }
+  button.member { cursor: pointer; }
+  button.member.join { border-style: dashed; color: var(--muted); }
+  button.member.join:hover { color: var(--text); border-color: var(--border-strong); }
+  button.member.pick { opacity: .6; }
+  button.member.pick[aria-pressed="true"] { opacity: 1; border-color: var(--text); }
+  button.member:disabled { opacity: .4; cursor: not-allowed; }
+  .room-form .field.folder, .room-form .field.agents { grid-column: span 2; }
+  .room-form .field.agents .note { color: var(--muted); font-size: 11.5px; }
   .role-dot.user { background: #a855f7; }
   .room-panel { display: none; flex-direction: column; gap: 14px; height: calc(100vh - 104px); }
   .room-panel.active { display: flex; }
   .room-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .room-bar #roomSelect { flex: 1 1 150px; min-width: 0; max-width: 240px; }
   .room-form {
     display: none; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 10px; align-items: end;
     padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card);
@@ -1131,6 +1152,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .search { width: 150px; }
     .card, .card.msg-caller, .card.msg-agy, .card.msg-bridge { max-width: 100%; min-width: 0; width: 100%; }
     .room-form { grid-template-columns: minmax(0, 1fr); }
+    .room-form .field.folder, .room-form .field.agents { grid-column: auto; }
   }
   @media (max-width: 600px) {
     .topbar { padding: 0 10px; gap: 6px; }
@@ -1142,7 +1164,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .content { padding: 14px 12px 32px; }
     .kpi-grid { gap: 8px; }
     .kpi { padding: 12px; }
-    .room-bar .select, .log-bar .select { min-width: 0 !important; flex: 1 1 100%; }
+    .room-bar #roomSelect, .log-bar .select { min-width: 0 !important; max-width: none; flex: 1 1 100%; }
+    .room-settings .rs-agent { display: flex; width: 100%; flex-wrap: nowrap; }
+    .room-settings .rs-name { flex: 0 0 96px; }
+    .room-settings .select { min-width: 0; flex: 1 1 0; padding: 0 4px; }
     .composer-top { flex-wrap: wrap; }
     .room-settings .rs-hint { margin-left: 0; }
   }
@@ -1245,9 +1270,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
         <div id="roomSection" class="room-panel">
           <div class="room-bar" translate="no">
-            <select id="roomSelect" class="select" style="min-width:240px"></select>
+            <select id="roomSelect" class="select"></select>
             <button id="newRoomToggleBtn" class="btn sm">+ New Room</button>
-            <span id="roomCapBadge" class="badge">Claude: MCP</span>
+            <span id="roomMembers" class="members"></span>
             <div class="spacer"></div>
             <button id="roomStopBtn" class="btn sm destructive" style="display:none">Stop</button>
           </div>
@@ -1257,9 +1282,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
               <label id="roomNameLbl" for="roomNameInput">Room name</label>
               <input id="roomNameInput" class="room-input" placeholder="e.g. PR Review">
             </div>
-            <div class="field">
+            <div class="field folder">
               <label id="roomFolderLbl" for="roomFolderInput">Project folder</label>
               <input id="roomFolderInput" class="room-input" placeholder="C:\path\to\project">
+            </div>
+            <div class="field agents">
+              <label id="roomAgentsLbl">Agents</label>
+              <span class="members" id="roomAgentPicks" role="group" aria-labelledby="roomAgentsLbl"></span>
             </div>
             <button id="createRoomBtn" class="btn primary sm">Create</button>
           </div>
@@ -1269,13 +1298,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
           <div class="composer" translate="no">
             <div id="roomSettings" class="room-settings"></div>
             <div class="composer-top">
-              <div class="seg" id="roomTargetSeg">
-                <button data-target="agy" class="active">@agy</button>
-                <button data-target="claude">@claude</button>
-                <button data-target="both">@all</button>
-                <button data-target="none">Note</button>
-              </div>
-              <span id="roomHint" style="font-size:11.5px;color:var(--muted)">Left: Antigravity &amp; Claude · Right: You</span>
+              <div class="seg" id="roomTargetSeg"></div>
+              <span id="roomHint" style="font-size:11.5px;color:var(--muted)"></span>
             </div>
             <div class="composer-row">
               <textarea id="roomInput" placeholder="Write a message to the room... (Enter to send, Shift+Enter for newline)"></textarea>
@@ -1323,6 +1347,7 @@ const I18N = {
     tabLogs: "npm Logs",
     newRoom: "+ New Room",
     roomName: "Room name",
+    roomNamePh: "e.g. PR Review",
     roomFolder: "Project folder",
     roomModelBlocked: "blocked",
     roomSettingsHint: "Changes apply from the agent's next turn",
@@ -1347,9 +1372,23 @@ const I18N = {
     send: "Send",
     stop: "Stop",
     you: "You",
-    roomEmpty: "Create or select a room to chat with Antigravity & Claude (left) and you (right).",
+    roomEmpty: "Create or select a room to chat with your agents: they are on the left, you are on the right.",
+    roomAgents: "Agents",
+    roomAgentsMin: "Choose at least two.",
+    roomNotInstalled: "not installed",
+    roomJoin: "Add {a} to the room",
+    roomLeave: "Take {a} out of the room. Its conversation is kept for when it comes back.",
+    roomJoined: "{a} joined the room.",
+    roomLeft: "{a} left the room.",
+    roomAbsent: "{a} is not in this room.",
+    roomNoCli: "{a} can't answer here: its command-line program is not installed.",
+    roomClaudeDesktop: "Claude can't answer by itself here, because the `claude` program is not installed. Ask Claude Desktop to read the room.",
+    roomModelDefault: "default",
+    roomNote: "Note",
+    roomGuest: "guest",
+    roomGuestTip: "Not a member of the room: an app that wrote here through MCP.",
     roomServiceDown: "The Parlens room service is not running. Start it with `parlens service start --open` (or Parlens-Service.bat on Windows); rooms open here once it runs. (The live stream keeps working.)",
-    roomHint: "Left: Antigravity & Claude · Right: You",
+    roomHint: "Left: {a} · Right: You",
     roomInputPh: "Write a message... (Enter sends, Shift+Enter newline)",
     searchPh: "Search messages...",
     filter: "Filter",
@@ -1421,6 +1460,7 @@ const I18N = {
     tabLogs: "npm Logları",
     newRoom: "+ Yeni Oda",
     roomName: "Oda adı",
+    roomNamePh: "örn. PR incelemesi",
     roomFolder: "Proje klasörü",
     roomModelBlocked: "engelli",
     roomSettingsHint: "Değişiklik ajanın bir sonraki turundan itibaren geçerli",
@@ -1445,9 +1485,23 @@ const I18N = {
     send: "Gönder",
     stop: "Durdur",
     you: "Sen",
-    roomEmpty: "Solda Antigravity ve Claude, sağda Sen olacak şekilde konuşmak için bir oda oluştur veya seç.",
+    roomEmpty: "Ajanlarınla konuşmak için bir oda oluştur veya seç: solda onlar, sağda sen.",
+    roomAgents: "Ajanlar",
+    roomAgentsMin: "En az iki ajan seç.",
+    roomNotInstalled: "kurulu değil",
+    roomJoin: "{a} odaya eklensin",
+    roomLeave: "{a} odadan çıkarılsın. Sohbeti saklanır, geri gelirse kaldığı yerden devam eder.",
+    roomJoined: "{a} odaya katıldı.",
+    roomLeft: "{a} odadan ayrıldı.",
+    roomAbsent: "{a} bu odada değil.",
+    roomNoCli: "{a} burada cevap veremez: komut satırı programı kurulu değil.",
+    roomClaudeDesktop: "Claude burada kendiliğinden cevap veremez, çünkü `claude` programı kurulu değil. Claude Desktop'tan odayı okumasını iste.",
+    roomModelDefault: "varsayılan",
+    roomNote: "Not",
+    roomGuest: "konuk",
+    roomGuestTip: "Odanın üyesi değil: buraya MCP üzerinden yazan bir uygulama.",
     roomServiceDown: "Parlens oda servisi çalışmıyor. `parlens service start --open` (veya Windows'ta Parlens-Service.bat) ile başlat; servis açılınca odalar burada açılır. (Canlı akış çalışmaya devam eder.)",
-    roomHint: "Sol: Antigravity & Claude · Sağ: Sen",
+    roomHint: "Sol: {a} · Sağ: Sen",
     roomInputPh: "Mesaj yaz... (Enter gönderir, Shift+Enter yeni satır)",
     searchPh: "Mesajlarda ara...",
     filter: "Filtre",
@@ -1541,8 +1595,9 @@ const state = {
   roomCaps: { claude_mode: "mcp", allowed_roots: [] },
   selectedRoom: null,
   roomMessages: [],
-  roomTarget: "agy",
-  roomBusy: { agy: false, claude: false },
+  roomTarget: "",         // an agent, "all" or "none"
+  roomPicks: null,        // agents chosen for a new room
+  roomBusy: {},           // agent -> whether it is working
   roomMeta: null,         // selected room, incl. per-agent settings
   roomOptions: null,      // /api/room-options
   roomOptionsLoading: false,
@@ -1610,7 +1665,9 @@ const els = {
   roomFolderInput: document.getElementById("roomFolderInput"),
   roomSettings: document.getElementById("roomSettings"),
   createRoomBtn: document.getElementById("createRoomBtn"),
-  roomCapBadge: document.getElementById("roomCapBadge"),
+  roomMembers: document.getElementById("roomMembers"),
+  roomAgentsLbl: document.getElementById("roomAgentsLbl"),
+  roomAgentPicks: document.getElementById("roomAgentPicks"),
   roomStopBtn: document.getElementById("roomStopBtn"),
   roomFeed: document.getElementById("roomFeed"),
   roomTargetSeg: document.getElementById("roomTargetSeg"),
@@ -1898,13 +1955,16 @@ function updateLabels() {
   els.tabLogsLbl.textContent = t("tabLogs");
   els.newRoomToggleBtn.textContent = t("newRoom");
   els.roomNameLbl.textContent = t("roomName");
+  els.roomNameInput.placeholder = t("roomNamePh");
   els.roomFolderLbl.textContent = t("roomFolder");
   roomSettingsSig = "";
   renderRoomSettings();
   els.createRoomBtn.textContent = t("create");
   els.roomSendBtn.textContent = t("send");
   els.roomStopBtn.textContent = t("stop");
-  els.roomHint.textContent = t("roomHint");
+  els.roomAgentsLbl.textContent = t("roomAgents");
+  renderRoomMembers();
+  renderRoomPicks();
   els.roomInput.placeholder = t("roomInputPh");
   els.sidebarTitle.textContent = t("conversations");
   els.searchInput.placeholder = t("searchPh");
@@ -2393,6 +2453,97 @@ async function loadRoomOptions(refresh = false) {
   }
 }
 
+// The members of the open room, and what the server says about every agent it knows.
+function roomMembers() { return (state.roomMeta && state.roomMeta.members) || []; }
+function agentName(id) { return (AGENTS[id] || { name: String(id) }).name; }
+function agentMark(id) { return roleMark("agent", (AGENTS[id] || { logo: "other" }).logo); }
+function agentCard(id) { return id === "agy" ? "msg-agy" : `msg-caller from-${id}`; }
+function agentInstalled(id) { return ((state.roomCaps.agents || []).find(a => a.id === id) || {}).installed !== false; }
+function agentWarning(id) {
+  if (agentInstalled(id)) return "";
+  return id === "claude" ? t("roomClaudeDesktop") : ta("roomNoCli", agentName(id));
+}
+
+// Who is in the room (with ways to change that), and the buttons that choose who a message is for.
+let roomMembersSig = "";
+function renderRoomMembers() {
+  const members = roomMembers();
+  const others = (state.roomCaps.agents || []).filter(a => !members.includes(a.id) && (a.installed || a.id === "claude"));
+  if (state.roomTarget !== "all" && state.roomTarget !== "none" && !members.includes(state.roomTarget)) {
+    state.roomTarget = members[0] || "";
+  }
+  const sig = JSON.stringify([state.lang, state.selectedRoom, members, state.roomCaps.agents, state.roomTarget]);
+  if (sig === roomMembersSig) return;
+  roomMembersSig = sig;
+  if (!members.length) {
+    els.roomMembers.innerHTML = "";
+    els.roomTargetSeg.innerHTML = "";
+    els.roomHint.textContent = "";
+    return;
+  }
+  els.roomMembers.innerHTML = members.map(id => {
+    const warning = agentWarning(id);
+    return `<span class="member">${agentMark(id)}${escHtml(agentName(id))}` +
+      (warning ? `<span class="warn" role="img" title="${escHtml(warning)}" aria-label="${escHtml(warning)}">⚠</span>` : "") +
+      (members.length > 2 ? `<button class="leave" data-agent="${escHtml(id)}" title="${escHtml(ta("roomLeave", agentName(id)))}" aria-label="${escHtml(ta("roomLeave", agentName(id)))}">×</button>` : "") +
+      `</span>`;
+  }).join("") + others.map(a =>
+    `<button class="member join" data-agent="${escHtml(a.id)}" title="${escHtml(ta("roomJoin", agentName(a.id)))}">+ ${escHtml(agentName(a.id))}</button>`
+  ).join("");
+  els.roomMembers.querySelectorAll("button").forEach(b => {
+    b.onclick = () => changeRoomMember(b.dataset.agent, b.classList.contains("join"));
+  });
+  const targets = [...members.map(id => [id, `@${id}`]), ["all", "@all"], ["none", t("roomNote")]];
+  els.roomTargetSeg.innerHTML = targets.map(([id, label]) =>
+    `<button data-target="${escHtml(id)}" aria-pressed="${id === state.roomTarget}" class="${id === state.roomTarget ? "active" : ""}">${escHtml(label)}</button>`
+  ).join("");
+  els.roomTargetSeg.querySelectorAll("button").forEach(b => {
+    b.onclick = () => { state.roomTarget = b.dataset.target; renderRoomMembers(); };
+  });
+  els.roomHint.textContent = ta("roomHint", members.map(agentName).join(", "));
+}
+
+async function changeRoomMember(agent, member) {
+  const room = state.selectedRoom;
+  if (!room) return;
+  try {
+    const r = await fetch(`/api/rooms/${encodeURIComponent(room)}/members`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ agent, member }),
+    });
+    const data = await r.json();
+    if (!r.ok) alert(data.error || `HTTP ${r.status}`);
+  } catch (_) {}
+  await loadRoomMessages();
+  renderRoomFeed(true);
+}
+
+// The agents for a new room: the installed ones of the usual two, unless the user chooses others.
+function renderRoomPicks() {
+  const agents = state.roomCaps.agents || [];
+  if (!state.roomPicks && agents.length) {
+    const usable = agents.filter(a => a.installed).map(a => a.id);
+    const usual = usable.filter(id => id === "agy" || id === "claude");
+    state.roomPicks = new Set(usual.length >= 2 ? usual : usable.slice(0, 2));
+  }
+  const picks = state.roomPicks || new Set();
+  els.roomAgentPicks.innerHTML = agents.map(a => {
+    const can = a.installed || a.id === "claude";
+    const note = a.installed ? "" : ` (${t("roomNotInstalled")})`;
+    return `<button type="button" class="member pick" data-agent="${escHtml(a.id)}" aria-pressed="${picks.has(a.id)}"` +
+      `${can ? "" : " disabled"} title="${escHtml(agentWarning(a.id))}">${agentMark(a.id)}${escHtml(agentName(a.id) + note)}</button>`;
+  }).join("") + (picks.size < 2 ? `<span class="note">${escHtml(t("roomAgentsMin"))}</span>` : "");
+  els.createRoomBtn.disabled = picks.size < 2;
+  els.roomAgentPicks.querySelectorAll("button").forEach(b => {
+    b.onclick = () => {
+      if (!picks.delete(b.dataset.agent)) picks.add(b.dataset.agent);
+      renderRoomPicks();
+      els.roomAgentPicks.querySelector(`[data-agent="${b.dataset.agent}"]`).focus();
+    };
+  });
+}
+
 let roomSettingsSig = "";
 function renderRoomSettings() {
   const box = els.roomSettings;
@@ -2413,38 +2564,44 @@ function renderRoomSettings() {
   const modeLabels = t("roomModeLabels");
   const modeItems = (opts.modes || []).map(m => ({ value: m, label: (modeLabels && modeLabels[m]) || m }));
 
-  // Antigravity
-  const agy = meta.agents.agy || {};
-  const fams = (opts.agy && opts.agy.families) || [];
-  const base = agyBase(agy.model);
-  const fam = fams.find(f => f.base === base);
-  const famItems = fams.map(f => ({
-    value: f.base, label: f.blocked ? `${f.label} (${t("roomModelBlocked")})` : f.label, disabled: f.blocked,
-  }));
-  const levels = fam ? fam.levels : [];
-  const levelItems = levels.map(l => ({ value: l, label: l }));
-  const agyLevel = levels.length ? (agy.effort || pickLevel(levels, null)) : "";
+  const agySelects = (cur) => {
+    const fams = (opts.agy && opts.agy.families) || [];
+    const base = agyBase(cur.model);
+    const fam = fams.find(f => f.base === base);
+    const levels = fam ? fam.levels : [];
+    const level = levels.length ? (cur.effort || pickLevel(levels, null)) : "";
+    return {
+      model: optionTags(fams.map(f => ({
+        value: f.base, label: f.blocked ? `${f.label} (${t("roomModelBlocked")})` : f.label, disabled: f.blocked,
+      })), base),
+      effort: levels.length ? optionTags(levels.map(l => ({ value: l, label: l })), level) : `<option>—</option>`,
+      noModel: !(opts.agy && opts.agy.available), noEffort: !levels.length, noMode: false,
+    };
+  };
+  const otherSelects = (id, cur) => {
+    const o = opts[id] || {};
+    const models = (o.models || []).map(m => ({ value: m, label: m }));
+    // Claude always has a model here; another agent may run its own default one.
+    if (id !== "claude") models.unshift({ value: "", label: t("roomModelDefault") });
+    return {
+      model: optionTags(models, cur.model || ""),
+      effort: optionTags((o.efforts || []).map(e => ({ value: e, label: e })), cur.effort || ""),
+      noModel: !o.available, noEffort: !o.available, noMode: !o.available,
+    };
+  };
+  const rows = roomMembers().map(id => {
+    const cur = meta.agents[id] || {};
+    const sel = id === "agy" ? agySelects(cur) : otherSelects(id, cur);
+    const tip = sel.noModel ? ` title="${escHtml(id === "claude" ? t("roomSettingsDesktop") : agentWarning(id))}"` : "";
+    const box = (field, items, off) => `<select class="select" data-agent="${escHtml(id)}" data-field="${field}"` +
+      ` aria-label="${escHtml(agentName(id))}: ${field}"${off ? ` disabled${tip}` : ""}>${items}</select>`;
+    return `<span class="rs-agent">
+      <span class="rs-name">${agentMark(id)}${escHtml(agentName(id))}</span>
+      ${box("model", sel.model, sel.noModel)}${box("effort", sel.effort, sel.noEffort)}${box("mode", optionTags(modeItems, cur.mode), sel.noMode)}
+    </span>`;
+  });
 
-  // Claude
-  const cl = meta.agents.claude || {};
-  const clOn = !!(opts.claude && opts.claude.available);
-  const clModels = ((opts.claude && opts.claude.models) || []).map(m => ({ value: m, label: m }));
-  const clEfforts = ((opts.claude && opts.claude.efforts) || []).map(e => ({ value: e, label: e }));
-  const clDis = clOn ? "" : ` disabled title="${escHtml(t("roomSettingsDesktop"))}"`;
-
-  box.innerHTML = `
-    <span class="rs-agent">
-      <span class="rs-name">${roleMark("antigravity")}Antigravity</span>
-      <select class="select" data-agent="agy" data-field="model"${opts.agy && opts.agy.available ? "" : " disabled"}>${optionTags(famItems, base)}</select>
-      <select class="select" data-agent="agy" data-field="effort"${levels.length ? "" : " disabled"}>${levels.length ? optionTags(levelItems, agyLevel) : `<option>—</option>`}</select>
-      <select class="select" data-agent="agy" data-field="mode">${optionTags(modeItems, agy.mode)}</select>
-    </span>
-    <span class="rs-agent">
-      <span class="rs-name">${roleMark("caller", "claude")}Claude</span>
-      <select class="select" data-agent="claude" data-field="model"${clDis}>${optionTags(clModels, cl.model)}</select>
-      <select class="select" data-agent="claude" data-field="effort"${clDis}>${optionTags(clEfforts, cl.effort || "")}</select>
-      <select class="select" data-agent="claude" data-field="mode"${clDis}>${optionTags(modeItems, cl.mode)}</select>
-    </span>
+  box.innerHTML = `${rows.join("")}
     <button class="btn sm ghost" id="roomOptsRefresh" title="${escHtml(t("roomRefreshModels"))}" style="height:26px;padding:0 7px">↻</button>
     <span class="rs-hint">${escHtml(t("roomSettingsHint"))}</span>`;
   box.querySelectorAll("select[data-agent]").forEach(sel => { sel.onchange = () => onRoomSettingChange(sel); });
@@ -2490,7 +2647,7 @@ function setRoomsAvailable(on) {
   const composer = document.querySelector("#roomSection .composer");
   if (composer) composer.style.display = on ? "" : "none";
   els.newRoomToggleBtn.disabled = !on;
-  els.roomCapBadge.style.display = on ? "" : "none";
+  els.roomMembers.style.display = on ? "" : "none";
   if (!on) els.newRoomForm.classList.remove("open");
 }
 
@@ -2503,7 +2660,7 @@ async function loadRooms() {
     state.roomCaps = data.capabilities || state.roomCaps;
     state.rooms = data.rooms || [];
     setRoomsAvailable(data.rooms_available !== false);
-    els.roomCapBadge.textContent = state.roomCaps.claude_mode === "cli" ? "Claude: CLI" : "Claude: MCP";
+    renderRoomPicks();
     if (!els.roomFolderInput.value && state.roomCaps.allowed_roots?.length) {
       els.roomFolderInput.value = state.roomCaps.allowed_roots[0];
     }
@@ -2512,6 +2669,7 @@ async function loadRooms() {
       state.selectedRoom = null;
       state.roomMessages = [];
       state.roomMeta = null;
+      renderRoomMembers();
       renderRoomSettings();
       renderRoomFeed();
       return;
@@ -2542,8 +2700,9 @@ async function loadRoomMessages() {
     const last = have.length ? have[have.length - 1]._seq : 0;  // a parallel poll may have been faster
     if (since > last) return;
     state.roomMessages = have.concat((data.messages || []).filter(m => m._seq > last));
-    state.roomBusy = (data.room && data.room.busy) || { agy: false, claude: false };
+    state.roomBusy = (data.room && data.room.busy) || {};
     state.roomMeta = data.room || null;
+    renderRoomMembers();
     renderRoomSettings();
     renderRoomFeed();
     updateRoomLive();
@@ -2555,7 +2714,7 @@ function roomFeedSignature() {
   const last = state.roomMessages[state.roomMessages.length - 1];
   return [
     state.selectedRoom, state.lang, state.roomMessages.length, state.roomsAvailable ? 1 : 0,
-    last ? last._seq : 0, state.roomBusy.agy ? 1 : 0, state.roomBusy.claude ? 1 : 0,
+    last ? last._seq : 0, JSON.stringify(state.roomBusy),
     JSON.stringify((state.roomMeta && state.roomMeta.queued) || {}),
   ].join("|");
 }
@@ -2574,8 +2733,17 @@ function renderRoomFeed(forceScroll = false) {
   else feed.scrollTop = prevScrollTop;
 }
 
+// A note of the room itself, in the viewer's language where it has one for it.
+function roomNoteText(m) {
+  if (m.no_reply) return noReplyText(m.no_reply);
+  if (m.agent && typeof m.member === "boolean") return ta(m.member ? "roomJoined" : "roomLeft", agentName(m.agent));
+  if (m.agent && m.absent) return ta("roomAbsent", agentName(m.agent));
+  return m.text;
+}
+
 function renderRoomFeedDom() {
-  const anyBusy = !!(state.roomBusy.agy || state.roomBusy.claude);
+  const working = Object.keys(state.roomBusy).filter(id => state.roomBusy[id]);
+  const anyBusy = working.length > 0;
   els.roomStopBtn.style.display = anyBusy ? "inline-flex" : "none";
   if (!state.selectedRoom || (!state.roomMessages.length && !anyBusy)) {
     const msg = state.roomsAvailable === false ? t("roomServiceDown") : t("roomEmpty");
@@ -2588,19 +2756,22 @@ function renderRoomFeedDom() {
     if (sender === "system") {
       parts.push(`
         <article class="card msg-bridge">
-          <div class="card-body" style="padding:8px 12px;font-size:12px;color:var(--muted)">${renderMarkdown(m.no_reply ? noReplyText(m.no_reply) : m.text)}</div>
+          <div class="card-body" style="padding:8px 12px;font-size:12px;color:var(--muted)">${renderMarkdown(roomNoteText(m))}</div>
         </article>
       `);
       continue;
     }
     const guest = sender === "guest";  // an MCP client other than Claude, e.g. Codex
-    const alignCls = sender === "user" ? "msg-user" : (sender === "claude" ? "msg-caller from-claude" : (guest ? `msg-caller from-${callerKind({ caller: m })}` : "msg-agy"));
-    const dotCls = sender === "user" ? "user" : (sender === "claude" || guest ? "caller" : "antigravity");
-    const label = sender === "user" ? t("you") : (sender === "claude" ? "Claude" : (guest ? escHtml(callerName({ caller: m })) : "Antigravity"));
+    const agent = sender === "antigravity" ? "agy" : sender;  // unless it is the user or a guest
+    const kind = guest ? callerKind({ caller: m }) : "";
+    const alignCls = sender === "user" ? "msg-user" : (guest ? `msg-caller from-${kind}` : agentCard(agent));
+    const mark = sender === "user" ? roleMark("user") : (guest ? roleMark("caller", kind) : agentMark(agent));
+    const label = sender === "user" ? t("you") : escHtml(guest ? callerName({ caller: m }) : agentName(agent));
     const badges = [];
+    if (guest) badges.push(`<span class="badge" title="${escHtml(t("roomGuestTip"))}">${escHtml(t("roomGuest"))}</span>`);
     if (sender === "user" && state.roomMeta && state.roomMeta.queued) {
       const q = state.roomMeta.queued;
-      const who = [["agy", "Antigravity"], ["claude", "Claude"]].filter(([a]) => (q[a] || []).includes(m.id)).map(([, n]) => n);
+      const who = Object.keys(q).filter(a => (q[a] || []).includes(m.id)).map(agentName);
       if (who.length) badges.push(`<span class="badge" title="${escHtml(t("roomQueuedTip"))}" style="border-color:rgba(245,158,11,.45);color:#f59e0b">⏳ ${escHtml(t("roomQueued"))} ${escHtml(who.join(", "))}</span>`);
     }
     if (m.model) badges.push(`<span class="badge">${escHtml(m.model)}</span>`);
@@ -2609,7 +2780,7 @@ function renderRoomFeedDom() {
     parts.push(`
       <article class="card ${alignCls}">
         <div class="card-head" translate="no">
-          <span class="role">${roleMark(dotCls, guest ? callerKind({ caller: m }) : "claude")}${label}</span>
+          <span class="role">${mark}${label}</span>
           ${badges.join("")}
           <span class="card-actions">
             <button class="btn sm ghost" style="height:24px;padding:0 7px" data-act="copy-room" data-seq="${escHtml(m._seq)}">${t("copy")}</button>
@@ -2622,11 +2793,8 @@ function renderRoomFeedDom() {
   }
   const liveLine = (agent) =>
     `<div class="card-body room-live" translate="no" data-agent="${agent}" style="padding:6px 12px;font-size:12px;color:var(--muted)"></div>`;
-  if (state.roomBusy.agy) {
-    parts.push(`<article class="card pending msg-agy"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${ta("working", "Antigravity")}</span></div>${liveLine("agy")}</article>`);
-  }
-  if (state.roomBusy.claude) {
-    parts.push(`<article class="card pending msg-caller from-claude"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${ta("working", "Claude")}</span></div>${liveLine("claude")}</article>`);
+  for (const id of working) {
+    parts.push(`<article class="card pending ${agentCard(id)}"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${escHtml(ta("working", agentName(id)))}</span></div>${liveLine(id)}</article>`);
   }
   patchList(els.roomFeed, parts);
   updateRoomLive();
@@ -2771,6 +2939,7 @@ els.createRoomBtn.onclick = async () => {
     body: JSON.stringify({
       name: els.roomNameInput.value.trim(),
       folder,
+      members: [...(state.roomPicks || [])],
     }),
   });
   const data = await r.json();
@@ -2781,13 +2950,6 @@ els.createRoomBtn.onclick = async () => {
   await loadRooms();
 };
 
-els.roomTargetSeg.querySelectorAll("button").forEach(btn => {
-  btn.onclick = () => {
-    state.roomTarget = btn.dataset.target;
-    els.roomTargetSeg.querySelectorAll("button").forEach(b => b.classList.toggle("active", b === btn));
-  };
-});
-
 async function sendRoomMessage() {
   const text = els.roomInput.value.trim();
   if (!text || !state.selectedRoom) return;
@@ -2797,7 +2959,7 @@ async function sendRoomMessage() {
     const r = await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, target: state.roomTarget }),
+      body: JSON.stringify({ text, target: state.roomTarget || "none" }),
     });
     if (!r.ok) error = (await r.json().catch(() => ({}))).error || `HTTP ${r.status}`;
   } catch (_) { error = t("reconnecting"); }

@@ -3698,6 +3698,26 @@ class TestRoomMembers(RoomSettingsCase):
         for bad in ({"agent": "gpt", "member": True}, {"agent": "agy"}, {"agent": "claude", "member": False}):
             self.assertEqual(post(path, bad)[0], 400, bad)
 
+    def test_codex_can_go_back_to_its_default_model(self) -> None:
+        rid = self._room("claude", "codex")
+        self.rm.update_agent_settings(rid, "codex", model="gpt-6-luna", effort="high")
+        res = self.rm.update_agent_settings(rid, "codex", model="")
+        self.assertEqual((res["settings"]["model"], res["settings"]["effort"], res["changed"]), (None, "high", True))
+        self.assertIn("gpt-6-luna → default", self.rm.get_messages(rid)[-1]["text"])
+        self.assertFalse(self.rm.update_agent_settings(rid, "claude", model="")["changed"])
+
+    def test_the_page_knows_every_room_agent(self) -> None:
+        from parlens.room import ROOM_AGENTS
+        from parlens.viewer import HTML_PAGE
+
+        table = re.search(r"const AGENTS = \{.*?\};", HTML_PAGE, re.S).group(0)
+        for agent in ROOM_AGENTS:
+            self.assertRegex(table, rf"\b{agent}: ")
+            self.assertTrue(agent == "agy" or f".from-{agent} " in HTML_PAGE, agent)
+        # The room screen is drawn from the members, not from names written into it.
+        for fixed in ("roomBusy.agy", "roomBusy.claude", 'data-target="claude"', "agents.claude", "Claude: CLI"):
+            self.assertNotIn(fixed, HTML_PAGE)
+
     def test_labels_name_every_agent(self) -> None:
         from parlens.room import speaker_label
 

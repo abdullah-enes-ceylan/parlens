@@ -94,7 +94,7 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 
 - `room.py` artık odanın üye listesine göre çalışıyor (6-0, 6a, 6b). Bir ajanın odalara girmesi için `ROOM_AGENTS` tablosuna bir satır yeter: programı, mesajlardaki adı, `@` kısaltması ve sohbet alanları.
 - Eski odalarda üye listesi yok; agy + Claude sayılıyorlar. Ayarı olmayan üye varsayılanı alıyor, diğerlerininki değişmiyor.
-- Viewer'da ayar çubuğu, `@` düğmeleri, meşgul durumu ve canlı satır hâlâ iki ajan için yazılı (6d).
+- Oda ekranı da üye listesinden çiziliyor (6d). Yeni ajan için viewer'da `AGENTS` tablosuna bir satır, bir renk ve bir logo gerekir.
 - MCP istemcisi olarak bağlanan Codex odaya "konuk" olarak yazar (`CODEX (MCP client)`); odanın kendi Codex'i ayrı bir üyedir (`CODEX`).
 - Codex'in model listesi `codex debug models` komutundan gelir (kota harcamaz); komut değişirse liste boş kalır, Codex kendi varsayılanıyla çalışır.
 
@@ -106,7 +106,7 @@ Alt adımlar (her biri ayrı dal):
 | 6a | Odadaki Claude çalıştırmasını ortak yola (`Backend`) taşı: tek `_run_turn`, agy'nin ve Claude'un turu aynı kod. _Bitti (24 Aralık)_ | Çok az |
 | 6b | Kalan "iki ajan" varsayımlarını "odanın üyeleri"ne çevir (sunucu tarafı). _Bitti (24 Aralık)_ | Hayır |
 | 6c | Codex'i ekle: `@codex`, ayarlar, oda kurarken üye seçimi, sonradan ekleme ve çıkarma (sunucu tarafı, HTTP API). _Bitti (24 Aralık)_ | Evet |
-| 6d | Viewer: üye seçimi, ayar çubuğu, düğme, renk, canlı satır | Evet |
+| 6d | Viewer: üye seçimi, üyelerin gösterimi ("Claude: CLI" yazısının yerine), ayar çubuğu, düğme, renk, canlı satır. _Bitti (24 Aralık)_ | Evet |
 
 Kararlar (24 Aralık; sıra konusunda Neon high görüş verdi, sohbet `ed42e8c3`):
 

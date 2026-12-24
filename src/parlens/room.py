@@ -443,6 +443,8 @@ class RoomManager:
             new = dict(cur)
             if model:
                 new["model"] = model
+            elif model == "" and agent not in ("agy", "claude"):
+                new["model"] = None  # back to the CLI's own default
             if effort is not None:
                 new["effort"] = effort
             elif model and agent == "agy":
@@ -938,7 +940,9 @@ class RoomManager:
         self._start_ready(room_id)
         for agent in ROOM_AGENTS:
             if agent in named - targets:
-                self._append_message(room_id, {"sender": "system", "text": f"{AGENT_NAMES[agent]} is not in this room."})
+                self._append_message(room_id, {
+                    "sender": "system", "agent": agent, "absent": True, "text": f"{AGENT_NAMES[agent]} is not in this room.",
+                })
         if "claude" in targets and not self._can_run("claude"):
             # Claude through Claude Desktop (MCP): it has to be asked there.
             self._append_message(room_id, {
