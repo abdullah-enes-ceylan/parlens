@@ -214,6 +214,7 @@ class AgyStream:
         self.step_types: set[str] = set()
         self.last_error: str | None = None  # error text of the most recent failed step
         self._text: list[str] = []
+        self._usage: dict[Any, dict[str, Any]] = {}  # step -> its token counts
 
     def feed(self, raw: str) -> tuple[str | None, bool]:
         """Consume one line; return (label for the live view or None, whether a step finished)."""
@@ -236,6 +237,8 @@ class AgyStream:
         if kind == "step_update" and isinstance(obj.get("step_update"), dict):
             step = obj["step_update"]
             self.step_types.add(str(step.get("step_type") or ""))
+            if isinstance(step.get("usage"), dict):
+                self._usage[step.get("step_index")] = step["usage"]
             if isinstance(step.get("error"), str) and step["error"].strip():
                 self.last_error = step["error"].strip()
             elif str(step.get("state") or "").upper() in ("ERROR", "FAILED"):
@@ -249,6 +252,14 @@ class AgyStream:
         if kind == "init":
             return "agy started", False
         return None, False
+
+    def tokens(self, key: str) -> int | None:
+        """A token count of this turn. The result has the sum of all turns of the conversation,
+        so it is only used for an agy that doesn't give the counts per step."""
+        if self._usage:
+            return sum(int(u.get(key) or 0) for u in self._usage.values())
+        usage = (self.result or {}).get("usage")
+        return usage.get(key) if isinstance(usage, dict) else None
 
     @property
     def partial_text(self) -> str:

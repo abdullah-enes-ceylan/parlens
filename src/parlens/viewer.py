@@ -1006,6 +1006,16 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .room-panel.active { display: flex; }
   .room-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
   .room-bar #roomSelect { flex: 1 1 150px; min-width: 0; max-width: 240px; }
+  .room-folder { flex-basis: 100%; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
+  .room-folder:empty { display: none; }
+  .ask {
+    width: min(420px, calc(100vw - 32px)); padding: 18px; border: 1px solid var(--border-strong); border-radius: var(--radius-xl);
+    background: var(--card); color: var(--text); box-shadow: 0 16px 48px rgba(0, 0, 0, .35);
+  }
+  .ask::backdrop { background: rgba(0, 0, 0, .5); }
+  .ask p { margin: 0 0 14px; font-size: 13.5px; line-height: 1.5; overflow-wrap: anywhere; }
+  .ask .room-input { margin-bottom: 14px; }
+  .ask-buttons { display: flex; justify-content: flex-end; gap: 8px; }
   .room-form {
     display: none; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 10px; align-items: end;
     padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card);
@@ -1285,10 +1295,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <div id="roomSection" class="room-panel">
           <div class="room-bar" translate="no">
             <select id="roomSelect" class="select"></select>
+            <button id="roomRenameBtn" class="btn sm ghost" style="display:none">Rename</button>
+            <button id="roomDeleteBtn" class="btn sm ghost" style="display:none">Delete</button>
             <button id="newRoomToggleBtn" class="btn sm">+ New Room</button>
             <span id="roomMembers" class="members"></span>
             <div class="spacer"></div>
             <button id="roomStopBtn" class="btn sm destructive" style="display:none">Stop</button>
+            <div id="roomFolder" class="room-folder"></div>
           </div>
 
           <div id="newRoomForm" class="room-form">
@@ -1335,6 +1348,17 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </main>
 </div>
+
+<dialog id="askDialog" class="ask" translate="no" aria-labelledby="askText">
+  <form method="dialog">
+    <p id="askText"></p>
+    <input id="askInput" class="room-input" aria-labelledby="askText" maxlength="80">
+    <div class="ask-buttons">
+      <button id="askCancel" class="btn sm ghost" value="" formnovalidate></button>
+      <button id="askOk" class="btn sm primary" value="ok"></button>
+    </div>
+  </form>
+</dialog>
 
 <script nonce="__PARLENS_NONCE__">
 // Write requests carry the token the server embedded in this page (X-Parlens-Token);
@@ -1399,6 +1423,15 @@ const I18N = {
     roomClaudeDesktop: "Claude can't answer by itself here, because the `claude` program is not installed. Ask Claude Desktop to read the room.",
     roomModelDefault: "default",
     roomNote: "Note",
+    roomTyped: "Goes to the names in your message: {a}",
+    roomTypedNote: "\"Note\" is selected: nobody gets this message.",
+    roomReady: "The room is ready. Write the first message below.",
+    roomRename: "Rename",
+    roomRenameAsk: "New name of the room:",
+    roomDelete: "Delete",
+    roomDeleteAsk: "Delete the room \"{a}\"? Its messages are moved to the folder rooms/deleted next to the logs.",
+    ok: "OK",
+    cancel: "Cancel",
     roomGuest: "guest",
     roomGuestTip: "Not a member of the room: an app that wrote here through MCP.",
     roomServiceDown: "The Parlens room service is not running. Start it with `parlens service start --open` (or Parlens-Service.bat on Windows); rooms open here once it runs. (The live stream keeps working.)",
@@ -1512,6 +1545,15 @@ const I18N = {
     roomClaudeDesktop: "Claude burada kendiliğinden cevap veremez, çünkü `claude` programı kurulu değil. Claude Desktop'tan odayı okumasını iste.",
     roomModelDefault: "varsayılan",
     roomNote: "Not",
+    roomTyped: "Mesajda yazdığın adlara gider: {a}",
+    roomTypedNote: "\"Not\" seçili: bu mesaj kimseye gitmez.",
+    roomReady: "Oda hazır. İlk mesajı aşağıya yaz.",
+    roomRename: "Yeniden adlandır",
+    roomRenameAsk: "Odanın yeni adı:",
+    roomDelete: "Sil",
+    roomDeleteAsk: "\"{a}\" odası silinsin mi? Mesajları, kayıtların yanındaki rooms/deleted klasörüne taşınır.",
+    ok: "Tamam",
+    cancel: "Vazgeç",
     roomGuest: "konuk",
     roomGuestTip: "Odanın üyesi değil: buraya MCP üzerinden yazan bir uygulama.",
     roomServiceDown: "Parlens oda servisi çalışmıyor. `parlens service start --open` (veya Windows'ta Parlens-Service.bat) ile başlat; servis açılınca odalar burada açılır. (Canlı akış çalışmaya devam eder.)",
@@ -1672,6 +1714,14 @@ const els = {
   permissionBar: document.getElementById("permissionBar"),
   roomSelect: document.getElementById("roomSelect"),
   newRoomToggleBtn: document.getElementById("newRoomToggleBtn"),
+  roomRenameBtn: document.getElementById("roomRenameBtn"),
+  roomDeleteBtn: document.getElementById("roomDeleteBtn"),
+  roomFolder: document.getElementById("roomFolder"),
+  askDialog: document.getElementById("askDialog"),
+  askText: document.getElementById("askText"),
+  askInput: document.getElementById("askInput"),
+  askCancel: document.getElementById("askCancel"),
+  askOk: document.getElementById("askOk"),
   newRoomForm: document.getElementById("newRoomForm"),
   roomNameLbl: document.getElementById("roomNameLbl"),
   roomFolderLbl: document.getElementById("roomFolderLbl"),
@@ -1842,6 +1892,29 @@ function patchList(box, parts) {
   return true;
 }
 
+// A question or message in the page. `value` given: asks for a text and returns it. Otherwise
+// true for OK; with `notice` there is nothing to cancel. null: cancelled.
+function ask(text, { value, ok, notice } = {}) {
+  const dlg = els.askDialog;
+  els.askText.textContent = text;
+  els.askInput.style.display = value === undefined ? "none" : "";
+  els.askInput.disabled = value === undefined;
+  els.askInput.value = value || "";
+  els.askCancel.style.display = notice ? "none" : "";
+  els.askCancel.textContent = t("cancel");
+  els.askOk.textContent = ok || t("ok");
+  dlg.returnValue = "";
+  if (!dlg.open) dlg.showModal();
+  if (value !== undefined) els.askInput.select(); else els.askOk.focus();
+  return new Promise(resolve => {
+    dlg.onclose = () => resolve(dlg.returnValue !== "ok" ? null : value === undefined ? true : els.askInput.value);
+  });
+}
+els.askInput.addEventListener("keydown", (e) => {
+  if (e.key === "Enter") { e.preventDefault(); els.askDialog.close("ok"); }  // the first button is Cancel
+});
+const notify = (text) => ask(text, { notice: true });
+
 function hasSelectionIn(box) {
   const s = window.getSelection();
   return Boolean(s && !s.isCollapsed && box.contains(s.anchorNode));
@@ -1924,7 +1997,7 @@ function agentOf(ev) {
   const id = ev.agent || "agy";
   return AGENTS[id] || { name: String(id), logo: "other" };
 }
-function ta(key, name) { return t(key).replace("{a}", name); }  // text with an agent's name
+function ta(key, name) { return t(key).replace("{a}", () => name); }  // text with an agent's name
 
 function callerTip(ev) {
   const c = ev.caller;
@@ -1968,6 +2041,8 @@ function updateLabels() {
   els.tabRoomLbl.textContent = t("tabRoom");
   els.tabLogsLbl.textContent = t("tabLogs");
   els.newRoomToggleBtn.textContent = t("newRoom");
+  els.roomRenameBtn.textContent = t("roomRename");
+  els.roomDeleteBtn.textContent = t("roomDelete");
   els.roomNameLbl.textContent = t("roomName");
   els.roomNameInput.placeholder = t("roomNamePh");
   els.roomFolderLbl.textContent = t("roomFolder");
@@ -2486,7 +2561,10 @@ function renderRoomMembers() {
   if (state.roomTarget !== "all" && state.roomTarget !== "none" && !members.includes(state.roomTarget)) {
     state.roomTarget = members[0] || "";
   }
-  const sig = JSON.stringify([state.lang, state.selectedRoom, members, state.roomCaps.agents, state.roomTarget]);
+  const typed = typedTargets(els.roomInput.value);
+  const goesTo = typed && state.roomTarget !== "none" ? typed : null;
+  const active = (id) => goesTo ? goesTo.includes(id) : id === state.roomTarget;
+  const sig = JSON.stringify([state.lang, state.selectedRoom, members, state.roomCaps.agents, state.roomTarget, typed]);
   if (sig === roomMembersSig) return;
   roomMembersSig = sig;
   if (!members.length) {
@@ -2509,13 +2587,28 @@ function renderRoomMembers() {
   });
   const targets = [...members.map(id => [id, `@${id}`]), ["all", "@all"], ["none", t("roomNote")]];
   els.roomTargetSeg.innerHTML = targets.map(([id, label]) =>
-    `<button data-target="${escHtml(id)}" aria-pressed="${id === state.roomTarget}" class="${id === state.roomTarget ? "active" : ""}">${escHtml(label)}</button>`
+    `<button data-target="${escHtml(id)}" aria-pressed="${active(id)}" class="${active(id) ? "active" : ""}">${escHtml(label)}</button>`
   ).join("");
   els.roomTargetSeg.querySelectorAll("button").forEach(b => {
     b.onclick = () => { state.roomTarget = b.dataset.target; renderRoomMembers(); };
   });
-  els.roomHint.textContent = ta("roomHint", members.map(agentName).join(", "));
+  const absent = (goesTo || []).filter(id => id !== "all" && !members.includes(id));
+  els.roomHint.textContent = absent.length ? ta("roomAbsent", absent.map(agentName).join(", "))
+    : goesTo ? ta("roomTyped", goesTo.map(id => id === "all" ? "@all" : agentName(id)).join(", "))
+    : typed ? t("roomTypedNote")
+    : ta("roomHint", members.map(agentName).join(", "));
 }
+
+// The agents (or ["all"]) named with @ in a message; null if there are none. The same rules as
+// resolve_targets in room.py, which decides: this only shows it while the user types.
+const MENTION_RE = /(?<![\w.@+-])@(all|herkes|both|ikisi|agy|antigravity|gemini|claude|codex)\b(?!['’]|[.@-]\w)/gi;
+function typedTargets(text) {
+  const names = [...text.matchAll(MENTION_RE)].map(m => m[1].toLowerCase());
+  if (!names.length) return null;
+  if (names.some(n => ["all", "herkes", "both", "ikisi"].includes(n))) return ["all"];
+  return [...new Set(names.map(n => n === "antigravity" || n === "gemini" ? "agy" : n))];
+}
+els.roomInput.addEventListener("input", () => renderRoomMembers());
 
 async function changeRoomMember(agent, member) {
   const room = state.selectedRoom;
@@ -2527,7 +2620,7 @@ async function changeRoomMember(agent, member) {
       body: JSON.stringify({ agent, member }),
     });
     const data = await r.json();
-    if (!r.ok) alert(data.error || `HTTP ${r.status}`);
+    if (!r.ok) notify(data.error || `HTTP ${r.status}`);
   } catch (_) {}
   await loadRoomMessages();
   renderRoomFeed(true);
@@ -2648,7 +2741,7 @@ async function onRoomSettingChange(sel) {
       body: JSON.stringify(body),
     });
     const data = await r.json();
-    if (!r.ok) alert(data.error || "Failed to change settings");
+    if (!r.ok) notify(data.error || `HTTP ${r.status}`);
   } catch (_) {}
   roomSettingsSig = "";
   await loadRoomMessages();
@@ -2763,8 +2856,10 @@ function renderRoomFeedDom() {
   const working = Object.keys(state.roomBusy).filter(id => state.roomBusy[id]);
   const anyBusy = working.length > 0;
   els.roomStopBtn.style.display = anyBusy ? "inline-flex" : "none";
+  for (const btn of [els.roomRenameBtn, els.roomDeleteBtn]) btn.style.display = state.selectedRoom ? "" : "none";
+  els.roomFolder.textContent = (state.selectedRoom && state.roomMeta && state.roomMeta.folder) || "";
   if (!state.selectedRoom || (!state.roomMessages.length && !anyBusy)) {
-    const msg = state.roomsAvailable === false ? t("roomServiceDown") : t("roomEmpty");
+    const msg = state.roomsAvailable === false ? t("roomServiceDown") : t(state.selectedRoom ? "roomReady" : "roomEmpty");
     patchList(els.roomFeed, [`<div class="empty"><h3>${t("tabRoom")}</h3><p>${escHtml(msg)}</p></div>`]);
     return;
   }
@@ -2790,6 +2885,8 @@ function renderRoomFeedDom() {
     if (sender === "user" && state.roomMeta && state.roomMeta.queued) {
       const q = state.roomMeta.queued;
       const who = Object.keys(q).filter(a => (q[a] || []).includes(m.id)).map(agentName);
+      const to = Array.isArray(m.targets) ? m.targets.map(agentName).join(", ") || t("roomNote") : "";
+      if (to) badges.push(`<span class="badge">${m.targets.length ? "→ " : ""}${escHtml(to)}</span>`);
       if (who.length) badges.push(`<span class="badge" title="${escHtml(t("roomQueuedTip"))}" style="border-color:rgba(245,158,11,.45);color:#f59e0b">⏳ ${escHtml(t("roomQueued"))} ${escHtml(who.join(", "))}</span>`);
     }
     if (m.model) badges.push(`<span class="badge">${escHtml(m.model)}</span>`);
@@ -2961,7 +3058,7 @@ els.createRoomBtn.onclick = async () => {
     }),
   });
   const data = await r.json();
-  if (!r.ok) { alert(data.error || "Failed to create room"); return; }
+  if (!r.ok) { notify(data.error || `HTTP ${r.status}`); return; }
   els.newRoomForm.classList.remove("open");
   els.roomNameInput.value = "";
   state.selectedRoom = data.room_id;
@@ -2972,24 +3069,47 @@ async function sendRoomMessage() {
   const text = els.roomInput.value.trim();
   if (!text || !state.selectedRoom) return;
   els.roomInput.value = "";
+  renderRoomMembers();
   let error = "";
   try {
     const r = await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/messages`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ text, target: state.roomTarget || "none" }),
+      // Names typed with @ decide, unless the message is a note
+      body: JSON.stringify({ text, target: typedTargets(text) && state.roomTarget !== "none" ? null : state.roomTarget || "none" }),
     });
     if (!r.ok) error = (await r.json().catch(() => ({}))).error || `HTTP ${r.status}`;
   } catch (_) { error = t("reconnecting"); }
   if (error) {  // not sent: give the text back instead of losing it
     els.roomInput.value = els.roomInput.value ? `${text}\n${els.roomInput.value}` : text;
-    alert(`${t("roomNotSent")} ${error}`);
+    renderRoomMembers();
+    notify(`${t("roomNotSent")} ${error}`);
     return;
   }
   await loadRoomMessages();
   renderRoomFeed(true);
 }
 els.roomSendBtn.onclick = sendRoomMessage;
+
+async function changeRoom(action, body) {
+  const r = await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/${action}`, {
+    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+  }).catch(() => null);
+  if (!r || !r.ok) {
+    notify(r ? (await r.json().catch(() => ({}))).error || `HTTP ${r.status}` : t("reconnecting"));
+    return;
+  }
+  await loadRooms();
+  renderRoomFeed(true);
+}
+const roomName = () => (state.rooms.find(rm => rm.room_id === state.selectedRoom) || {}).name || "";
+els.roomRenameBtn.onclick = async () => {
+  const name = await ask(t("roomRenameAsk"), { value: roomName(), ok: t("roomRename") });
+  if (name && name.trim()) changeRoom("rename", { name: name.trim() });
+};
+els.roomDeleteBtn.onclick = async () => {
+  if (await ask(ta("roomDeleteAsk", roomName()), { ok: t("roomDelete") })) changeRoom("delete", {});
+};
 els.roomInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {
     e.preventDefault();

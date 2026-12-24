@@ -413,7 +413,7 @@ class AgyBackend(Backend):
         status = str(data.get("status") or "UNKNOWN")
         conv = data.get("conversation_id")
         response = str(data.get("response") or "").strip()
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        stream.result = data
         no_reply = None
         if not response:
             # agy ended its turn without writing a reply, typically because a step failed (e.g. a
@@ -439,8 +439,8 @@ class AgyBackend(Backend):
         if req.raw_command and req.prompt == "/compact" and status == "SUCCESS" and "checkpoint" not in stream.step_types:
             note = "Warning: agy did not report a context checkpoint; the conversation may not be compacted."
         return AgentOutcome(
-            status=status, text=response, session=conv, tokens=usage.get("total_tokens"),
-            cache_tokens=usage.get("cache_read_tokens"), error=str(data.get("error") or ""), note=note,
+            status=status, text=response, session=conv, tokens=stream.tokens("total_tokens"),
+            cache_tokens=stream.tokens("cache_read_tokens"), error=str(data.get("error") or ""), note=note,
             no_reply=no_reply,
         )
 

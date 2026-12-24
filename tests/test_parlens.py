@@ -163,6 +163,18 @@ class TestEffortAndCompact(unittest.TestCase):
             self.assertEqual(runner._apply_effort("gemini-4-neon-xhigh", "medium", strict=False), ("gemini-4-neon-xhigh", None))
         runner.cleanup_all()
 
+    def test_tokens_are_those_of_this_turn(self) -> None:
+        # The result of a continued conversation adds up all of its turns; the steps have their own.
+        step = lambda i, state, total, cache: json.dumps({"event": "step_update", "step_update": {
+            "step_index": i, "state": state, "step_type": "agent_response",
+            "usage": {"total_tokens": total, "cache_read_tokens": cache}}}) + "\n"
+        result = json.dumps({"event": "result", "result": {
+            "status": "SUCCESS", "response": "ok", "usage": {"total_tokens": 20021, "cache_read_tokens": 26818}}}) + "\n"
+        _, _, events = self._run(lines=[step(5, "ACTIVE", 900, 0), step(5, "DONE", 2000, 100), step(7, "DONE", 299, 50), result])
+        self.assertEqual((events[-1]["tokens"], events[-1]["cache_tokens"]), (2299, 150))
+        _, _, events = self._run(lines=[result])  # an agy that doesn't say it per step
+        self.assertEqual((events[-1]["tokens"], events[-1]["cache_tokens"]), (20021, 26818))
+
     def test_compact_sends_the_raw_slash_command_and_checks_the_checkpoint(self) -> None:
         conv = "12345678-1234-1234-1234-123456789abc"
         step = lambda t: json.dumps({"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "step_type": t}}) + "\n"
