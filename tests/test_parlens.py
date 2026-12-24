@@ -3324,7 +3324,8 @@ class TestRoomAgentSettings(RoomSettingsCase):
             kw["on_start"](proc)
             kw["on_line"](json.dumps({"type": "assistant", "message": {"model": "m", "content": [
                 {"type": "tool_use", "name": "Bash", "input": {"command": "npm test"}}]}}))
-            seen["live"] = self.rm.get_room(rid)["live"]["claude"]
+            # The room learns the job's id just after the job has started.
+            seen["live"] = _wait_for(lambda: self.rm.get_room(rid)["live"]["claude"])
             seen["started"] = True
             stopped.wait(5)  # the runner kills the process
             return 1, "", ""
