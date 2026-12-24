@@ -1,8 +1,10 @@
-"""Command-line interface for parlens (serve, service, viewer, shortcut, init, allow, doctor)."""
+"""Command-line interface for parlens (serve, service, viewer, shortcut, autostart, init, allow, doctor)."""
 
 from __future__ import annotations
 
 import argparse
+import contextlib
+import io
 import json
 import os
 import re
@@ -10,6 +12,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -344,6 +347,8 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     print(f"npm tools     : {'enabled' if cfg.enable_npm_tools else 'disabled'} ({npm_status})")
 
     _check_service(cfg)
+    from .autostart import is_on
+    print(f"Autostart     : {'on (parlens autostart --remove turns it off)' if is_on() else 'off (parlens autostart turns it on)'}")
     return 0 if ok else 1
 
 
@@ -367,6 +372,8 @@ def main(argv: list[str] | None = None) -> int:
     )
     p_service.add_argument("--open", action="store_true", help="Open the viewer in the browser.")
     p_service.add_argument("--quiet", action="store_true", help=argparse.SUPPRESS)
+    p_service.add_argument("--notify", action="store_true", help=argparse.SUPPRESS)  # show a failure on the desktop
+    p_service.add_argument("--config", default=None, help=argparse.SUPPRESS)  # as PARLENS_CONFIG
 
     p_viewer = sub.add_parser("viewer", help="Run the Parlens service in this console (same as `service run`).")
     p_viewer.add_argument("--open", action="store_true", help="Open the viewer in the default browser.")
@@ -375,6 +382,9 @@ def main(argv: list[str] | None = None) -> int:
 
     p_shortcut = sub.add_parser("shortcut", help="Add Parlens to the application menu (Linux).")
     p_shortcut.add_argument("--remove", action="store_true", help="Remove it from the menu instead.")
+
+    p_autostart = sub.add_parser("autostart", help="Start the Parlens service when you log in.")
+    p_autostart.add_argument("--remove", action="store_true", help="Turn it off again.")
 
     p_init = sub.add_parser("init", help="Create config.json and print MCP client setup snippets.")
     p_init.add_argument("-o", "--output", default=None, help="Target path for config.json.")
@@ -399,6 +409,25 @@ def main(argv: list[str] | None = None) -> int:
         return 2
 
 
+def _with_notice(command: Callable[[], int]) -> int:
+    """Runs a command nobody watches in a terminal; if it fails, what it says appears on the desktop."""
+    from .notice import show_notice
+
+    out = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(out):
+            rc = command()
+        text = out.getvalue().strip()
+    except ConfigError as e:
+        rc, text = 2, str(e)
+    except Exception as e:
+        rc, text = 1, f"{type(e).__name__}: {e}"
+    print(text)
+    if rc:
+        show_notice("Parlens could not start", text)
+    return rc
+
+
 def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command in (None, "serve"):
         from .server import run_mcp_server
@@ -407,6 +436,10 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.command == "service":
         from .service import service_command
+        if args.config:
+            os.environ["PARLENS_CONFIG"] = args.config
+        if args.notify:
+            return _with_notice(lambda: service_command(args.action, open_browser=args.open))
         return service_command(args.action, open_browser=args.open, quiet=args.quiet)
 
     if args.command == "viewer":
@@ -417,6 +450,10 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command == "shortcut":
         from .shortcut import shortcut_command
         return shortcut_command(remove=args.remove)
+
+    if args.command == "autostart":
+        from .autostart import autostart_command
+        return autostart_command(remove=args.remove)
 
     if args.command == "init":
         return _cmd_init(args)

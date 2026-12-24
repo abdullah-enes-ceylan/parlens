@@ -3,24 +3,26 @@
 # - Run with no arguments: starts the service in the background and opens the viewer;
 #   if it is already running, shows a short menu to open, restart or stop it.
 # - Run with arguments: ./parlens-service.sh start | stop | restart | status
+# - To start it at every login: ./parlens-service.sh autostart (and autostart --remove)
 # Tip (macOS): duplicate or symlink this file as Parlens-Service.command to double-click from Finder.
 
 set -u
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
+SUB=service
 run_parlens() {
   if [ -x "$DIR/.venv/bin/python" ]; then
-    "$DIR/.venv/bin/python" -m parlens service "$@"
+    "$DIR/.venv/bin/python" -m parlens "$SUB" "$@"
   elif [ -x "$DIR/.venv/bin/python3" ]; then
-    "$DIR/.venv/bin/python3" -m parlens service "$@"
+    "$DIR/.venv/bin/python3" -m parlens "$SUB" "$@"
   elif command -v parlens >/dev/null 2>&1; then
-    parlens service "$@"
+    parlens "$SUB" "$@"
   elif command -v python3 >/dev/null 2>&1; then
-    python3 -m parlens service "$@"
+    python3 -m parlens "$SUB" "$@"
   else
     echo "Parlens / Python 3 was not found."
-    echo "Install it with: pip install parlens"
+    echo "How to install it: https://pypi.org/project/parlens/"
     echo "Or keep this script next to your .venv folder."
     return 1
   fi
@@ -31,6 +33,10 @@ if [ -z "${PARLENS_CONFIG:-}" ] && [ -f "$DIR/config.json" ]; then
 fi
 
 if [ "$#" -gt 0 ]; then
+  if [ "$1" = "autostart" ]; then
+    SUB=autostart
+    shift
+  fi
   run_parlens "$@"
   exit $?
 fi
