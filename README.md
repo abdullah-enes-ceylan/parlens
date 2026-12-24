@@ -21,10 +21,10 @@
 
 ## Requirements
 
-- Python **3.11+**
-- Authenticated **Google Antigravity CLI (`agy`)** installed on your `PATH` (or configured via `agy_path`)
-- Optional: a signed-in **Claude Code** CLI (`claude`), to hand work to Claude and for rooms
-- Optional: a signed-in **Codex** CLI (`codex`), to hand work to Codex and for rooms
+- Python **3.11+** (Ubuntu 22.04 has 3.10, which is too old)
+- At least one signed-in agent CLI:
+  - **Google Antigravity CLI (`agy`)** on your `PATH` (or configured via `agy_path`)
+  - **Claude Code (`claude`)** and/or **Codex (`codex`)** — optional alongside `agy` (to hand work to them and for rooms), or without `agy`: `ask_agent`, `analyze_files`, `adversarial_review` and `deep_search` then go to them
 - Any MCP client (Claude Desktop, Claude Code, Codex, Cursor, etc.)
 
 ---
@@ -33,9 +33,47 @@
 
 ### 1. Install
 
+Parlens needs Python **3.11+** (Ubuntu 22.04 has 3.10).
+
+**Windows:**
+
 ```bash
 pip install parlens
 ```
+
+If `pip` is not found, run `py -m pip install parlens`.
+
+**Linux and macOS (recommended: `pipx`):**
+
+```bash
+# Ubuntu / Debian
+sudo apt install pipx
+
+# macOS (Homebrew)
+brew install pipx
+```
+
+Then add pipx's folder to your `PATH`, open a new terminal, and install Parlens:
+
+```bash
+pipx ensurepath
+# open a new terminal, then:
+pipx install parlens
+```
+
+**Linux and macOS (alternative: virtual environment):**
+
+```bash
+# Ubuntu / Debian (needed once so venv works)
+sudo apt install python3-venv
+
+python3 -m venv ~/.parlens-venv
+~/.parlens-venv/bin/pip install parlens
+```
+
+The command is then `~/.parlens-venv/bin/parlens` (use that wherever the steps below say `parlens`).
+
+If `pip install parlens` fails with `externally-managed-environment`, use `pipx` or a virtual environment as above instead of `--break-system-packages`.
 
 Or from a source checkout, in its folder:
 
@@ -116,6 +154,52 @@ parlens doctor
 This checks that `agy` works and is signed in, which folders are allowed, whether the `claude` and `codex` CLIs are there and signed in (optional), and whether the running service has the same version and log folder.
 
 *(Existing setups pointing directly to `python server.py` continue to work via the root compatibility shim.)*
+
+---
+
+## Update and uninstall
+
+### Update
+
+Run the command that matches how you installed Parlens:
+
+- **Windows (`pip`):** `pip install -U parlens` (or `py -m pip install -U parlens`)
+- **Linux / macOS (`pipx`):** `pipx upgrade parlens`
+- **Linux / macOS (virtual environment):** `~/.parlens-venv/bin/pip install -U parlens`
+
+Then:
+
+1. If you use the Parlens service, restart it: `parlens service restart`.
+2. Restart your MCP client — the app keeps running the old version until you do. On Claude Desktop, quit it from the system tray; closing the window is not enough.
+
+`parlens doctor` shows whether the running service has the same version as the installed package. Your config, logs and rooms are kept.
+
+### Uninstall
+
+Run these steps in order (if you used a virtual environment, replace `parlens` with `~/.parlens-venv/bin/parlens` before deleting the folder):
+
+1. Stop the service (if running):
+   ```bash
+   parlens service stop
+   ```
+2. Remove autostart and the menu shortcut (if you set them up):
+   ```bash
+   parlens autostart --remove
+   parlens shortcut --remove    # Linux only
+   ```
+3. Remove Parlens from your MCP clients, then restart those apps:
+   - **Claude Code:** `claude mcp remove -s user parlens`
+   - **Antigravity CLI:** `agy mcp remove parlens`
+   - **Codex:** delete the `[mcp_servers.parlens]` block in `~/.codex/config.toml`
+   - **Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`~/.cursor/mcp.json`) and other JSON-configured clients: delete the `"parlens"` entry under `"mcpServers"`
+4. Uninstall the package:
+   - **Windows (`pip`):** `pip uninstall parlens` (or `py -m pip uninstall parlens`)
+   - **Linux / macOS (`pipx`):** `pipx uninstall parlens`
+   - **Linux / macOS (virtual environment):** delete the `~/.parlens-venv` folder
+5. Optional — delete files left on disk:
+   - Config, logs and rooms are stored in `~/.parlens/` by default (`~/.parlens/config.json` and `~/.parlens/logs/`, with rooms in `~/.parlens/logs/rooms/`). If you upgraded from `agy-lens` and only `~/.agy-lens/` exists, that folder is used instead; a source checkout defaults to `logs/` in its own folder.
+   - If you set `log_dir` in `config.json` (or `PARLENS_LOG_DIR`), logs and rooms are in that folder instead (and if you used `PARLENS_CONFIG`, your config file is at that path).
+   - You may delete these folders when you are done, but **this deletes your conversation history and rooms for good**.
 
 ---
 

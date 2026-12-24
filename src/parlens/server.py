@@ -160,6 +160,7 @@ def create_server(
     mcp.runner, mcp.service = runner, service
 
     agents = runner.available_agents()
+    default_agent = "agy" if not agents or "agy" in agents else agents[0]
 
     def _agent_tool(fn: Any) -> Any:
         """Register a tool whose `agent` can only be one that is installed and turned on."""
@@ -407,7 +408,7 @@ def create_server(
         timeout_s: int | None = None,
         caller_model: str | None = None,
         effort: str | None = None,
-        agent: str = "agy",
+        agent: str = default_agent,
         ctx: Context | None = None,
     ) -> str:
         """Offload large file, log, or codebase analysis to Antigravity (read-only plan mode) to save context tokens.
@@ -421,7 +422,7 @@ def create_server(
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
                 summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
-            agent: Who does it: 'agy' (default) or another installed agent.
+            agent: Who does it: an installed agent (default: 'agy' when available, otherwise the first available).
         """
         scope = ""
         if paths:
@@ -456,7 +457,7 @@ def create_server(
         timeout_s: int | None = None,
         caller_model: str | None = None,
         effort: str | None = None,
-        agent: str = "agy",
+        agent: str = default_agent,
         ctx: Context | None = None,
     ) -> str:
         """Request an independent, critical second-opinion review of code, a diff, or a design plan (read-only).
@@ -469,7 +470,7 @@ def create_server(
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
                 summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
-            agent: Who does it: 'agy' (default) or another installed agent.
+            agent: Who does it: an installed agent (default: 'agy' when available, otherwise the first available).
         """
         target_block = f"Target / context:\n{target}\n\n" if target else ""
         prompt = (
@@ -501,7 +502,7 @@ def create_server(
         timeout_s: int | None = None,
         caller_model: str | None = None,
         effort: str | None = None,
-        agent: str = "agy",
+        agent: str = default_agent,
         ctx: Context | None = None,
     ) -> str:
         """Delegate broad repository search, call-graph tracing, or git history archaeology to Antigravity (read-only).
@@ -513,7 +514,7 @@ def create_server(
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
                 summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
-            agent: Who does it: 'agy' (default) or another installed agent.
+            agent: Who does it: an installed agent (default: 'agy' when available, otherwise the first available).
         """
         prompt = (
             "Perform a thorough read-only search and investigation across this repository "

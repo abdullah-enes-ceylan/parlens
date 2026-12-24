@@ -519,6 +519,104 @@ class TestProcesses(unittest.TestCase):
             self.assertEqual(mode(cfg_file), 0o600)
 
 
+class TestDefaultAgent(unittest.TestCase):
+    """analyze_files, adversarial_review and deep_search fall back to the first available agent when agy is absent."""
+
+    TOOLS = (
+        ("analyze_files", {"question": "q"}),
+        ("adversarial_review", {"focus": "f"}),
+        ("deep_search", {"query": "q"}),
+    )
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+
+    def _server(self, *, agy: bool = False, claude: bool = False, codex: bool = False, disabled: list[str] | None = None):
+        from parlens.server import create_server
+
+        cfg = BridgeConfig(
+            agy_path=sys.executable if agy else None,
+            claude_path=sys.executable if claude else None,
+            codex_path=sys.executable if codex else None,
+            disabled_agents=list(disabled or []),
+            allowed_roots=[self.root],
+            log_dir=self.root / "logs",
+        )
+        with mock.patch("parlens.runner.discover_claude_path", return_value=cfg.claude_path), \
+                mock.patch("parlens.runner.discover_codex_path", return_value=cfg.codex_path):
+            mcp, runner = create_server(cfg)[:2]
+        if agy:
+            runner._agy_help = "--settings"
+        self.addCleanup(runner.cleanup_all)
+        return mcp, runner
+
+    def test_schema_default_follows_available_agents(self) -> None:
+        import asyncio
+
+        cases = (
+            ({"claude": True}, "claude", ["claude"]),
+            ({"claude": True, "codex": True}, "claude", ["claude", "codex"]),
+            ({"codex": True}, "codex", ["codex"]),
+            ({"agy": True, "claude": True, "disabled": ["agy"]}, "claude", ["claude"]),
+            ({"agy": True, "claude": True, "codex": True}, "agy", ["agy", "claude", "codex"]),
+            ({"agy": True}, "agy", ["agy"]),
+            ({}, "agy", ["agy"]),
+        )
+        for opts, expected, allowed in cases:
+            with self.subTest(**opts):
+                mcp, _ = self._server(**opts)
+                found = {t.name: t for t in asyncio.run(mcp.list_tools())}
+                for name, _ in self.TOOLS:
+                    schema = found[name].input_schema["properties"]["agent"]
+                    self.assertEqual(schema["default"], expected, name)
+                    self.assertEqual(schema.get("enum") or [schema["const"]], allowed, name)
+                    self.assertNotIn("agent", found[name].input_schema.get("required") or [], name)
+
+    def test_omitted_agent_reaches_first_available_agent(self) -> None:
+        import asyncio
+
+        from mcp import Client
+
+        cases = (
+            ({"claude": True}, "claude"),
+            ({"claude": True, "codex": True}, "claude"),
+            ({"codex": True}, "codex"),
+            ({"agy": True, "claude": True, "codex": True}, "agy"),
+        )
+        for opts, expected in cases:
+            with self.subTest(**opts):
+                mcp, runner = self._server(**opts)
+                seen: list[str] = []
+
+                def fake_stream(cmd, cwd, timeout_s, on_line=None, label="agy", **kw):
+                    seen.append(label)
+                    if label == "claude":
+                        lines = [json.dumps(ev) + "\n" for ev in claude_events("ok from claude")]
+                    elif label == "codex":
+                        lines = [json.dumps(ev) + "\n" for ev in codex_events("ok from codex")]
+                    else:
+                        lines = _stream_lines("ok from agy")
+                    for line in lines:
+                        on_line(line)
+                    return 0, "".join(lines), ""
+
+                async def call() -> list[str]:
+                    async with Client(mcp) as client:
+                        out = []
+                        for name, extra in self.TOOLS:
+                            res = await client.call_tool(name, {"folder": str(self.root), **extra})
+                            out.append(res.content[0].text)
+                        return out
+
+                with mock.patch.object(runner, "_exec_stream", side_effect=fake_stream):
+                    results = asyncio.run(call())
+                self.assertEqual(seen, [expected, expected, expected])
+                for text in results:
+                    self.assertIn(f"ok from {expected}", text)
+
+
 class TestShortcut(unittest.TestCase):
     """`parlens shortcut`: an entry in the application menu on Linux."""
 
