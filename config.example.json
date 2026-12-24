@@ -21,6 +21,7 @@
   "viewer_enabled": true,
   "viewer_host": "127.0.0.1",
   "viewer_port": 8765,
+  "chat_md": false,
   "room_claude_strict_mcp": true,
   "room_agy_model": "helium",
   "room_claude_model": "sonnet",

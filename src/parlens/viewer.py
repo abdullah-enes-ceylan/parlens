@@ -254,13 +254,17 @@ def _folder_basename(path: str) -> str:
 
 
 class ViewerStore:
-    """Thread-safe JSONL + Markdown event store with instant in-process SSE notifications."""
+    """Thread-safe JSONL event store with instant in-process SSE notifications.
 
-    def __init__(self, log_dir: Path) -> None:
+    With `write_md` every event also goes to chat.md, for reading in a text editor.
+    """
+
+    def __init__(self, log_dir: Path, write_md: bool = False) -> None:
         self.log_dir = log_dir
         self.log_dir.mkdir(parents=True, exist_ok=True)
         self.chat_jsonl = self.log_dir / "chat.jsonl"
         self.chat_md = self.log_dir / "chat.md"
+        self.write_md = write_md
         self._write_lock = threading.Lock()
         self._cond = threading.Condition()
         self._version = 0
@@ -407,7 +411,9 @@ class ViewerStore:
         record = dict(event)
         record.setdefault("ts", _now_iso())
         line = json.dumps(record, ensure_ascii=False) + "\n"
-        md_block = self._format_markdown(record).replace("\r\n", "\n").replace("\n", os.linesep)
+        md_block = ""
+        if self.write_md:
+            md_block = self._format_markdown(record).replace("\r\n", "\n").replace("\n", os.linesep)
 
         # Other bridge processes append to the same files, and appending is not atomic on
         # Windows. If one of them hangs with the lock, the event is written without it: a
@@ -417,8 +423,9 @@ class ViewerStore:
                 line = "\n" + line  # a process died while writing: don't join its line
             with self.chat_jsonl.open("ab") as f:
                 f.write(line.encode("utf-8", "replace"))
-            with self.chat_md.open("ab") as f:
-                f.write(md_block.encode("utf-8", "replace"))
+            if md_block:
+                with self.chat_md.open("ab") as f:
+                    f.write(md_block.encode("utf-8", "replace"))
 
         with self._cond:
             self._version += 1

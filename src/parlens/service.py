@@ -242,7 +242,7 @@ def run_service(
     eff_port = port or cfg.viewer_port
     url = f"http://{eff_host}:{eff_port}"
     token = load_or_create_token(cfg.log_dir)
-    store = ViewerStore(cfg.log_dir)
+    store = ViewerStore(cfg.log_dir, write_md=cfg.chat_md)
     runner = AgyRunner(cfg, on_event=store.append_event, max_jobs=MAX_TURNS)
     room_mgr = RoomManager(cfg, runner)
 

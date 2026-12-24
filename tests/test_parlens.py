@@ -225,7 +225,7 @@ class TestChatLogWriting(unittest.TestCase):
 
     WRITER = (
         "import sys, time; from pathlib import Path; from parlens.viewer import ViewerStore\n"
-        "store, who, go = ViewerStore(Path(sys.argv[1])), sys.argv[2], Path(sys.argv[1]) / 'go'\n"
+        "store, who, go = ViewerStore(Path(sys.argv[1]), write_md=True), sys.argv[2], Path(sys.argv[1]) / 'go'\n"
         "print('ready', flush=True)\n"
         "while not go.exists(): time.sleep(0.001)\n"
         "for i in range(int(sys.argv[3])):\n"
@@ -261,6 +261,25 @@ class TestChatLogWriting(unittest.TestCase):
         for who in "abcd":  # and each writer's records are in order
             self.assertEqual([n for w, n in got if w == who], list(range(100)))
         self.assertEqual((self.dir / "chat.md").read_text(encoding="utf-8").count("### ["), 400)
+
+    def test_chat_md_is_written_only_when_asked_for(self) -> None:
+        from parlens.server import create_server
+
+        old = self.dir / "chat.md"
+        old.write_text("what was there\n", encoding="utf-8")
+        for extra, grows in (({}, False), ({"chat_md": True}, True)):
+            with self.subTest(**extra):
+                cfg_file = self.dir / "config.json"
+                cfg_file.write_text(json.dumps({"allowed_roots": [str(self.dir)], "log_dir": str(self.dir), **extra}), encoding="utf-8")
+                _, runner, _, store, cfg, _ = create_server(load_config(cfg_file))
+                self.addCleanup(runner.cleanup_all)
+                self.assertIs(cfg.chat_md, grows)
+                before = len(self._records()) if store.chat_jsonl.exists() else 0
+                store.append_event({"event": "request", "text": "a new question"})
+                self.assertEqual(len(self._records()), before + 1)
+                text = old.read_text(encoding="utf-8")
+                self.assertTrue(text.startswith("what was there\n"))
+                self.assertEqual("a new question" in text, grows)
 
     def test_a_half_written_line_does_not_swallow_the_next_one(self) -> None:
         store = ViewerStore(self.dir)
@@ -649,7 +668,7 @@ class TestAgentBackends(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             cfg = BridgeConfig(agy_path=sys.executable, allowed_roots=[root], log_dir=root / "logs")
-            store = ViewerStore(cfg.log_dir)
+            store = ViewerStore(cfg.log_dir, write_md=True)
             runner = AgyRunner(cfg, on_event=store.append_event)
             reply = json.dumps({"status": "SUCCESS", "response": "ok", "conversation_id": "c1", "usage": {}})
             with mock.patch.object(runner, "_exec_stream", return_value=(0, reply, "")):
@@ -2082,6 +2101,7 @@ class TestCaller(unittest.TestCase):
         agy.write_text("stub", encoding="utf-8")
         self.cfg = BridgeConfig(
             agy_path=str(agy), allowed_roots=[self.root], log_dir=self.root / "logs", viewer_port=_free_port(),
+            chat_md=True,
         )
         self.cfg.log_dir.mkdir()
 

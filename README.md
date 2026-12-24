@@ -217,6 +217,7 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
   "viewer_enabled": true,
   "viewer_host": "127.0.0.1",
   "viewer_port": 8765,
+  "chat_md": false,
   "room_claude_strict_mcp": true,
   "room_agy_model": "helium",
   "room_claude_model": "sonnet",
@@ -245,6 +246,8 @@ Two agents don't change the same files: while a run in `accept-edits` or `auto` 
 
 `watchdog_idle_s` / `default_timeout_s`: there is no total time limit by default (`default_timeout_s: 0`). agy runs with streaming output, and every event it emits (a step started, a file read, text written) is a life signal; only when agy stays silent for `watchdog_idle_s` seconds (default 1200 = 20 minutes, so long thinking is not cut off) is it considered stuck and stopped, keeping any partial response. Set `default_timeout_s` (or pass `timeout_s`) only if you also want a hard cap. The live viewer shows each running call's current step and time since its last signal. Group Room turns of the `claude` CLI work the same way (`--output-format stream-json`, no fixed time limit, stopped only after `watchdog_idle_s` of silence or by Stop); a stopped turn keeps the reply written so far, marked as partial, and the room view shows each agent's current step.
 
+`chat_md`: `false` by default. Calls are logged to `chat.jsonl` in `log_dir`, which is what the viewer shows. Set it to `true` to also write them to `chat.md`, a copy to read in a text editor; it takes about as much space again. The viewer's Export button gives you the listed conversations as Markdown either way.
+
 `allow_agy_slash_commands`: `false` by default. In print mode agy runs a prompt that starts with `/` as its own command (e.g. `/model`, `/config`) instead of sending it to the model, so Parlens prefixes such prompts with a short line of text and agy treats them as a normal request. (agy's `--disable-slash-commands` is deliberately not used: it also disables `--mode plan`.) Set it to `true` only if you want Claude to run agy slash commands through the bridge.
 
 `room_claude_strict_mcp`: `true` by default: Group Room turns run `claude -p` with `--strict-mcp-config`, so your MCP servers are not loaded for room replies (faster start; the room Claude has only its built-in tools, and a room turn can't start Parlens again and post back into the rooms). Set it to `false` only if the room Claude needs your MCP servers.
@@ -263,7 +266,7 @@ Environment variable overrides are also supported:
 
 - **Paths:** `PARLENS_CONFIG`, `PARLENS_LOG_DIR`, `PARLENS_AGY_PATH`, `PARLENS_CLAUDE_PATH`, `PARLENS_CODEX_PATH`, `PARLENS_DISABLED_AGENTS`, `PARLENS_ALLOWED_ROOTS` (several folders separated by `;` on Windows and `:` elsewhere; replaces the list in the config)
 - **Defaults:** `PARLENS_DEFAULT_MODEL`, `PARLENS_DEFAULT_MODE`, `PARLENS_DEFAULT_EFFORT`, `PARLENS_CALLER_MODEL`, `PARLENS_FALLBACK_MODELS`, `PARLENS_BLOCKED_MODELS`
-- **Viewer and tools:** `PARLENS_VIEWER_ENABLED`, `PARLENS_VIEWER_HOST`, `PARLENS_VIEWER_PORT`, `PARLENS_ENABLE_NPM`, `PARLENS_ALLOW_AGY_SLASH_COMMANDS`
+- **Viewer and tools:** `PARLENS_VIEWER_ENABLED`, `PARLENS_VIEWER_HOST`, `PARLENS_VIEWER_PORT`, `PARLENS_CHAT_MD`, `PARLENS_ENABLE_NPM`, `PARLENS_ALLOW_AGY_SLASH_COMMANDS`
 - **Rooms:** `PARLENS_ROOM_AGY_MODEL`, `PARLENS_ROOM_CLAUDE_MODEL`, `PARLENS_ROOM_CLAUDE_MODELS`, `PARLENS_ROOM_CODEX_MODEL`, `PARLENS_ROOM_EFFORT`, `PARLENS_ROOM_ALL_FIRST`, `PARLENS_ROOM_CLAUDE_STRICT_MCP`
 
 ### Upgrading from agy-lens

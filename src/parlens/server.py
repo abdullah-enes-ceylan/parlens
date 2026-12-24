@@ -126,7 +126,7 @@ def create_server(
 ) -> tuple[MCPServer, AgyRunner, NpmManager, ViewerStore, BridgeConfig, RoomManager]:
     """Construct and wire the MCPServer, AgyRunner, NpmManager, ViewerStore, and RoomManager."""
     cfg = config or load_config()
-    store = ViewerStore(cfg.log_dir)
+    store = ViewerStore(cfg.log_dir, write_md=cfg.chat_md)
 
     def _safe_log_event(event: dict[str, Any]) -> None:
         try:
