@@ -57,6 +57,15 @@ class QuotaError(BridgeError):
     """
 
 
+class NoReplyError(BridgeError):
+    """The agent ended its turn without writing a reply. `info` says why, for the viewer:
+    agent, mode, denied (it wanted something its mode does not allow), command, detail."""
+
+    def __init__(self, message: str, info: dict[str, Any]) -> None:
+        super().__init__(message)
+        self.info = info
+
+
 class WatchdogError(BridgeError):
     """agy produced no output (no "life signal") for watchdog_idle_s and was stopped."""
 
@@ -65,6 +74,23 @@ def truncate(text: str, limit: int, tail: bool = False) -> str:
     if len(text) <= limit:
         return text
     return ("...[truncated]\n" + text[-limit:]) if tail else (text[:limit] + "\n...[truncated]")
+
+
+def no_reply_text(info: dict[str, Any]) -> str:
+    """What happened and what to do, for people and agents (the viewer has it in its language)."""
+    parts = [f"{AGENT_NAMES[info['agent']]} stopped without writing a reply."]
+    mode, again = info["mode"], "Send the message again."
+    if info["denied"]:
+        what = "run a terminal command" if info["command"] else "do something"
+        parts.append(f"It wanted to {what}, which `{mode}` mode does not allow.")
+        if mode != "auto":
+            again = "Send the message again, or use `auto` mode to allow commands (it can then also change files)."
+    parts.append(again)
+    if info["command"]:
+        parts.append(f"Command: {info['command']}")
+    elif info["detail"]:
+        parts.append(f"Last error: {info['detail']}")
+    return " ".join(parts)
 
 
 def is_quota_error(text: str) -> bool:
@@ -103,6 +129,7 @@ class AgentOutcome:
     error: str = ""  # what the CLI reported besides its text
     model: str | None = None  # the model that really ran, if the CLI says so
     note: str = ""  # added below the reply
+    no_reply: dict[str, Any] | None = None  # why there is no reply (see NoReplyError)
 
 
 class Backend:
@@ -131,6 +158,10 @@ class Backend:
     def hint(self, stderr: str) -> str:
         """What to do about an error the CLI only wrote to stderr, if we know."""
         return ""
+
+    def may_go_on(self, end: AgentOutcome, req: AgentRequest) -> bool:
+        """Whether an agent that ended without a reply gets one more turn to write it."""
+        return False
 
 
 # --- agy ---------------------------------------------------------------------------------

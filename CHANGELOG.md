@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- When agy is refused a terminal command (it can't ask for approval when Parlens runs it) and ends its turn without a word, it now gets one more turn, with the same permissions, to answer without that command. The viewer marks such a reply with "1 action refused".
+- A call that still ends without a reply is now reported as an error, with status `NO_REPLY`, instead of as a successful answer.
+
+### Fixed
+
+- The message for a missing reply only said that a step had failed. It now says what agy wanted to do, that the mode does not allow it, and what you can do. The viewer shows it in its own language.
+- Rooms: an agent that wrote no reply counted as done, and the next one was told not to redo its work.
+
 ## 2.3.1
 
 ### Changed

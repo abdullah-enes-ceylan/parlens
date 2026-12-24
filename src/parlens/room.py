@@ -21,12 +21,14 @@ from .backends import (
     CLAUDE_MODEL_RE,
     WRITE_MODES,
     ClaudeStream,
+    NoReplyError,
     claude_command,
     claude_model_mismatch,
     claude_session_missing,
     claude_turn_env,
     discover_claude_path,
     main_model_from_usage,
+    no_reply_text,
 )
 from .caller import UNKNOWN_NAME, describe_client
 from .config import BridgeConfig
@@ -952,11 +954,13 @@ class RoomManager:
         except Exception as e:
             failed = True
             elapsed = round(time.monotonic() - started, 1)
+            no_reply = e.info if isinstance(e, NoReplyError) else None
             self._append_message(room_id, {
                 "sender": "system",
                 "status": "ERROR",
                 "elapsed_s": elapsed,
-                "text": f"Antigravity error: {e}",
+                "text": no_reply_text(no_reply) if no_reply else f"Antigravity error: {e}",
+                **({"no_reply": no_reply} if no_reply else {}),
             })
         finally:
             self._finish_turn(room_id, "agy", failed)

@@ -1322,6 +1322,15 @@ const I18N = {
     roomSettingsHint: "Changes apply from the agent's next turn",
     roomQueued: "queued for",
     roomPartial: "partial",
+    noReplyTitle: "{a} stopped without writing a reply.",
+    noReplyCommand: "It wanted to run a terminal command, which `{m}` mode does not allow.",
+    noReplyDenied: "It wanted to do something that `{m}` mode does not allow.",
+    noReplyAgain: "Send the message again.",
+    noReplyAuto: "Send the message again, or use `auto` mode to allow commands. In `auto` mode it can change files too.",
+    noReplyCommandLabel: "Command",
+    noReplyDetailLabel: "Last error",
+    refused: "1 action refused",
+    refusedTip: "Its mode did not allow this, so it answered without it:",
     roomPartialTip: "The turn was stopped (watchdog or Stop); this is what was written until then.",
     roomQueuedTip: "The agent is still working; it gets this message in its next turn.",
     roomSettingsLoading: "Loading models...",
@@ -1411,6 +1420,15 @@ const I18N = {
     roomSettingsHint: "Değişiklik ajanın bir sonraki turundan itibaren geçerli",
     roomQueued: "sırada:",
     roomPartial: "yarım",
+    noReplyTitle: "{a} cevap yazmadan durdu.",
+    noReplyCommand: "Bir terminal komutu çalıştırmak istedi, ama `{m}` modu buna izin vermiyor.",
+    noReplyDenied: "`{m}` modunun izin vermediği bir şey yapmak istedi.",
+    noReplyAgain: "Mesajı yeniden gönder.",
+    noReplyAuto: "Mesajı yeniden gönder ya da komutlara izin vermek için `auto` modunu kullan. `auto` modunda dosyaları da değiştirebilir.",
+    noReplyCommandLabel: "Komut",
+    noReplyDetailLabel: "Son hata",
+    refused: "1 işlem reddedildi",
+    refusedTip: "Modu buna izin vermedi, bunu yapmadan cevap verdi:",
     roomPartialTip: "Tur durduruldu (sessizlik bekçisi ya da Durdur); bu, o ana kadar yazılan kısım.",
     roomQueuedTip: "Ajan hâlâ çalışıyor; bu mesajı bir sonraki turunda alacak.",
     roomSettingsLoading: "Modeller yükleniyor...",
@@ -1525,6 +1543,17 @@ const state = {
 };
 
 function t(k) { return (I18N[state.lang] || I18N.en)[k] || k; }
+
+// Why an agent wrote no reply, in the viewer's language (the same as no_reply_text in backends.py).
+function noReplyText(info) {
+  const name = (AGENTS[info.agent] || AGENTS.agy).name;
+  const say = (k) => t(k).replace("{a}", name).replace("{m}", String(info.mode));
+  const lines = [`**${say("noReplyTitle")}** ` + (info.denied ? say(info.command ? "noReplyCommand" : "noReplyDenied") : "")];
+  lines.push(say(info.denied && info.mode !== "auto" ? "noReplyAuto" : "noReplyAgain"));
+  const detail = info.command || info.detail;
+  if (detail) lines.push(`${say(info.command ? "noReplyCommandLabel" : "noReplyDetailLabel")}: \`${String(detail).replace(/[\`\n]/g, " ")}\``);
+  return lines.join("\n\n");
+}
 
 const els = {
   statusPill: document.getElementById("statusPill"),
@@ -2066,7 +2095,9 @@ function render() {
       badges.push(`<span class="badge clickable" title="Copy conversation_id" data-act="copy-id" role="button" tabindex="0" data-id="${escHtml(ev.conversation_id)}">${escHtml(ev.conversation_id.slice(0, 8))}</span>`);
     }
 
-    const rawText = String(ev.text || "");
+    if (ev.refused) badges.push(`<span class="badge" title="${escHtml(`${t("refusedTip")} ${ev.refused}`)}">${escHtml(t("refused"))}</span>`);
+
+    const rawText = ev.no_reply ? noReplyText(ev.no_reply) : String(ev.text || "");
     const isLong = rawText.length > 1400;
     const isCollapsed = isLong && state.collapsedCards.has(ev._seq);
     const collapseCls = isCollapsed ? "collapsed" : "";
@@ -2551,7 +2582,7 @@ function renderRoomFeedDom() {
     if (sender === "system") {
       parts.push(`
         <article class="card msg-bridge">
-          <div class="card-body" style="padding:8px 12px;font-size:12px;color:var(--muted)">${renderMarkdown(m.text)}</div>
+          <div class="card-body" style="padding:8px 12px;font-size:12px;color:var(--muted)">${renderMarkdown(m.no_reply ? noReplyText(m.no_reply) : m.text)}</div>
         </article>
       `);
       continue;

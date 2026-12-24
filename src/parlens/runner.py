@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import shlex
@@ -15,7 +16,7 @@ import time
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
@@ -31,11 +32,13 @@ from .backends import (
     ClaudeBackend,
     CodexBackend,
     FolderNotAllowed,
+    NoReplyError,
     QuotaError,
     WatchdogError,
     discover_claude_path,
     discover_codex_path,
     is_quota_error,
+    no_reply_text,
     truncate,
 )
 from .config import IS_WINDOWS, BridgeConfig, env
@@ -62,6 +65,28 @@ EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<level>none|low|medium|high|xhi
 MAX_PROMPT_BYTES = 180_000
 # `--mode plan` only tells the model to plan first, and agy drops it when it continues a
 # conversation. This rule is enforced by agy itself, for every file-writing tool.
+# agy can't ask for approval when it runs without a screen: it refuses the command and often ends
+# its turn there, without a word. It then gets one more turn, with the same permissions.
+GO_ON_PROMPT = (
+    "Your last action was not run: nobody can approve it here. Do not repeat it and do not look for a way "
+    "around it. {mode} Now write your reply to the request above. If you can't answer without that action, "
+    "say what you wanted to do and why{auto}."
+)
+_GO_ON_MODES = {
+    "plan": "This is a read-only run: you may read files with your file tools, but not run commands or change files.",
+    "accept-edits": "In this run you may read and change files with your file tools; only commands need an approval.",
+    "auto": "Go on with the tools you may use.",
+}
+
+
+def go_on_prompt(mode: str) -> str:
+    return GO_ON_PROMPT.format(
+        mode=_GO_ON_MODES[mode], auto="" if mode == "auto" else ", and that `auto` mode would allow it"
+    )
+
+
+_DENIED_RE = re.compile(r"denied permission|permission check failed", re.I)
+_DENIED_COMMAND_RE = re.compile(r"denied permission to run command:\s*(.+?)\s*(?:\n\s*Do not attempt|\Z)", re.I | re.S)
 PLAN_MODE_SETTINGS = json.dumps({"permissions": {"deny": ["write_file(*)"]}})
 # A finished job's result can be fetched for this long, counted from its end.
 JOB_RETENTION_S = 3600
@@ -296,6 +321,10 @@ class JobRecord:
 EventCallback = Callable[[dict[str, Any]], None]
 
 
+def _add(a: int | None, b: int | None) -> int | None:
+    return b if a is None else a if b is None else a + b
+
+
 class AgyBackend(Backend):
     """agy. Its checks and helpers are methods of the runner, which also uses them elsewhere."""
 
@@ -359,20 +388,40 @@ class AgyBackend(Backend):
         conv = data.get("conversation_id")
         response = str(data.get("response") or "").strip()
         usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        no_reply = None
         if not response:
-            # agy ended its turn without writing a reply, typically because a step failed
-            # (e.g. a shell command was denied in plan mode). Say why instead of "(empty output)".
-            reason = stream.last_error or self.runner._transcript_last_error(conv or req.session)
-            response = (
-                "[bridge] agy ended its turn without a reply."
-                + (f" Last step error: {truncate(reason, 600)}" if reason else "")
-            )
+            # agy ended its turn without writing a reply, typically because a step failed (e.g. a
+            # shell command was refused in plan mode). The stream often only says that it failed.
+            reason = self.runner._transcript_last_error(conv or req.session) or stream.last_error or ""
+            if status == "SUCCESS" and not req.raw_command:
+                command = _DENIED_COMMAND_RE.search(reason)
+                no_reply = {
+                    "agent": self.id,
+                    "mode": req.mode,
+                    "denied": bool(_DENIED_RE.search(reason)),
+                    "command": truncate(" ".join(command.group(1).split()), 300) if command else None,
+                    "detail": truncate(reason, 600) or None,
+                }
+                response = no_reply_text(no_reply)
+            else:  # it failed, or it ran an own command such as /compact, which has nothing to say
+                response = "[bridge] agy ended its turn without a reply." + (
+                    f" Last step error: {truncate(reason, 600)}" if reason else ""
+                )
         note = ""
         if req.raw_command and req.prompt == "/compact" and status == "SUCCESS" and "checkpoint" not in stream.step_types:
             note = "Warning: agy did not report a context checkpoint; the conversation may not be compacted."
         return AgentOutcome(
             status=status, text=response, session=conv, tokens=usage.get("total_tokens"),
             cache_tokens=usage.get("cache_read_tokens"), error=str(data.get("error") or ""), note=note,
+            no_reply=no_reply,
+        )
+
+    def may_go_on(self, end: AgentOutcome, req: AgentRequest) -> bool:
+        """Whether to give agy another turn after it ended without a reply (see GO_ON_PROMPT)."""
+        return bool(
+            end.no_reply and end.no_reply["denied"] and end.session
+            # An older agy can write files when it continues a conversation in plan mode.
+            and (req.mode != "plan" or self.runner._agy_is_current())
         )
 
 
@@ -1049,8 +1098,12 @@ class AgyRunner:
         turn_id: str,
         job: JobRecord | None,
         tool_name: str,
+        before: tuple[float, AgentOutcome] | None = None,
     ) -> str:
-        """Run one agent CLI once, record how it ended and return the caller's answer."""
+        """Run one agent CLI once, record how it ended and return the caller's answer.
+
+        `before`: start time and end of the run this one goes on from (see GO_ON_PROMPT); the
+        two are recorded as one turn."""
         call = backend.command(req)
         log.info(
             "%s folder=%s mode=%s model=%s conv=%s timeout=%s watchdog=%ss",
@@ -1063,7 +1116,7 @@ class AgyRunner:
             label, step_done = stream.feed(raw)
             self._live_signal(turn_id, label, step_done)
 
-        started = time.monotonic()
+        started = before[0] if before else time.monotonic()
 
         def _record(event: str, status: str, text: str, **more: Any) -> None:
             self._emit({
@@ -1133,23 +1186,41 @@ class AgyRunner:
             exc_cls = QuotaError if is_quota_error(f"{stderr}\n{stdout}") else BridgeError
             raise exc_cls(err_text)
 
+        if before:
+            end.tokens = _add(before[1].tokens, end.tokens)
+            end.cache_tokens = _add(before[1].cache_tokens, end.cache_tokens)
+        elif backend.may_go_on(end, req) and not (job and job.cancelled):
+            left = req.timeout_s - math.ceil(elapsed) if req.timeout_s else 0
+            if not req.timeout_s or left >= self.config.min_timeout_s:
+                log.info("%s: %s was refused an action, going on without it", tool_name, backend.cli)
+                return self._run_single_attempt(
+                    backend=backend, req=replace(req, prompt=go_on_prompt(req.mode), session=end.session, timeout_s=left),
+                    cwd=cwd, turn_id=turn_id, job=job, tool_name=tool_name, before=(started, end),
+                )
+
+        status = "NO_REPLY" if end.no_reply else end.status
+        refused = before[1].no_reply if before else None
         _record(
-            "response", end.status, end.text or "(empty output)",
+            "response", status, end.text or "(empty output)",
             conversation_id=end.session or req.session,
             tokens=end.tokens,
             cache_tokens=end.cache_tokens,
             steps=stream.steps or None,
             **({"model": end.model} if end.model else {}),
+            **({"no_reply": end.no_reply} if end.no_reply else {}),
+            **({"refused": refused["command"] or refused["detail"]} if refused else {}),
         )
 
         def _count(n: int | None) -> Any:
             return "?" if n is None else n
 
         header = (
-            f"[conversation_id={end.session} | status={end.status} | model={end.model or req.model or 'default'} | "
+            f"[conversation_id={end.session} | status={status} | model={end.model or req.model or 'default'} | "
             f"mode={req.mode} | folder={cwd} | {elapsed:.0f}s | "
             f"tokens={_count(end.tokens)} (cache={_count(end.cache_tokens)})]"
         )
+        if end.no_reply:
+            raise NoReplyError(f"{header}\n{end.text}", end.no_reply)
         # The prompt is deliberately NOT echoed back: the caller already has it in its own
         # context, and echoing it cost ~750 tokens per call that stayed in context for good.
         # (The full prompt is still recorded in the viewer log.)
@@ -1166,7 +1237,8 @@ class AgyRunner:
         return f"{header}\n{body}"
 
     def _transcript_last_error(self, conversation_id: str | None) -> str | None:
-        """Error of the conversation's last step, read from agy's own transcript log (best effort)."""
+        """Error of the conversation's last step, or of a tool that ran along with it, read from
+        agy's own transcript log (best effort)."""
         if not conversation_id or not CONVERSATION_RE.fullmatch(conversation_id):
             return None
         path = self.agy_brain_dir / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
@@ -1184,10 +1256,10 @@ class AgyRunner:
                 continue  # first line of the tail may be cut
             if not isinstance(rec, dict):
                 return None
-            # Only the very last step counts: an older error belongs to an earlier turn.
             if str(rec.get("status") or "").upper() == "ERROR" and isinstance(rec.get("error"), str):
                 return rec["error"].strip()
-            return None
+            if rec.get("type") != "GENERIC":  # not a tool's result: what is before it is older
+                return None
         return None
 
     # Prepended to prompts that start with "/" so agy treats them as text for the model.
@@ -1350,6 +1422,8 @@ class AgyRunner:
         except FutureTimeout:
             elapsed = time.monotonic() - job.started_monotonic
             return "RUNNING", f"job_id={job_id} | status=RUNNING | {elapsed:.0f}s elapsed | call ask_agy_result again"
+        except NoReplyError as e:
+            raise NoReplyError(f"job_id={job_id} | status=ERROR\n{e}", e.info) from None
         except BridgeError as e:
             state = "CANCELLED" if job.cancelled else "ERROR"
             raise BridgeError(f"job_id={job_id} | status={state}\n{e}") from None

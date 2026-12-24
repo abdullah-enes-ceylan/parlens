@@ -27,7 +27,7 @@ if not os.environ.get("PARLENS_TEST_INSTALLED") and str(_SRC) not in sys.path:
 from parlens.config import BridgeConfig, load_config  # noqa: E402
 from parlens.npm_tools import extract_local_urls  # noqa: E402
 from parlens.room import RoomManager, SharedMessage, first_blocked_seq, resolve_targets  # noqa: E402
-from parlens.backends import describe_step  # noqa: E402
+from parlens.backends import NoReplyError, describe_step  # noqa: E402
 from parlens.runner import AgyRunner, BridgeError, WatchdogError, is_quota_error  # noqa: E402
 from parlens.viewer import ViewerStore, start_viewer_in_background  # noqa: E402
 
@@ -1243,47 +1243,105 @@ class TestEmptyReply(unittest.TestCase):
         self.runner.cleanup_all()
         self.tmp.cleanup()
 
-    def _ask(self, lines: list[str]) -> str:
-        def fake(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None, **kw):
+    DENIED = (
+        'permission check failed for unsandboxed "Get-ChildItem -Name x": user denied permission to run command:\n'
+        "Get-ChildItem -Name x\nDo not attempt to circumvent this denial by rephrasing the command."
+    )
+
+    def _ask(self, *runs: list[str], mode: str = "plan", current: bool = True, **kw) -> str:
+        """One call; each run of agy prints the next list of lines (the last one repeats)."""
+        self.runs: list[tuple[list[str], str | None]] = []
+
+        def fake(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None, stdin_text=None, **_):
+            lines = runs[min(len(self.runs), len(runs) - 1)]
+            self.runs.append((cmd, stdin_text))
             for line in lines:
                 on_line(line)
             return 0, "".join(lines), ""
 
-        with mock.patch.object(self.runner, "_exec_stream", side_effect=fake):
-            return self.runner.ask_sync("q", str(self.root), mode="plan")
+        with mock.patch.object(self.runner, "_exec_stream", side_effect=fake), \
+                mock.patch.object(self.runner, "_agy_is_current", return_value=current):
+            return self.runner.ask_sync("q", str(self.root), mode=mode, **kw)
 
-    def _result(self) -> str:
-        return json.dumps({"event": "result", "result": {"conversation_id": self.conv, "status": "SUCCESS",
-                                                         "response": "", "usage": {}}}) + "\n"
+    def _no_reply(self, *runs: list[str], **kw) -> str:
+        with self.assertRaises(BridgeError) as cm:
+            self._ask(*runs, **kw)
+        return str(cm.exception)
 
-    def test_error_step_in_stream_explains_the_empty_reply(self) -> None:
-        err = json.dumps({"event": "step_update", "step_update": {"step_index": 4, "state": "ERROR", "step_type": "tool",
-                                                                  "error": "user denied permission to run command"}}) + "\n"
-        out = self._ask([err, self._result()])
-        self.assertIn("without a reply", out)
-        self.assertIn("user denied permission", out)
+    def _result(self, response: str = "", tokens: int = 0) -> str:
+        return json.dumps({"event": "result", "result": {
+            "conversation_id": self.conv, "status": "SUCCESS", "response": response, "usage": {"total_tokens": tokens},
+        }}) + "\n"
 
-    def test_falls_back_to_agy_transcript(self) -> None:
+    def _step_error(self, error: str | None = None) -> str:
+        step = {"step_index": 4, "state": "ERROR", "step_type": "tool", "tool_name": "run_command",
+                "tool_info": {"parameters": {"CommandLine": "Get-ChildItem -Name x"}}}
+        return json.dumps({"event": "step_update", "step_update": {**step, **({"error": error} if error else {})}}) + "\n"
+
+    def _transcript(self, *records: dict) -> None:
         logs = self.root / "brain" / self.conv / ".system_generated" / "logs"
         logs.mkdir(parents=True)
-        (logs / "transcript.jsonl").write_text(
-            json.dumps({"step_index": 1, "status": "DONE"}) + "\n"
-            + json.dumps({"step_index": 4, "source": "MODEL", "status": "ERROR",
-                          "error": "permission check failed for unsandboxed Get-ChildItem"}) + "\n",
-            encoding="utf-8",
+        (logs / "transcript.jsonl").write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+
+    def test_a_refused_command_is_explained(self) -> None:
+        out = self._no_reply([self._step_error(self.DENIED), self._result()])
+        self.assertIn("without writing a reply", out)
+        self.assertIn("`plan` mode does not allow", out)
+        self.assertIn("`auto`", out)
+        self.assertIn("Get-ChildItem -Name x", out)
+        self.assertNotIn("circumvent", out)
+        self.assertIn(f"conversation_id={self.conv}", out)  # so that the caller can continue it
+
+    def test_agy_gets_one_chance_to_go_on_without_the_command(self) -> None:
+        events: list[dict] = []
+        self.runner._on_event = events.append
+        out = self._ask([self._step_error(self.DENIED), self._result(tokens=100)], [self._result("the answer", 20)])
+        self.assertIn("the answer", out)
+        (_, _), (cmd, sent) = self.runs
+        self.assertEqual(cmd[cmd.index("--conversation") + 1], self.conv)
+        self.assertEqual(cmd[cmd.index("--mode") + 1], "plan")
+        self.assertIn("--settings", cmd)  # still read-only
+        self.assertIn("not run", sent)
+        self.assertNotIn("Get-ChildItem", sent)
+        self.assertEqual([e["event"] for e in events], ["request", "response"])
+        self.assertEqual((events[-1]["tokens"], events[-1]["refused"]), (120, "Get-ChildItem -Name x"))
+
+        self._no_reply([self._step_error(self.DENIED), self._result()])
+        self.assertEqual(len(self.runs), 2)  # one chance, not a loop
+
+    def test_no_second_run_when_it_would_not_help(self) -> None:
+        other = [self._step_error("file not found"), self._result()]
+        denied = [self._step_error(self.DENIED), self._result()]
+        out = self._no_reply(other)
+        self.assertIn("file not found", out)
+        self.assertNotIn("does not allow", out)
+        self.assertEqual(len(self.runs), 1)
+        self._no_reply(denied, current=False)  # this agy could write files in a continued conversation
+        self.assertEqual(len(self.runs), 1)
+        self._no_reply(denied, timeout_s=self.runner.config.min_timeout_s)  # no time left for it
+        self.assertEqual(len(self.runs), 1)
+        self.assertNotIn("or use `auto`", self._no_reply(denied, mode="auto"))
+
+    def test_the_transcript_says_more_than_the_stream(self) -> None:
+        # What agy really does: the stream only says that the step failed, and other tools that
+        # ran along with it may come after it in the transcript.
+        self._transcript(
+            {"type": "PLANNER_RESPONSE", "status": "DONE"},
+            {"type": "GENERIC", "status": "ERROR", "error": self.DENIED},
+            {"type": "GENERIC", "status": "DONE"},
         )
-        out = self._ask([self._result()])
-        self.assertIn("permission check failed", out)
+        out = self._no_reply([self._step_error(), self._result()])
+        self.assertIn("`plan` mode does not allow", out)
+        self.assertEqual(len(self.runs), 2)
 
     def test_old_errors_from_earlier_turns_are_not_reported(self) -> None:
-        logs = self.root / "brain" / self.conv / ".system_generated" / "logs"
-        logs.mkdir(parents=True)
-        (logs / "transcript.jsonl").write_text(
-            json.dumps({"status": "ERROR", "error": "old failure"}) + "\n" + json.dumps({"status": "DONE"}) + "\n",
-            encoding="utf-8",
+        self._transcript(
+            {"type": "GENERIC", "status": "ERROR", "error": "old failure"},
+            {"type": "USER_INPUT", "status": "DONE"},
+            {"type": "GENERIC", "status": "DONE"},
         )
-        out = self._ask([self._result()])
-        self.assertIn("without a reply", out)
+        out = self._no_reply([self._result()])
+        self.assertIn("without writing a reply", out)
         self.assertNotIn("old failure", out)
 
 
@@ -3609,6 +3667,32 @@ class TestRoomTurnOrder(RoomSettingsCase):
         self.rm._finish_turn(rid, "agy")
         self.assertEqual(started, ["agy"])
         self.assertEqual(self.rm.get_room(rid)["busy"], {"agy": False, "claude": False})
+
+    def test_an_agent_that_wrote_no_reply_counts_as_failed(self) -> None:
+        rid = self._writers_room()
+        started = self._record_starts()
+        info = {"agent": "agy", "mode": "accept-edits", "denied": True, "command": "Add-Content notes.txt", "detail": None}
+        self.rm.post_user_message(rid, "@all fix the login bug")
+        with mock.patch.object(self.runner, "start_job", return_value="j"), \
+                mock.patch.object(self.runner, "get_job_result", side_effect=NoReplyError("job_id=j | header", info)):
+            self.rm._run_agy_turn(rid)
+        self.assertEqual(started, ["agy", "claude"])
+        note = self.rm.get_messages(rid)[-1]
+        self.assertEqual((note["sender"], note["status"], note["no_reply"]), ("system", "ERROR", info))
+        self.assertNotIn("job_id", note["text"])
+        prompt = self._run_claude_turn(rid)
+        self.assertIn("without writing a reply", prompt)
+        self.assertIn("did not finish", prompt)
+        self.assertNotIn("Do not redo that work", prompt)
+
+    def test_a_failed_job_keeps_the_reason(self) -> None:
+        info = {"agent": "agy", "mode": "plan", "denied": False, "command": None, "detail": None}
+        with mock.patch.object(self.runner, "ask_sync", side_effect=NoReplyError("no reply", info)):
+            job = self.runner.start_job(prompt="q", folder=str(self.root))
+            with self.assertRaises(NoReplyError) as cm:
+                self.runner.get_job_result(job, wait_s=10)
+        self.assertEqual(cm.exception.info, info)
+        self.assertIn(f"job_id={job}", str(cm.exception))
 
     def test_three_agents_never_wait_for_each_other(self) -> None:
         """The rule itself with three agents, in a small model of a room: random messages, turns
