@@ -160,7 +160,7 @@ Features included in the viewer:
 - **EN / TR** language switch
 - Live stats ribbon: messages, total tokens, cache hit %, average latency, errors, active jobs
 - Conversation sidebar with folder & event filters, keyboard shortcuts (`/` to search, `Esc` to clear)
-- One-click **Cancel** button on running async jobs
+- One-click **Cancel** button on every running call
 - Collapsible long messages, copy buttons, click-to-copy `conversation_id`
 - Filtered `.md` export (exports only the currently selected/filtered view)
 - Dedicated **npm Logs** tab to inspect `dev` / `preview` / `build` outputs

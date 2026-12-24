@@ -10,8 +10,20 @@
 - `parlens init` offered your whole home folder when run there without a `Projects` or `Desktop` folder, for example on a Linux whose desktop folder has another name. It now finds that folder, and otherwise offers none.
 - A setting written as text, such as `"allow_agy_slash_commands": "false"`, counted as true. It now means what it says.
 
+### Fixed
+
+- Calls an app waits for (`ask_agy`, `ask_agent`, `analyze_files` and the like) could not be cancelled, and their agent went on working, and changing files, after the app had cancelled the call or was closed. They now have a Cancel button in the viewer and end with the app.
+- `agy_compact` did not compact: current agy versions took the command as an ordinary message.
+- Rooms: if the list of rooms could not be read, creating a room replaced it and all other rooms were gone. It is now never written over, and you are told what is wrong.
+- Rooms: an agent could stay "working" for good after an error at the start of its turn.
+- Rooms: a message written after a crash could be lost together with the half-written one before it.
+- agy's task was run again on a fallback model if agy failed and a file it had read mentioned a rate limit.
+- `parlens viewer --port` could stop the viewer on the port from the config. An empty `service.token` kept the service from starting.
+- The service's own log was listed under npm logs.
+
 ### Changed
 
+- The answer of a call that the app stopped waiting for can still be fetched: `ask_agy_list` shows its job, `ask_agy_result` returns it.
 - When agy may not run a command in `plan` mode, it is now told so and answers without it, instead of often ending without a reply.
 - A wrong type in the config, such as text for `blocked_model_patterns`, stops Parlens with a message. Before, such a block was ignored without a word.
 - `parlens init` warns about a folder that doesn't exist and about an invalid port.

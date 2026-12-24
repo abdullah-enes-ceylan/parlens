@@ -2669,7 +2669,11 @@ async function loadRooms() {
   loadRoomOptions();
   try {
     const r = await fetch("/api/rooms");
-    if (!r.ok) return;
+    if (!r.ok) {
+      const error = (await r.json()).error || `HTTP ${r.status}`;
+      patchList(els.roomFeed, [`<div class="empty"><h3>${t("tabRoom")}</h3><p style="overflow-wrap:anywhere">${escHtml(error)}</p></div>`]);
+      return;
+    }
     const data = await r.json();
     state.roomCaps = data.capabilities || state.roomCaps;
     state.rooms = data.rooms || [];

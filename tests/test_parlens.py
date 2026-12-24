@@ -591,7 +591,8 @@ class TestStoppingCalls(unittest.TestCase):
     """A call the client waits for (ask_agy and the like) can be stopped, and ends with the client."""
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
+        # Windows may hold on to the folder of a process that was just stopped.
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name).resolve()
         self.addCleanup(self.tmp.cleanup)
         self.cfg = BridgeConfig(agy_path=sys.executable, allowed_roots=[self.root], log_dir=self.root / "logs")
