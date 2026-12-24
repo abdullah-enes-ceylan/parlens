@@ -612,7 +612,8 @@ def create_server(
 
     # --- Optional allowlisted npm tools -------------------------------------
 
-    if cfg.enable_npm_tools:
+    # Not inside an agent we started either: a read-only one could change files through scripts.
+    if cfg.enable_npm_tools and not runner.nested():
 
         @mcp.tool()
         def npm_run(folder: str, task: str, access: FolderAccess) -> str:
@@ -621,6 +622,8 @@ def create_server(
             task: 'install' | 'ci' | 'build' | 'test' | 'lint' (sync)
                   'dev' | 'preview' (background; inspect with npm_log, stop with npm_stop)
             """
+            if runner.nested():
+                raise ToolError(NESTED_TEXT)
             return _wrap(npm_mgr.run, folder, task)
 
         @mcp.tool()

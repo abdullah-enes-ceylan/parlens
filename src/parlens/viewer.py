@@ -588,10 +588,12 @@ class ViewerStore:
 # --- Upgraded HTML / CSS / JS Live Viewer -----------------------------------
 
 # Only the page's own <script> (it carries this load's nonce) may run: text from a message
-# can't become code even if it were ever rendered without escaping.
+# can't become code even if it were ever rendered without escaping. No page may show the viewer
+# in a frame: it could hide it under its own buttons and so collect clicks on "Always allow".
 PAGE_CSP = (
     "default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
-    "font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'"
+    "font-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'; "
+    "frame-ancestors 'none'"
 )
 
 HTML_PAGE = r"""<!DOCTYPE html>
@@ -3309,7 +3311,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             page = page.replace("__PARLENS_NONCE__", nonce, 1)
             self._send_bytes(
                 page.encode("utf-8"), "text/html; charset=utf-8",
-                headers={"Content-Security-Policy": PAGE_CSP.format(nonce=nonce)},
+                headers={"Content-Security-Policy": PAGE_CSP.format(nonce=nonce), "X-Frame-Options": "DENY"},
             )
             return
         if path.startswith(("/fonts/", "/icons/")):

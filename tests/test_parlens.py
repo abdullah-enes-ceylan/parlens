@@ -1191,6 +1191,35 @@ class TestNestedAgents(unittest.TestCase):
             viewer.assert_not_called()
 
 
+    def test_a_nested_server_runs_no_npm_scripts(self) -> None:
+        # A read-only agent could change files through them.
+        import asyncio
+
+        from mcp import Client
+        from parlens import server
+
+        (self.root / "package.json").write_text("{}", encoding="utf-8")
+
+        async def tools(client: Client) -> set[str]:
+            return {t.name for t in (await client.list_tools()).tools}
+
+        async def check() -> tuple[set[str], set[str], str]:
+            async with Client(server.create_server(self.cfg)[0]) as client:
+                normal = await tools(client)
+                # Found out only after the start (the agent's id was published late)
+                with mock.patch.dict(os.environ, {"PARLENS_NESTED": "1"}), \
+                        mock.patch("parlens.npm_tools.subprocess.Popen", side_effect=AssertionError("npm ran")):
+                    res = await client.call_tool("npm_run", {"folder": str(self.root), "task": "build"})
+            with mock.patch.dict(os.environ, {"PARLENS_NESTED": "1"}):
+                async with Client(server.create_server(self.cfg)[0]) as client:
+                    return normal, await tools(client), res.content[0].text
+
+        normal, nested, refused = asyncio.run(check())
+        self.assertIn("npm_run", normal)
+        self.assertEqual({t for t in nested if t.startswith("npm_")}, set())
+        self.assertIn("inside an agent", refused)
+
+
 class TestMultiProcessLive(unittest.TestCase):
     """Several bridge processes share one viewer: live state, jobs and cancel go through files."""
 
@@ -1829,12 +1858,12 @@ class TestConfigAndValidation(unittest.TestCase):
                 call("\u011f" * (MAX_PROMPT_BYTES // 2 + 1), str(self.proj))
             self.assertIn("file", str(ctx.exception))
 
-    def test_plan_mode_forbids_writing_files(self) -> None:
+    def test_plan_mode_forbids_files_commands_and_mcp_tools(self) -> None:
         conv = "12345678-1234-1234-1234-123456789abc"
         # agy itself drops plan mode when it continues a conversation, so the ban is explicit.
         for ask in ({}, {"conversation_id": conv}):
             cmd = self._capture_agy_cmd(self.cfg, "hi", **ask)
-            self.assertEqual(json.loads(cmd[cmd.index("--settings") + 1]), {"permissions": {"deny": ["write_file(*)"]}})
+            self.assertEqual(json.loads(cmd[cmd.index("--settings") + 1]), {"permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)"]}})
         for mode in ("accept-edits", "auto"):
             self.assertNotIn("--settings", self._capture_agy_cmd(self.cfg, "hi", mode=mode, conversation_id=conv))
 
@@ -4616,6 +4645,14 @@ class TestService(unittest.TestCase):
             self.assertEqual(set(tags), {f'<script nonce="{nonce[1]}">'})
             nonces.add(nonce[1])
         self.assertEqual(len(nonces), 2, "the nonce must be new for every page load")
+
+    def test_no_other_site_can_show_the_viewer_in_a_frame(self) -> None:
+        # Otherwise a site could lay "Always allow" of a folder question under the user's click.
+        self._service("tok")
+        for path in ("/", "/index.html"):
+            with urllib.request.urlopen(f"http://127.0.0.1:{self.cfg.viewer_port}{path}", timeout=5) as r:
+                self.assertIn("frame-ancestors 'none'", r.headers["Content-Security-Policy"])
+                self.assertEqual(r.headers["X-Frame-Options"], "DENY")
 
     def test_starting_the_viewer_does_not_wait_for_dns(self) -> None:
         # http.server looks up the host's full name when it binds; on macOS that can take
