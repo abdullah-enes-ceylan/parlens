@@ -61,9 +61,13 @@ class LiveBoard:
         # pid alone is not enough on Windows, where pids are reused quickly.
         return f"{os.getpid()}-{uuid.uuid4().hex[:6]}"
 
-    def publish(self, instance: str, runs: list[dict[str, Any]], jobs: list[dict[str, Any]]) -> None:
+    def publish(
+        self, instance: str, runs: list[dict[str, Any]], jobs: list[dict[str, Any]], agents: list[int] | None = None
+    ) -> None:
+        """`agents`: ids of the agent processes this bridge is running (see processes.py)."""
         self.dir.mkdir(parents=True, exist_ok=True)
-        payload = {"instance": instance, "pid": os.getpid(), "heartbeat": time.time(), "runs": runs, "jobs": jobs}
+        payload = {"instance": instance, "pid": os.getpid(), "heartbeat": time.time(), "runs": runs, "jobs": jobs,
+                   "agents": agents or []}
         target = self.dir / f"{instance}.json"
         tmp = self.dir / f".{instance}.tmp"
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -103,6 +107,14 @@ class LiveBoard:
             if age <= STALE_S and isinstance(data.get("runs"), list):
                 out.append(data)
         return out
+
+    def agent_pids(self) -> set[int]:
+        """Agent processes that any live bridge is running right now."""
+        found: set[int] = set()
+        for snap in self.snapshots():
+            pids = snap.get("agents")
+            found.update(p for p in pids if isinstance(p, int)) if isinstance(pids, list) else None
+        return found
 
     # --- Cross-process cancel ---------------------------------------------------
 

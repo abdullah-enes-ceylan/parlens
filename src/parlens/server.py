@@ -20,7 +20,8 @@ from . import __version__
 from .caller import UNKNOWN_NAME, caller_from_context
 from .config import BridgeConfig, ConfigError, load_config
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
-from .room import ADDRESSING_RULE, in_room_turn, speaker_label
+from .processes import NESTED_TEXT
+from .room import ADDRESSING_RULE, speaker_label
 from .service import ServiceClient, load_or_create_token
 from .permissions import can_ask
 from .runner import AgyRunner, BridgeError, FolderNotAllowed
@@ -56,6 +57,8 @@ class FolderAnswer(BaseModel):
 def _blocked_folder(folder: str, ctx: Context) -> Path | None:
     """The folder if the user should be asked about it now; None if it is allowed, invalid,
     just refused, or not one to allow with a click."""
+    if ctx.mcp_server.runner.nested():
+        return None  # the call is refused anyway, or stays in the allowed folders
     try:
         ctx.mcp_server.runner.check_folder(folder)
     except FolderNotAllowed as e:
@@ -131,6 +134,7 @@ def create_server(
             log.warning("failed to record chat event: %s", e)
 
     runner = AgyRunner(cfg, on_event=_safe_log_event)
+    runner.guard_nesting = True
     npm_mgr = NpmManager(cfg, runner.check_folder)
     # Rooms run only in the Parlens service; the room tools below reach it over HTTP.
     room_mgr = None
@@ -462,8 +466,8 @@ def create_server(
         return "\n".join(lines)
 
     # --- Shared 3-Way Room tools (User + Claude + Antigravity) --------------
-    # Not inside a room turn: a room agent posting into rooms itself could loop.
-    if not in_room_turn():
+    # Not inside an agent we started: one that posts into rooms itself could loop.
+    if not runner.nested():
         @mcp.tool()
         def room_list() -> str:
             """List shared 3-way chat rooms (User + Claude + Antigravity)."""
@@ -512,6 +516,8 @@ def create_server(
                 trigger_agy: Set True to also prompt Antigravity to respond in the room.
             """
             who = caller_from_context(ctx) or {"kind": "other", "name": UNKNOWN_NAME}
+            if runner.nested():
+                raise ToolError(NESTED_TEXT)
             # Claude is one of the room's own agents; any other client joins as a guest.
             sender = {"sender": "claude"} if who["kind"] == "claude" else {
                 "sender": "guest", "name": who["name"], "kind": who["kind"],
@@ -580,8 +586,8 @@ def run_mcp_server(config: BridgeConfig | None = None) -> None:
             except (OSError, ValueError):
                 pass
 
-    if in_room_turn():
-        log.info("started inside a room turn: no live viewer and no room tools")
+    if runner.nested():
+        log.info("started inside an agent of ours: no live viewer, no room tools, no delegation")
     elif cfg.viewer_enabled:
         # A fallback viewer (live stream, no rooms) while the Parlens service is down: it
         # takes the port when it is free and hands it to the service when that starts.

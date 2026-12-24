@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import IS_WINDOWS, BridgeConfig, load_config
+from .processes import NESTED_ENV
 from .runner import BridgeError
 
 log = logging.getLogger("parlens.service")
@@ -341,7 +342,7 @@ def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float =
     env = dict(os.environ)
     if cfg.config_file:
         env["PARLENS_CONFIG"] = str(cfg.config_file)
-    env.pop("PARLENS_IN_ROOM_TURN", None)
+    env.pop(NESTED_ENV, None)  # the service outlives an agent that may have started it
     kwargs: dict[str, Any] = {}
     if IS_WINDOWS:
         kwargs["creationflags"] = (

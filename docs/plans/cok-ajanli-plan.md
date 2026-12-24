@@ -34,7 +34,9 @@ Hepsi aynı viewer'da görünür; aynı klasör izni, durdurma, takılma korumas
 | Claude `--strict-mcp-config` ile kullanıcının MCP sunucularını yüklemiyor | Denendi |
 | Codex: `codex exec --json -` istemi stdin'den alıyor, olayları satır satır yazıyor, varsayılanı salt okunur | Resmî belge, denenmedi |
 | Codex sürdürmede eski sohbetin yazma iznini kullanıyor; izin her seferinde açıkça verilmeli | Resmî belge, denenmedi |
-| Codex, MCP sunucularına ortam değişkenlerinin çoğunu geçirmiyor; yalnızca ortam işaretiyle döngü koruması yetmez | Kaynak kodu |
+| Codex, MCP sunucularına ortam değişkenlerinin çoğunu geçirmiyor; süreç zinciri kontrolü ise agy, Claude ve Codex'te çalışıyor | Denendi (24 Aralık) |
+| Codex ana ajan olarak Parlens üzerinden agy'yi çağırabiliyor | Denendi (24 Aralık) |
+| `codex exec` onay soramadığı için MCP araçlarını varsayılanda reddediyor (`default_tools_approval_mode = "approve"` gerekir); ekransız agy de `mcp(...)` izni istiyor | Denendi (24 Aralık) |
 | agy MCP sunucusu ekleyebiliyor (`agy mcp add`), yani Parlens'i çağırabilir | Komut var, denenmedi |
 | Bu bilgisayarda Codex CLI 0.180.0 kurulu ve ChatGPT hesabıyla giriş yapılmış | Bakıldı (24 Aralık) |
 | `codex mcp-server` kaldırıldı, `app-server` deneysel; yol `codex exec` | Resmî belge |
@@ -46,8 +48,8 @@ Hepsi aynı viewer'da görünür; aynı klasör izni, durdurma, takılma korumas
 **Kod.** Yeni `backends.py`: her ajan için küçük bir parça (programı bul, komutu kur, çıktıyı oku, sonucu yorumla). İş takibi, canlı durum, kilit ve kayıt `AgyRunner`'da ortak kalır; model yedekleme ve `agy_compact` agy'ye özel kalır. Her kayda `agent` alanı eklenir; alanı olmayan eski kayıtlar agy sayılır.
 
 **Döngü koruması, iki katman:**
-1. Çağrılan ajan Parlens'i hiç yüklemez. Claude: `--strict-mcp-config`. Codex: `-c mcp_servers.<ad>.enabled=false`. agy: karşılığı aranacak.
-2. Yine de bir Parlens açılırsa, üst süreçlerinden birinin Parlens'in başlattığı bir ajan olup olmadığına bakar (`live/` klasöründeki süreç numaraları) ve ajan çağırmayı reddeder. Ortam değişkeni kaybolsa da çalışır.
+1. Parlens'in başlattığı ajanın ortamına işaret konur (`PARLENS_NESTED`); içinde açılan Parlens bunu görür. Odalardaki Claude ayrıca kullanıcının MCP sunucularını hiç yüklemez.
+2. İşaret kaybolduysa (Codex'te öyle) açılan Parlens, üst süreçlerinden birinin Parlens'in başlattığı bir ajan olup olmadığına bakar (`live/` klasöründeki süreç numaraları) ve ajan çağırmayı reddeder. Ortam değişkeni kaybolsa da çalışır.
 
 Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'ye de eklediyse Claude → agy → Parlens → agy.
 
@@ -59,7 +61,7 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 
 | # | Adım | Boy | Sürüm |
 | --- | --- | --- | --- |
-| 1 | Döngü koruması (agy için bugün de gerekli) | Küçük | 2.2.0 |
+| 1 | Döngü koruması (agy için bugün de gerekli). _Bitti (24 Aralık)_ | Küçük | 2.2.0 |
 | 2 | `backends.py` ve kayıtlara `agent` alanı; davranış değişmez | Orta | 2.2.0 |
 | 3 | **Claude'u hedef yap:** `ask_agent`, yazma kilidi, viewer'da ad ve logo, `doctor`; agy'nin çağıran olması (`parlens init` çıktısına `agy mcp add`, çağıran adı ve logosu) | Orta | 2.2.0 |
 | 4 | Codex denemesi: gerçek çıktı, salt okunur (yeni ve sürdürülen), MCP kapatma, Windows sandbox'ı | Küçük | - |

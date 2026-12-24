@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Agents could call each other in circles and burn quota: with Parlens also set up as an MCP server in agy, Claude -> agy -> Parlens -> agy had no end. An agent that Parlens runs can no longer start others through Parlens.
+
 ## 2.1.0
 
 ### New

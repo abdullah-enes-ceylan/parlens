@@ -18,6 +18,7 @@ from typing import Any
 from .caller import UNKNOWN_NAME, describe_client
 from .config import IS_WINDOWS, BridgeConfig
 from .live import _replace_with_retry
+from .processes import agent_env
 from .runner import (
     ALLOWED_MODES,
     EFFORT_LEVELS,
@@ -90,25 +91,14 @@ def speaker_label(msg: dict[str, Any]) -> str:
 CONTEXT_NOTE_STATUSES = ("ERROR", "SETTINGS", "WARNING")
 
 
-IN_ROOM_TURN_ENV = "PARLENS_IN_ROOM_TURN"
-
-
-def in_room_turn() -> bool:
-    """True inside a process started by a room turn (see claude_turn_env)."""
-    return os.environ.get(IN_ROOM_TURN_ENV) == "1"
-
-
 def claude_turn_env() -> dict[str, str]:
     """Environment for a `claude -p` room turn.
 
     CLAUDECODE is set inside Claude Code sessions; if the bridge was started from one,
     a child `claude` would refuse to run ("cannot be launched inside another session").
     """
-    env = dict(os.environ)
+    env = agent_env()
     env.pop("CLAUDECODE", None)
-    # A Parlens bridge started inside this turn (if the user's MCP servers are loaded after all)
-    # sees this and stays out of the way: no viewer, no room tools, so no loop.
-    env[IN_ROOM_TURN_ENV] = "1"
     return env
 
 
@@ -1124,12 +1114,22 @@ class RoomManager:
                     "started": now, "last_signal": now, "steps": 0, "current": st.current,
                     "watchdog_idle_s": self.config.watchdog_idle_s,
                 }
-            rc, out, err = exec_stream(
-                cmd, meta["folder"], label="claude",
-                idle_s=self.config.watchdog_idle_s or None,
-                stdin_text=prompt, env=claude_turn_env(), cancel=cancel_ev,
-                on_line=lambda line: _on_line(st, line),
-            )
+            pids: list[int] = []
+
+            def _on_start(proc: Any) -> None:
+                pids.append(proc.pid)
+                self.runner.agent_started(proc.pid)
+
+            try:
+                rc, out, err = exec_stream(
+                    cmd, meta["folder"], label="claude",
+                    idle_s=self.config.watchdog_idle_s or None,
+                    stdin_text=prompt, env=claude_turn_env(), cancel=cancel_ev,
+                    on_line=lambda line: _on_line(st, line), on_start=_on_start,
+                )
+            finally:
+                for pid in pids:
+                    self.runner.agent_ended(pid)
             res = st.result
             if res is None:
                 raise BridgeError(

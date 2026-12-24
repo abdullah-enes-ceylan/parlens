@@ -22,6 +22,7 @@ from typing import Any, Callable
 from .config import IS_WINDOWS, BridgeConfig, env
 from .live import HEARTBEAT_S, LiveBoard
 from .permissions import FolderPermissions
+from .processes import NESTED_TEXT, agent_env, ancestors, marked_nested
 
 log = logging.getLogger("parlens.runner")
 
@@ -416,6 +417,11 @@ class AgyRunner:
         self.live_instance = LiveBoard.new_instance_id()
         self.permissions = FolderPermissions(config.log_dir, self.live_instance)
         self._live_dirty = False
+        self._agent_pids: set[int] = set()  # agents this process is running
+        self._publish_lock = threading.Lock()
+        # Set in an MCP server: refuse to delegate when an agent of ours started that server.
+        self.guard_nesting = False
+        self._ancestors: list[int] | None = None
         # Where agy keeps per-conversation transcripts (used to explain an empty reply).
         self.agy_brain_dir = Path.home() / ".gemini" / "antigravity-cli" / "brain"
         self._publisher: threading.Thread | None = None
@@ -457,6 +463,44 @@ class AgyRunner:
             self._live.pop(turn_id, None)
             self._live_dirty = True
 
+    def agent_started(self, pid: int) -> None:
+        """Publish an agent process at once, so that a Parlens it starts can recognise it."""
+        self._ensure_publisher()
+        with self._live_lock:
+            self._agent_pids.add(pid)
+        try:
+            self._publish()
+        except OSError as e:
+            log.warning("could not publish the agent process: %s", e)
+
+    def agent_ended(self, pid: int) -> None:
+        with self._live_lock:
+            self._agent_pids.discard(pid)
+            self._live_dirty = True
+
+    def nested(self) -> bool:
+        """Whether an agent started by Parlens (this process or another one) started this process."""
+        if marked_nested():
+            return True
+        agents = self.live_board.agent_pids()
+        if not agents:
+            return False
+        if self._ancestors is None:
+            self._ancestors = ancestors()
+        return not agents.isdisjoint(self._ancestors)
+
+    def _publish(self) -> bool:
+        """Write this process's live file, or remove it when there is nothing to report."""
+        with self._publish_lock:
+            runs, jobs = self.live_status(), self.list_jobs()
+            with self._live_lock:
+                agents = sorted(self._agent_pids)
+            if runs or jobs or agents:
+                self.live_board.publish(self.live_instance, runs, jobs, agents)
+                return True
+            self.live_board.withdraw(self.live_instance)
+            return False
+
     def _ensure_publisher(self) -> None:
         if self._publisher is not None or self._publisher_stop.is_set():
             return
@@ -474,22 +518,15 @@ class AgyRunner:
         silently thinking.
         """
         last_write = 0.0
-        published = False
         while not self._publisher_stop.wait(1.0):
             try:
                 self._apply_cancel_requests()
                 with self._live_lock:
                     dirty, self._live_dirty = self._live_dirty, False
-                runs = self.live_status()
-                jobs = self.list_jobs()
                 now = time.monotonic()
-                if runs or jobs:
-                    if dirty or not published or now - last_write >= HEARTBEAT_S:
-                        self.live_board.publish(self.live_instance, runs, jobs)
-                        last_write, published = now, True
-                elif published:
-                    self.live_board.withdraw(self.live_instance)
-                    published = False
+                if dirty or now - last_write >= HEARTBEAT_S:
+                    self._publish()
+                    last_write = now
             except Exception as e:  # live state is best effort; never disturb agy runs
                 log.debug("live publish failed: %s", e)
 
@@ -558,6 +595,8 @@ class AgyRunner:
         mode: str,
         conversation_id: str | None,
     ) -> Path:
+        if self.guard_nesting and self.nested():
+            raise BridgeError(NESTED_TEXT)
         if not prompt or not prompt.strip():
             raise BridgeError("Prompt cannot be empty.")
         size = len(prompt.encode("utf-8", "replace"))
@@ -760,7 +799,11 @@ class AgyRunner:
     ) -> tuple[int, str, str]:
         """Run agy through exec_stream(); a job's cancel kills the process it registered."""
 
+        started: list[int] = []
+
         def _register(proc: subprocess.Popen[str]) -> None:
+            started.append(proc.pid)
+            self.agent_started(proc.pid)
             if job is None:
                 return
             with job.lock:
@@ -772,9 +815,11 @@ class AgyRunner:
         try:
             result = exec_stream(
                 cmd, cwd, label="agy", idle_s=idle_s, timeout_s=timeout_s,
-                on_line=on_line, on_start=_register, stdin_text=stdin_text,
+                on_line=on_line, on_start=_register, stdin_text=stdin_text, env=agent_env(),
             )
         finally:
+            for pid in started:
+                self.agent_ended(pid)
             if job is not None:
                 with job.lock:
                     job.proc = None
@@ -1276,6 +1321,8 @@ class AgyRunner:
         job.future.add_done_callback(_finished)  # also runs for a job cancelled before it started
         with self._jobs_lock:
             self._jobs[job_id] = job
+        with self._live_lock:
+            self._live_dirty = True
         log.info("started async job=%s folder=%s mode=%s", job_id, cwd, eff_mode)
         return job_id
 

@@ -444,6 +444,91 @@ class TestProcesses(unittest.TestCase):
             self.assertEqual(mode(cfg_file), 0o600)
 
 
+class TestNestedAgents(unittest.TestCase):
+    """An agent that Parlens started must not start further agents through Parlens."""
+
+    # What a Parlens MCP server inside an agent sees: argv = log_dir, folder.
+    INNER = (
+        "import sys; from pathlib import Path; from parlens.config import BridgeConfig\n"
+        "from parlens.runner import AgyRunner, BridgeError\n"
+        "r = AgyRunner(BridgeConfig(agy_path=sys.executable, allowed_roots=[Path(sys.argv[2])], log_dir=Path(sys.argv[1])))\n"
+        "r.guard_nesting = True\n"
+        "try:\n    r.validate_request('hi', sys.argv[2], None, 'plan', None); print('ALLOWED')\n"
+        "except BridgeError as e: print('REFUSED', e)\n"
+    )
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = BridgeConfig(agy_path=sys.executable, allowed_roots=[self.root], log_dir=self.root / "logs")
+        self.runner = AgyRunner(self.cfg)
+        self.addCleanup(self.runner.cleanup_all)
+        import parlens
+
+        src = str(Path(parlens.__file__).parents[1])
+        patch = mock.patch.dict(os.environ, {"PYTHONPATH": os.pathsep.join([src, os.environ.get("PYTHONPATH", "")])})
+        patch.start()
+        self.addCleanup(patch.stop)
+
+    def _inner_cmd(self) -> list[str]:
+        return [sys.executable, "-c", self.INNER, str(self.cfg.log_dir), str(self.root)]
+
+    def _agent(self, keep_env: bool) -> str:
+        """Run an "agent" the way agy is run. It starts Parlens through a shell of its own."""
+        env = "None" if keep_env else "{k: v for k, v in os.environ.items() if 'PARLENS' not in k}"  # like Codex
+        middle = f"import subprocess, sys; sys.exit(subprocess.run({self._inner_cmd()!r}).returncode)"
+        agent = f"import os, subprocess, sys; sys.exit(subprocess.run([sys.executable, '-c', {middle!r}], env={env}).returncode)"
+        rc, out, err = self.runner._exec_stream([sys.executable, "-c", agent], self.root, None, idle_s=30)
+        self.assertEqual(rc, 0, err)
+        return out
+
+    def test_an_agent_cannot_start_another_one(self) -> None:
+        for keep_env in (True, False):
+            with self.subTest(marker_arrives=keep_env):
+                self.assertIn("REFUSED", self._agent(keep_env))
+
+    def test_everyone_else_can(self) -> None:
+        self._agent(False)
+        # The agent has ended, and a process with nothing to do with it may delegate.
+        out = subprocess.run(self._inner_cmd(), capture_output=True, text=True, check=True).stdout
+        self.assertIn("ALLOWED", out)
+        self.runner.agent_started(999_999_999)
+        out = subprocess.run(self._inner_cmd(), capture_output=True, text=True, check=True).stdout
+        self.assertIn("ALLOWED", out)
+
+    def test_ancestors_of_this_process(self) -> None:
+        from parlens.processes import ancestors
+
+        chain = ancestors()
+        self.assertEqual(chain[0], os.getppid())
+        self.assertNotIn(os.getpid(), chain)
+
+    def test_a_nested_server_asks_nothing_and_opens_no_viewer(self) -> None:
+        import asyncio
+
+        from mcp import Client
+        from parlens import server
+
+        async def call(name: str, args: dict) -> str:
+            async with Client(server.create_server(self.cfg)[0]) as client:
+                res = await client.call_tool(name, args)
+                return res.content[0].text
+
+        outside = self.root.parent
+        with mock.patch.dict(os.environ, {"PARLENS_NESTED": "1"}):
+            for tool in ("ask_agy", "ask_agy_start", "analyze_files", "deep_search"):
+                key = {"analyze_files": "question", "deep_search": "query"}.get(tool, "prompt")
+                extra: dict = {}
+                self.assertIn("inside an agent", asyncio.run(call(tool, {key: "x", "folder": str(self.root), **extra})), tool)
+            asyncio.run(call("ask_agy", {"prompt": "x", "folder": str(outside)}))
+            self.assertEqual(list((self.cfg.log_dir / "permissions").glob("*.json")), [])
+            with mock.patch.object(server, "start_viewer_in_background") as viewer, mock.patch.object(server.ParlensServer, "run"), \
+                    mock.patch.object(server.signal, "signal"), mock.patch.object(server.atexit, "register"):
+                server.run_mcp_server(self.cfg)
+            viewer.assert_not_called()
+
+
 class TestMultiProcessLive(unittest.TestCase):
     """Several bridge processes share one viewer: live state, jobs and cancel go through files."""
 
@@ -689,7 +774,7 @@ class TestRoomClaudeTurn(unittest.TestCase):
     def test_room_turn_is_isolated_from_the_users_mcp_servers(self) -> None:
         seen = self._turn("plan")
         self.assertIn("--strict-mcp-config", seen["cmd"])  # on by default
-        self.assertEqual(seen["kw"]["env"]["PARLENS_IN_ROOM_TURN"], "1")
+        self.assertEqual(seen["kw"]["env"]["PARLENS_NESTED"], "1")
         self.cfg.room_claude_strict_mcp = False
         self.assertNotIn("--strict-mcp-config", self._turn("plan")["cmd"])
 
@@ -703,7 +788,7 @@ class TestRoomClaudeTurn(unittest.TestCase):
             return {t.name for t in asyncio.run(mcp.list_tools())}
 
         self.assertIn("room_post", tool_names())
-        with mock.patch.dict("os.environ", {"PARLENS_IN_ROOM_TURN": "1"}):
+        with mock.patch.dict("os.environ", {"PARLENS_NESTED": "1"}):
             names = tool_names()
         self.assertFalse({"room_list", "room_read", "room_post"} & names)
         self.assertIn("ask_agy", names)
