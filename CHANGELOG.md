@@ -1,5 +1,17 @@
 # Changelog
 
+## Unreleased
+
+### Security
+
+- Another website could show the viewer inside its own page and trick you into clicking "Always allow" on a folder question. The viewer can no longer be shown in a frame.
+- agy could change files in read-only `plan` mode if your own agy settings allow terminal commands or MCP tools. Both are now always refused in `plan` mode.
+- An agent started by Parlens no longer gets the npm tools: a read-only one could change files through a project's scripts.
+
+### Changed
+
+- When agy may not run a command in `plan` mode, it is now told so and answers without it, instead of often ending without a reply.
+
 ## 2.5.0
 
 ### New

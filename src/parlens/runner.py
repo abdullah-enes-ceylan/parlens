@@ -64,8 +64,6 @@ EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<level>none|low|medium|high|xhi
 # agy cuts a message at 200,000 bytes, its own plan-mode text (~12 KB) included, and drops the
 # end without an error. That is usually where the request is, so longer prompts are refused.
 MAX_PROMPT_BYTES = 180_000
-# `--mode plan` only tells the model to plan first, and agy drops it when it continues a
-# conversation. This rule is enforced by agy itself, for every file-writing tool.
 # agy can't ask for approval when it runs without a screen: it refuses the command and often ends
 # its turn there, without a word. It then gets one more turn, with the same permissions.
 GO_ON_PROMPT = (
@@ -88,7 +86,11 @@ def go_on_prompt(mode: str) -> str:
 
 _DENIED_RE = re.compile(r"denied permission|permission check failed", re.I)
 _DENIED_COMMAND_RE = re.compile(r"denied permission to run command:\s*(.+?)\s*(?:\n\s*Do not attempt|\Z)", re.I | re.S)
-PLAN_MODE_SETTINGS = json.dumps({"permissions": {"deny": ["write_file(*)"]}})
+# `--mode plan` only tells the model to plan first, and agy drops it when it continues a
+# conversation. These rules are enforced by agy itself and win over the user's own allow rules,
+# with which a shell command or an MCP tool wrote files in plan mode. Being told of the rule,
+# agy also goes on without the command instead of ending its turn there.
+PLAN_MODE_SETTINGS = json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)"]}})
 # A finished job's result can be fetched for this long, counted from its end.
 JOB_RETENTION_S = 3600
 
