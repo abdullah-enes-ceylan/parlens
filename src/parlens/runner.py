@@ -320,6 +320,23 @@ class JobRecord:
 EventCallback = Callable[[dict[str, Any]], None]
 
 
+def _reported(stdout: str) -> str:
+    """What a CLI says about itself in its output, without what the agent read and wrote."""
+    kept = []
+    for line in stdout.splitlines():
+        try:
+            event = json.loads(line)
+        except ValueError:
+            event = None
+        if isinstance(event, dict):
+            if event.get("event") in ("init", "step_update"):
+                continue
+            if isinstance(result := event.get("result"), dict):
+                line = f"{result.get('status')} {result.get('error') or ''}"
+        kept.append(line)
+    return "\n".join(kept)
+
+
 def _add(a: int | None, b: int | None) -> int | None:
     return b if a is None else a if b is None else a + b
 
@@ -350,8 +367,9 @@ class AgyBackend(Backend):
         assert path is not None
         cmd = [
             path,
-            "--mode",
-            req.mode,
+            # With a mode agy puts a command of its own in front of the message, and one like
+            # /compact is then only text for the model.
+            *([] if req.raw_command else ["--mode", req.mode]),
             "--print-timeout",
             f"{req.timeout_s}s",  # 0s = no limit (agy waits until the turn completes)
             "--output-format",
@@ -411,7 +429,9 @@ class AgyBackend(Backend):
                     "detail": truncate(reason, 600) or None,
                 }
                 response = no_reply_text(no_reply)
-            else:  # it failed, or it ran an own command such as /compact, which has nothing to say
+            elif status == "SUCCESS" and "checkpoint" in stream.step_types:  # /compact has nothing to say
+                response = "The conversation is compacted: later turns read a summary instead of its whole history."
+            else:
                 response = "[bridge] agy ended its turn without a reply." + (
                     f" Last step error: {truncate(reason, 600)}" if reason else ""
                 )
@@ -600,8 +620,6 @@ class AgyRunner:
         return None
 
     def _try_publish(self) -> None:
-        if self._publisher_stop.is_set():
-            return  # closing: the live file is removed for good
         try:
             self._publish()
         except OSError as e:
@@ -610,6 +628,8 @@ class AgyRunner:
     def _publish(self) -> bool:
         """Write this process's live file, or remove it when there is nothing to report."""
         with self._publish_lock:
+            if self._publisher_stop.is_set():
+                return False  # closing: the live file is removed for good
             runs, jobs = self.live_status(), self.list_jobs()
             with self._live_lock:
                 agents, writes = sorted(self._agent_pids), list(self._writes.values())
@@ -979,9 +999,14 @@ class AgyRunner:
         effort: str | None = None,
         raw_command: bool = False,
         agent: str = "agy",
+        call: JobRecord | None = None,
     ) -> str:
         """Run one turn of an agent (agy by default). raw_command=True sends the prompt as an agy slash command
-        (internal use only, e.g. "/compact"); user prompts always go through the slash guard."""
+        (internal use only, e.g. "/compact"); user prompts always go through the slash guard.
+
+        `job` is the background job this is the work of. Without one the call is listed as a job
+        of its own, so that it can be cancelled and ends with this process. `call` (see new_call)
+        lets the caller cancel it."""
         eff_mode = mode or self.config.default_mode
         cwd = self.validate_request(prompt, folder, model, eff_mode, conversation_id, agent)
         eff_effort = self.normalize_effort(effort, agent)
@@ -994,26 +1019,73 @@ class AgyRunner:
         raw_caller = (caller_model or self.config.caller_model or "").strip()
         eff_caller = raw_caller[:64] if raw_caller else None
 
-        turn_id = job.turn_id if job else uuid.uuid4().hex[:12]
         candidates = self._agy_candidates(model, eff_effort) if agent == "agy" else [(model, eff_effort)]
         display_model = candidates[0][0] or "default"
 
+        if job is not None:
+            return self._ask_turn(
+                self.backends[agent], prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
+                conversation_id, eff_caller, caller, tool_name, job, eff_effort, raw_command,
+            )
+
+        self._prune_jobs()
+        job = call or self.new_call()
+        self._describe_job(job, prompt, cwd, model, eff_mode, agent, tool_name)
+        future: Future[str] = Future()
+        future.set_running_or_notify_cancel()
+        self.claim_writes(job.turn_id, cwd, agent, eff_mode, caller, job.job_id)
+        job.future = future
+        with self._jobs_lock:
+            self._jobs[job.job_id] = job
+        try:
+            answer = self._ask_turn(
+                self.backends[agent], prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
+                conversation_id, eff_caller, caller, tool_name, job, eff_effort, raw_command,
+            )
+        except BaseException as e:
+            job.status = "CANCELLED" if job.cancelled else "ERROR"
+            self._call_ended(job)
+            future.set_exception(e)
+            raise
+        job.status = "DONE"
+        self._call_ended(job)
+        future.set_result(answer)
+        return answer
+
+    def _call_ended(self, job: JobRecord) -> None:
+        job.finished_monotonic = time.monotonic()
+        self.release_writes(job.turn_id)
+
+    def _ask_turn(
+        self,
+        backend: Backend,
+        prompt: str,
+        cwd: Path,
+        candidates: list[tuple[str | None, str | None]],
+        display_model: str,
+        eff_mode: str,
+        eff_timeout: int,
+        conversation_id: str | None,
+        eff_caller: str | None,
+        caller: dict[str, str] | None,
+        tool_name: str,
+        job: JobRecord,
+        eff_effort: str | None,
+        raw_command: bool,
+    ) -> str:
+        turn_id = job.turn_id
         # Register live progress before the request event, so the viewer never sees a
         # request whose run is not yet known.
-        if job is None:  # start_job claims for a job, so that its caller hears at once
-            self.claim_writes(turn_id, cwd, agent, eff_mode, caller)
         self._callers[turn_id] = caller
-        self._live_start(turn_id, job, str(cwd), tool_name, agent)
+        self._live_start(turn_id, job, str(cwd), tool_name, backend.id)
         try:
             return self._ask_candidates(
-                self.backends[agent], prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
+                backend, prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
                 conversation_id, eff_caller, turn_id, tool_name, job, eff_effort, raw_command,
             )
         finally:
             self._callers.pop(turn_id, None)
             self._live_end(turn_id)
-            if job is None:
-                self.release_writes(turn_id)
 
     def _agy_candidates(self, model: str | None, effort: str | None) -> list[tuple[str | None, str | None]]:
         """(model, --effort value) to try in turn: the requested one, then the fallbacks."""
@@ -1200,7 +1272,7 @@ class AgyRunner:
             if hint := backend.hint(stderr):
                 err_text = f"{hint}\n{err_text}"
             _record("error", status, err_text)
-            exc_cls = QuotaError if is_quota_error(f"{stderr}\n{stdout}") else BridgeError
+            exc_cls = QuotaError if is_quota_error(f"{stderr}\n{_reported(stdout)}\n{getattr(stream, 'last_error', None) or ''}") else BridgeError
             exc = exc_cls(err_text)
             said = truncate((stderr.strip() or stdout[-800:].strip()), 1500)
             exc.reason = f"{hint + ' ' if hint else ''}{backend.cli} exited {returncode} without a result: {said}"
@@ -1252,7 +1324,7 @@ class AgyRunner:
 
         if end.status != "SUCCESS":
             # Classify on what the agent reported only; `body` could quote the prompt.
-            reported = f"{end.status}\n{end.error}\n{end.text}"
+            reported = f"{end.status}\n{end.error or end.text}"
             exc_cls = QuotaError if is_quota_error(reported) else BridgeError
             exc = exc_cls(f"{header}\n{body}")
             exc.reason = f"{backend.cli} reported {end.status}: {truncate(end.error or end.text or 'no details', 1500)}"
@@ -1345,6 +1417,21 @@ class AgyRunner:
 
     # --- Async job management -----------------------------------------------
 
+    @staticmethod
+    def new_call() -> JobRecord:
+        """A job that hasn't started. The caller of ask_sync can keep it, to cancel the call."""
+        return JobRecord(
+            job_id=uuid.uuid4().hex[:12], turn_id=uuid.uuid4().hex[:12], folder="", model=None, mode="",
+            prompt_preview="", started_monotonic=time.monotonic(), started_wall=time.time(),
+        )
+
+    def _describe_job(
+        self, job: JobRecord, prompt: str, cwd: Path, model: str | None, mode: str, agent: str, tool: str
+    ) -> None:
+        job.folder, job.mode, job.agent, job.tool = str(cwd), mode, agent, tool
+        job.model = model or (self.config.default_model if agent == "agy" else None)
+        job.prompt_preview = prompt.strip().replace("\n", " ")[:100]
+
     def _prune_jobs(self) -> None:
         now = time.monotonic()
         with self._jobs_lock:
@@ -1378,20 +1465,9 @@ class AgyRunner:
         self._prune_jobs()
         self._ensure_publisher()
 
-        job_id = uuid.uuid4().hex[:12]
-        turn_id = uuid.uuid4().hex[:12]
-        job = JobRecord(
-            job_id=job_id,
-            turn_id=turn_id,
-            folder=str(cwd),
-            model=model or (self.config.default_model if agent == "agy" else None),
-            mode=eff_mode,
-            agent=agent,
-            prompt_preview=prompt.strip().replace("\n", " ")[:100],
-            started_monotonic=time.monotonic(),
-            started_wall=time.time(),
-            tool=tool_name,
-        )
+        job = self.new_call()
+        self._describe_job(job, prompt, cwd, model, eff_mode, agent, tool_name)
+        job_id, turn_id = job.job_id, job.turn_id
 
         def _worker() -> str:
             try:
@@ -1449,6 +1525,8 @@ class AgyRunner:
         except FutureTimeout:
             elapsed = time.monotonic() - job.started_monotonic
             return "RUNNING", f"job_id={job_id} | status=RUNNING | {elapsed:.0f}s elapsed | call ask_agy_result again"
+        except CancelledError:  # before it started
+            raise BridgeError(f"job_id={job_id} | status=CANCELLED\n{CANCELLED_TEXT}") from None
         except NoReplyError as e:
             raise NoReplyError(f"job_id={job_id} | status=ERROR\n{e}", e.info) from None
         except BridgeError as e:
@@ -1476,8 +1554,10 @@ class AgyRunner:
         """Cancel a running async job and terminate its subprocess tree."""
         with self._jobs_lock:
             job = self._jobs.get(job_id)
-        if job is None:
-            return False
+        return job is not None and self.cancel_call(job)
+
+    def cancel_call(self, job: JobRecord) -> bool:
+        """cancel_job for a call that may not have started yet; it then never does."""
         with job.lock:
             if job.future and job.future.done():
                 return False
@@ -1488,7 +1568,7 @@ class AgyRunner:
             kill_process_tree(proc)
         if job.future:
             job.future.cancel()
-        log.info("cancelled job=%s", job_id)
+        log.info("cancelled job=%s", job.job_id)
         return True
 
     def list_jobs(self) -> list[dict[str, Any]]:
@@ -1586,6 +1666,7 @@ class AgyRunner:
         self._publisher_stop.set()
         self.permissions.close()
         try:
-            self.live_board.withdraw(self.live_instance)
+            with self._publish_lock:  # not while it is being written
+                self.live_board.withdraw(self.live_instance)
         except OSError:
             pass

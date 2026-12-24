@@ -56,6 +56,19 @@ def _stream_lines(response: str, conv: str = "12345678-1234-1234-1234-123456789a
     ]
 
 
+def _alive(pid: int) -> bool:
+    """Whether a process that isn't our child still runs."""
+    if sys.platform == "win32":
+        out = subprocess.run(["tasklist", "/FI", f"PID eq {pid}", "/NH"], capture_output=True, text=True).stdout
+        return str(pid) in out
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    stat = Path(f"/proc/{pid}/stat")  # one that ended may still wait for its new parent
+    return not (stat.exists() and stat.read_text().rsplit(")", 1)[1].split()[0] == "Z")
+
+
 MODELS_TEXT = (
     "Fetching available models...\n"
     "gemini-4-carbon-medium\tGemini 4 Carbon (Medium)\n"
@@ -158,8 +171,14 @@ class TestEffortAndCompact(unittest.TestCase):
         seen, out, _ = self._run(prompt="/compact", conversation_id=conv, tool_name="agy_compact", raw_command=True,
                                  lines=[step("user_input"), step("system_message"), step("checkpoint"), result])
         self.assertEqual(self.sent, "/compact")  # not neutralized by the slash guard
+        self.assertNotIn("--mode", seen[0])  # with a mode agy puts its own command in front, and /compact is just text
+        self.assertIn("--settings", seen[0])  # still read-only
         self.assertEqual(self._flag(seen[0], "--conversation"), conv)
         self.assertNotIn("Warning", out)
+        silent = json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS", "response": ""}}) + "\n"
+        _, out, _ = self._run(prompt="/compact", conversation_id=conv, raw_command=True, lines=[step("checkpoint"), silent])
+        self.assertIn("compacted", out)
+        self.assertNotIn("without a reply", out)
         # Without a checkpoint step the caller is warned.
         _, out, _ = self._run(prompt="/compact", conversation_id=conv, raw_command=True, lines=[step("user_input"), result])
         self.assertIn("did not report a context checkpoint", out)
@@ -563,6 +582,167 @@ class TestShortcut(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn("only on Linux", out)
                 self.assertFalse(self.entry.exists())
+
+
+class TestStoppingCalls(unittest.TestCase):
+    """A call the client waits for (ask_agy and the like) can be stopped, and ends with the client."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+        self.cfg = BridgeConfig(agy_path=sys.executable, allowed_roots=[self.root], log_dir=self.root / "logs")
+        self.procs: list[subprocess.Popen] = []
+
+    def _slow(self, runner: AgyRunner) -> AgyRunner:
+        """Its agent is a real process that runs for a minute."""
+        self.addCleanup(runner.cleanup_all)
+        runner.agy.command = lambda req: AgentCommand([sys.executable, "-c", "import time; time.sleep(60)"], None, dict(os.environ))
+        real = subprocess.Popen
+
+        def popen(*args, **kw):
+            proc = real(*args, **kw)
+            if "time.sleep(60)" in str(args[0]):
+                self.procs.append(proc)
+            return proc
+
+        patcher = mock.patch("parlens.runner.subprocess.Popen", side_effect=popen)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return runner
+
+    def _call(self, runner: AgyRunner, **kw) -> tuple[threading.Thread, list[BaseException]]:
+        errors: list[BaseException] = []
+
+        def run() -> None:
+            try:
+                runner.ask_sync("x", str(self.root), **kw)
+            except BridgeError as e:
+                errors.append(e)
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(_wait_for(lambda: self.procs))
+        return thread, errors
+
+    def _ended(self) -> bool:
+        return bool(_wait_for(lambda: self.procs[0].poll() is not None, 8))
+
+    def test_the_user_can_cancel_it_like_a_background_job(self) -> None:
+        events: list[dict] = []
+        runner = self._slow(AgyRunner(self.cfg, on_event=events.append))
+        thread, errors = self._call(runner, mode="accept-edits")
+        job = runner.list_jobs()[0]
+        self.assertEqual((job["status"], job["tool"], job["job_id"]), ("RUNNING", "ask_agy", events[0]["job_id"]))
+        self.assertTrue(runner.cancel_job(job["job_id"]))
+        self.assertTrue(self._ended())
+        thread.join(5)
+        self.assertIn("cancelled", str(errors[0]))
+        self.assertEqual((events[-1]["event"], events[-1]["job_id"]), ("cancelled", job["job_id"]))
+        self.assertEqual(runner.list_jobs()[0]["status"], "CANCELLED")
+        self.assertFalse(runner.cancel_job(job["job_id"]))
+        self.assertEqual(runner._writes, {})
+
+    def test_parlens_does_not_leave_it_running_when_it_ends(self) -> None:
+        runner = self._slow(AgyRunner(self.cfg))
+        thread, _ = self._call(runner)
+        runner.cleanup_all()
+        self.assertTrue(self._ended())
+        thread.join(5)
+
+    def test_its_answer_can_be_fetched_later(self) -> None:
+        # For a client that stopped waiting without saying so.
+        runner = AgyRunner(self.cfg)
+        self.addCleanup(runner.cleanup_all)
+        reply = json.dumps({"status": "SUCCESS", "response": "late", "usage": {}})
+        with mock.patch.object(runner, "_exec_stream", return_value=(0, reply, "")):
+            self.assertIn("late", runner.ask_sync("x", str(self.root)))
+        state, text = runner.get_job_result(runner.list_jobs()[0]["job_id"], 1)
+        self.assertEqual(state, "DONE")
+        self.assertIn("late", text)
+
+    def test_a_call_the_client_cancels_stops_the_agent(self) -> None:
+        import anyio
+        from mcp import Client
+        from parlens import server
+
+        async def check() -> list[dict]:
+            mcp, runner, *_ = server.create_server(self.cfg)
+            self._slow(runner)
+            async with Client(mcp) as client:
+                with anyio.move_on_after(20) as scope:
+                    async with anyio.create_task_group() as tg:
+                        tg.start_soon(client.call_tool, "ask_agy", {"prompt": "x", "folder": str(self.root)})
+                        while not self.procs:
+                            await anyio.sleep(0.05)
+                        tg.cancel_scope.cancel()
+                self.assertFalse(scope.cancelled_caught)
+                self.assertTrue(await anyio.to_thread.run_sync(self._ended))
+                self.assertTrue(await anyio.to_thread.run_sync(
+                    lambda: _wait_for(lambda: all(j.future.done() for j in runner._jobs.values()))))
+                return runner.list_jobs()
+
+        self.assertEqual([j["status"] for j in anyio.run(check)], ["CANCELLED"])
+
+    def test_the_server_and_its_agent_end_with_the_client(self) -> None:
+        fake, pid_file = self.root / "fake.py", self.root / "pid"
+        fake.write_text(
+            "import os, sys, time\n"
+            "if '--help' in sys.argv: sys.exit(print('--settings'))\n"
+            f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+            "time.sleep(60)\n", encoding="utf-8")
+        if sys.platform == "win32":
+            agy = self.root / "agy.cmd"
+            agy.write_text(f'@"{sys.executable}" "{fake}" %*\n', encoding="utf-8")
+        else:
+            agy = self.root / "agy"
+            agy.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{fake}" "$@"\n', encoding="utf-8")
+            agy.chmod(0o755)
+        config = self.root / "config.json"
+        config.write_text(json.dumps({
+            "agy_path": str(agy), "allowed_roots": [str(self.root)], "log_dir": str(self.root / "logs"), "viewer_enabled": False,
+        }), encoding="utf-8")
+        path = os.pathsep.join(p for p in sys.path if p)
+        env = {**os.environ, "PYTHONPATH": path, "PARLENS_CONFIG": str(config)}
+        env.pop("PARLENS_NESTED", None)
+
+        def message(**body) -> bytes:
+            return (json.dumps({"jsonrpc": "2.0", **body}) + "\n").encode()
+
+        for how in ("close", "terminate") if sys.platform != "win32" else ("close",):
+            with self.subTest(how=how):
+                pid_file.unlink(missing_ok=True)
+                proc = subprocess.Popen(
+                    [sys.executable, "-m", "parlens"], cwd=self.root, env=env,
+                    stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
+                )
+                self.addCleanup(proc.stdout.close)
+                self.addCleanup(proc.kill)
+                proc.stdin.write(message(id=1, method="initialize", params={
+                    "protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "t", "version": "1"}}))
+                proc.stdin.flush()
+                proc.stdout.readline()
+                proc.stdin.write(message(method="notifications/initialized") + message(
+                    id=2, method="tools/call", params={"name": "ask_agy", "arguments": {"prompt": "x", "folder": str(self.root)}}))
+                proc.stdin.flush()
+                self.assertTrue(_wait_for(lambda: pid_file.is_file() and pid_file.read_text(), 30))
+                agent = int(pid_file.read_text())
+                if how == "close":
+                    proc.stdin.close()
+                else:
+                    self.addCleanup(proc.stdin.close)
+                    proc.terminate()
+                proc.wait(20)
+                self.assertFalse(_alive(agent))
+
+    def test_a_job_cancelled_while_it_waits_for_its_turn(self) -> None:
+        runner = self._slow(AgyRunner(self.cfg, max_jobs=1))
+        first, second = (runner.start_job("x", str(self.root)) for _ in range(2))
+        self.assertTrue(runner.cancel_job(second))
+        with self.assertRaises(BridgeError) as ctx:
+            runner.get_job_result(second, 1)
+        self.assertIn("status=CANCELLED", str(ctx.exception))
+        runner.cancel_job(first)
 
 
 class TestAgentBackends(unittest.TestCase):
@@ -1186,7 +1366,7 @@ class TestNestedAgents(unittest.TestCase):
             asyncio.run(call("ask_agy", {"prompt": "x", "folder": str(outside)}))
             self.assertEqual(list((self.cfg.log_dir / "permissions").glob("*.json")), [])
             with mock.patch.object(server, "start_viewer_in_background") as viewer, mock.patch.object(server.ParlensServer, "run"), \
-                    mock.patch.object(server.signal, "signal"), mock.patch.object(server.atexit, "register"):
+                    mock.patch.object(server.signal, "signal"):
                 server.run_mcp_server(self.cfg)
             viewer.assert_not_called()
 
@@ -1884,6 +2064,28 @@ class TestConfigAndValidation(unittest.TestCase):
         cfg = dataclasses.replace(self.cfg, allow_agy_slash_commands=True)
         self._capture_agy_cmd(cfg, "/help")
         self.assertEqual(self.sent, "/help")
+
+    def test_what_agy_read_or_wrote_does_not_count_as_a_quota_error(self) -> None:
+        # Running the task again on another model would repeat what it already did.
+        self.cfg.fallback_models = ["backup-model"]
+        step = lambda **kw: json.dumps({"event": "step_update", "step_update": kw}) + "\n"
+        work = step(step_type="tool", state="DONE", tool_info={"output": "HTTP 429: rate limit"}) + step(
+            step_type="agent_response", state="DONE", text_delta="The tank's capacity is 5 l.")
+        quota = json.dumps({"event": "result", "result": {"status": "ERROR", "error": "RESOURCE_EXHAUSTED", "response": ""}}) + "\n"
+        for out, code, tries in ((work, 1, 1), (work + quota, 1, 2), (work + quota, 0, 2)):
+            with self.subTest(out=out[-60:], code=code):
+                runner, calls = AgyRunner(self.cfg), []
+
+                def fake_exec(cmd, cwd, timeout_s, on_line=None, **kw):
+                    calls.append(cmd)
+                    for line in out.splitlines():
+                        on_line(line)
+                    return code, out, ""
+
+                with mock.patch.object(runner, "_exec_stream", side_effect=fake_exec), self.assertRaises(BridgeError):
+                    runner.ask_sync("x", str(self.proj), model="primary-model")
+                runner.cleanup_all()
+                self.assertEqual(len(calls), tries)
 
     def test_prompt_mentioning_quota_does_not_trigger_fallback(self) -> None:
         runner = AgyRunner(self.cfg)

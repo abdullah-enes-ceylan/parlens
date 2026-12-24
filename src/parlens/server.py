@@ -2,14 +2,18 @@
 
 from __future__ import annotations
 
-import atexit
 import logging
+import os
 import signal
-import urllib.parse
 import sys
+import threading
+import urllib.parse
+from functools import partial
 from pathlib import Path
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Callable, Literal
 
+import anyio
+import anyio.to_thread
 from mcp.server.mcpserver import Context, MCPServer  # Context: needed at runtime for injection
 from mcp.server.elicitation import AcceptedElicitation, DeclinedElicitation, ElicitationResult
 from mcp.server.mcpserver.exceptions import ToolError
@@ -168,10 +172,27 @@ def create_server(
         except BridgeError as e:
             raise ToolError(str(e)) from None
 
+    async def _in_thread(fn: Any, *args: Any, on_cancel: Callable[[], Any] | None = None, **kwargs: Any) -> Any:
+        """_wrap for a call that takes long. When the client cancels it or goes away, nobody
+        waits for it any more: the server could not end until the agent has."""
+        try:
+            return await anyio.to_thread.run_sync(partial(_wrap, fn, *args, **kwargs), abandon_on_cancel=True)
+        except anyio.get_cancelled_exc_class():
+            if on_cancel:
+                with anyio.CancelScope(shield=True):
+                    await anyio.to_thread.run_sync(on_cancel)
+            raise
+
+    async def _ask(ctx: Context | None, **request: Any) -> str:
+        call = runner.new_call()
+        return await _in_thread(
+            runner.ask_sync, call=call, caller=caller_from_context(ctx), on_cancel=lambda: runner.cancel_call(call), **request
+        )
+
     # --- Core Antigravity tools ---------------------------------------------
 
     @mcp.tool()
-    def ask_agy(
+    async def ask_agy(
         prompt: str,
         folder: str,
         access: FolderAccess,
@@ -202,8 +223,8 @@ def create_server(
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
                 summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
         """
-        return _wrap(
-            runner.ask_sync,
+        return await _ask(
+            ctx,
             prompt=prompt,
             folder=folder,
             model=model,
@@ -211,7 +232,6 @@ def create_server(
             timeout_s=timeout_s,
             conversation_id=conversation_id,
             caller_model=caller_model,
-            caller=caller_from_context(ctx),
             tool_name="ask_agy",
             effort=effort,
         )
@@ -254,7 +274,7 @@ def create_server(
     if any(a != "agy" for a in agents):
 
         @_agent_tool
-        def ask_agent(
+        async def ask_agent(
             agent: str,
             prompt: str,
             folder: str,
@@ -285,9 +305,9 @@ def create_server(
                 caller_model: Optional exact id of the model you are, shown in the live viewer.
                 effort: Optional reasoning effort: low|medium|high|xhigh|max.
             """
-            return _wrap(
-                runner.ask_sync, prompt=prompt, folder=folder, model=model, mode=mode, timeout_s=timeout_s,
-                conversation_id=conversation_id, caller_model=caller_model, caller=caller_from_context(ctx),
+            return await _ask(
+                ctx, prompt=prompt, folder=folder, model=model, mode=mode, timeout_s=timeout_s,
+                conversation_id=conversation_id, caller_model=caller_model,
                 tool_name="ask_agent", effort=effort, agent=agent,
             )
 
@@ -317,12 +337,12 @@ def create_server(
             return f"job_id={job_id} | status=RUNNING | poll with ask_agy_result or cancel with ask_agy_cancel"
 
     @mcp.tool()
-    def ask_agy_result(job_id: str, wait_s: int = 40) -> str:
+    async def ask_agy_result(job_id: str, wait_s: int = 40) -> str:
         """Fetch the result of a background job started with ask_agy_start or ask_agent_start.
 
         Waits up to wait_s (1-45s). Returns status=RUNNING if still working, or the full response when DONE.
         """
-        state, output = _wrap(runner.get_job_result, job_id, wait_s)
+        state, output = await _in_thread(runner.get_job_result, job_id, wait_s)
         if state == "RUNNING":
             return output
         return f"job_id={job_id} | status=DONE\n{output}"
@@ -353,7 +373,7 @@ def create_server(
         return _wrap(runner.list_models, refresh=refresh)
 
     @mcp.tool()
-    def agy_compact(
+    async def agy_compact(
         conversation_id: str, folder: str, access: FolderAccess,
         caller_model: str | None = None, ctx: Context | None = None,
     ) -> str:
@@ -370,7 +390,7 @@ def create_server(
             folder: Project directory inside allowed_roots (the conversation's folder).
         """
         job_id = _wrap(runner.start_compact, conversation_id, folder, caller_model, caller_from_context(ctx))
-        state, output = _wrap(runner.get_job_result, job_id, 40)
+        state, output = await _in_thread(runner.get_job_result, job_id, 40)
         if state == "RUNNING":
             return f"job_id={job_id} | status=RUNNING | compaction still running; poll with ask_agy_result"
         return f"job_id={job_id} | status=DONE\n{output}"
@@ -378,7 +398,7 @@ def create_server(
     # --- Purpose-built delegation tools (read-only plan mode by default) ----
 
     @_agent_tool
-    def analyze_files(
+    async def analyze_files(
         folder: str,
         question: str,
         access: FolderAccess,
@@ -412,8 +432,8 @@ def create_server(
             "Be concise, structured, and cite exact file paths and line numbers where helpful.\n\n"
             f"{scope}Question:\n{question}"
         )
-        return _wrap(
-            runner.ask_sync,
+        return await _ask(
+            ctx,
             prompt=prompt,
             folder=folder,
             model=model,
@@ -421,14 +441,13 @@ def create_server(
             timeout_s=timeout_s,
             conversation_id=None,
             caller_model=caller_model,
-            caller=caller_from_context(ctx),
             tool_name="analyze_files",
             effort=effort,
             agent=agent,
         )
 
     @_agent_tool
-    def adversarial_review(
+    async def adversarial_review(
         folder: str,
         focus: str,
         access: FolderAccess,
@@ -459,8 +478,8 @@ def create_server(
             "Group findings by severity (Critical / High / Medium / Low) with concrete fixes.\n\n"
             f"{target_block}Review focus:\n{focus}"
         )
-        return _wrap(
-            runner.ask_sync,
+        return await _ask(
+            ctx,
             prompt=prompt,
             folder=folder,
             model=model,
@@ -468,14 +487,13 @@ def create_server(
             timeout_s=timeout_s,
             conversation_id=None,
             caller_model=caller_model,
-            caller=caller_from_context(ctx),
             tool_name="adversarial_review",
             effort=effort,
             agent=agent,
         )
 
     @_agent_tool
-    def deep_search(
+    async def deep_search(
         folder: str,
         query: str,
         access: FolderAccess,
@@ -503,8 +521,8 @@ def create_server(
             "with exact file paths, symbols, and commits.\n\n"
             f"Investigation query:\n{query}"
         )
-        return _wrap(
-            runner.ask_sync,
+        return await _ask(
+            ctx,
             prompt=prompt,
             folder=folder,
             model=model,
@@ -512,7 +530,6 @@ def create_server(
             timeout_s=timeout_s,
             conversation_id=None,
             caller_model=caller_model,
-            caller=caller_from_context(ctx),
             tool_name="deep_search",
             effort=effort,
             agent=agent,
@@ -616,7 +633,7 @@ def create_server(
     if cfg.enable_npm_tools and not runner.nested():
 
         @mcp.tool()
-        def npm_run(folder: str, task: str, access: FolderAccess) -> str:
+        async def npm_run(folder: str, task: str, access: FolderAccess) -> str:
             """Run an allowlisted npm task inside an allowed project folder.
 
             task: 'install' | 'ci' | 'build' | 'test' | 'lint' (sync)
@@ -624,7 +641,7 @@ def create_server(
             """
             if runner.nested():
                 raise ToolError(NESTED_TEXT)
-            return _wrap(npm_mgr.run, folder, task)
+            return await _in_thread(npm_mgr.run, folder, task)
 
         @mcp.tool()
         def npm_log(folder: str, task: str, lines: int = NPM_LOG_TAIL_DEFAULT) -> str:
@@ -657,16 +674,26 @@ def run_mcp_server(config: BridgeConfig | None = None) -> None:
         # find than a server that failed to start, and applies without a restart.
         log.warning("no folder is allowed yet; run `parlens init` or `parlens allow <folder>`")
 
-    def _cleanup(*_args: Any) -> None:
+    def _cleanup() -> None:
         runner.cleanup_all()
         npm_mgr.cleanup_all()
 
-    atexit.register(_cleanup)
+    def _exit_now() -> None:
+        try:
+            _cleanup()
+        finally:
+            os._exit(0)
+
+    def _on_signal(*_args: Any) -> None:
+        # In a thread, because the main one may hold a lock that the cleanup needs. And without
+        # waiting for the server: it reads stdin until the client closes it.
+        threading.Thread(target=_exit_now, name="parlens-exit", daemon=True).start()
+
     for sig_name in ("SIGTERM", "SIGINT"):
         sig = getattr(signal, sig_name, None)
         if sig is not None:
             try:
-                signal.signal(sig, lambda *_a: (_cleanup(), sys.exit(0)))
+                signal.signal(sig, _on_signal)
             except (OSError, ValueError):
                 pass
 
@@ -685,4 +712,7 @@ def run_mcp_server(config: BridgeConfig | None = None) -> None:
             token=load_or_create_token(cfg.log_dir),
         )
 
-    mcp.run(transport="stdio")
+    try:
+        mcp.run(transport="stdio")
+    finally:
+        _cleanup()
