@@ -21,7 +21,7 @@ from .caller import UNKNOWN_NAME, caller_from_context
 from .config import BridgeConfig, ConfigError, load_config
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
 from .processes import NESTED_TEXT
-from .room import ADDRESSING_RULE, speaker_label
+from .room import ADDRESSING_RULE, room_members, speaker_label
 from .service import ServiceClient, load_or_create_token
 from .permissions import can_ask
 from .runner import AgyRunner, BridgeError, FolderNotAllowed
@@ -552,7 +552,7 @@ def create_server(
     if not runner.nested():
         @mcp.tool()
         def room_list() -> str:
-            """List shared 3-way chat rooms (User + Claude + Antigravity)."""
+            """List the shared chat rooms (the user and two or more agents)."""
             rooms = (_wrap(service.call, "GET", "/api/rooms") or {}).get("rooms") or []
             if not rooms:
                 return "No rooms created yet. Create one from the parlens web UI (Group Room tab)."
@@ -564,7 +564,7 @@ def create_server(
 
         @mcp.tool()
         def room_read(room_id: str, since_seq: int = 0) -> str:
-            """Read messages from a shared 3-way room (optionally only messages after since_seq)."""
+            """Read messages from a shared room (optionally only messages after since_seq)."""
             path = f"/api/rooms/{urllib.parse.quote(room_id, safe='')}/messages?since_seq={max(0, int(since_seq))}"
             data = _wrap(service.call, "GET", path) or {}
             meta, msgs = data.get("room") or {}, data.get("messages") or []
@@ -578,7 +578,7 @@ def create_server(
                 return f"{header}\n(no new messages)"
             lines = [header, ADDRESSING_RULE]
             for m in msgs:
-                lines.append(f"\n#{m['_seq']} [{speaker_label(m)} | {m.get('ts', '')}]\n{m.get('text', '')}")
+                lines.append(f"\n#{m['_seq']} [{speaker_label(m, room_members(meta))} | {m.get('ts', '')}]\n{m.get('text', '')}")
             return "\n".join(lines)
 
         @mcp.tool()

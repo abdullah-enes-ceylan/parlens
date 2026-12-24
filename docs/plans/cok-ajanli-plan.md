@@ -90,14 +90,12 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 
 ## Adım 6: Codex odalarda
 
-`room.py` ve viewer iki ajan varsayıyor. Bulunan yerler:
+`room.py` ve viewer iki ajan varsayıyordu. Durum:
 
-- `ROOM_AGENTS`, `SENDER_OF`, `resolve_targets` (`@agy`, `@claude`, `@all`) ve `{"agy": ..., "claude": ...}` diye elle yazılmış sözlükler.
-- "Diğer ajan" tek kişi sayılıyordu (sıra ve durum notları); 6-0 ile düzeldi.
-- `_run_claude_cli_turn` Claude'a özeldi; 6a ile kalktı. Oturum alanlarının adları `SESSION_FIELDS`'te, yeni ajan oraya eklenir.
-- `_agents_from_meta` eski odalarda Codex ayarı bulamaz; ayarları varsayılana döndürmeden eklemeli.
-- Viewer'da ayar çubuğu, `@` düğmeleri, meşgul durumu ve canlı satır iki ajan için yazılmış.
-- Codex bugün MCP istemcisi olarak odaya "konuk" diye yazıyor; odanın kendi Codex'iyle karışmamalı.
+- `room.py` artık odanın üye listesine göre çalışıyor (6-0, 6a, 6b). Bir ajanın odalara girmesi için `ROOM_AGENTS` tablosuna bir satır yeter: programı, mesajlardaki adı, `@` kısaltması ve sohbet alanları.
+- Eski odalarda üye listesi yok; agy + Claude sayılıyorlar. Ayarı olmayan üye varsayılanı alıyor, diğerlerininki değişmiyor.
+- Viewer'da ayar çubuğu, `@` düğmeleri, meşgul durumu ve canlı satır hâlâ iki ajan için yazılı (6d).
+- Codex bugün MCP istemcisi olarak odaya "konuk" diye yazıyor; odanın kendi Codex'iyle karışmamalı (6c).
 
 Alt adımlar (her biri ayrı dal):
 
@@ -105,7 +103,7 @@ Alt adımlar (her biri ayrı dal):
 | --- | --- | --- |
 | 6-0 | Odadaki sıra ve Durdur hatalarını düzelt; sıra mantığını ikiden fazla ajana uygun yaz (`SharedMessage`, `first_blocked_seq`). _Bitti (24 Aralık)_ | Evet |
 | 6a | Odadaki Claude çalıştırmasını ortak yola (`Backend`) taşı: tek `_run_turn`, agy'nin ve Claude'un turu aynı kod. _Bitti (24 Aralık)_ | Çok az |
-| 6b | Kalan "iki ajan" varsayımlarını "odanın üyeleri"ne çevir | Hayır |
+| 6b | Kalan "iki ajan" varsayımlarını "odanın üyeleri"ne çevir (sunucu tarafı). _Bitti (24 Aralık)_ | Hayır |
 | 6c | Codex'i ekle: `@codex`, ayarlar, oda kurarken üye seçimi, sonradan ekleme ve çıkarma | Evet |
 | 6d | Viewer: üye seçimi, ayar çubuğu, düğme, renk, canlı satır | Evet |
 

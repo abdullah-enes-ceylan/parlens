@@ -1,4 +1,4 @@
-"""3-way shared chat room manager (User + Claude + Antigravity) for parlens."""
+"""Shared chat rooms of the user and two or more agents."""
 
 from __future__ import annotations
 
@@ -13,14 +13,15 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterable
 
 from .backends import (
     AGENT_NAMES,
     CLAUDE_EFFORT_LEVELS,
-    CLAUDE_MODEL_RE,
     WRITE_MODES,
     AgentOutcome,
+    Backend,
+    ClaudeBackend,
     NoReplyError,
     no_reply_text,
 )
@@ -32,7 +33,7 @@ from .runner import (
     CANCELLED_TEXT,
     EFFORT_LEVELS,
     EFFORT_SUFFIX_RE,
-    MODEL_RE,
+    AgyBackend,
     AgyRunner,
     BridgeError,
     truncate,
@@ -40,8 +41,6 @@ from .runner import (
 
 log = logging.getLogger("parlens.room")
 
-MENTION_AGY_RE = re.compile(r"@(agy|antigravity|gemini)\b", re.I)
-MENTION_CLAUDE_RE = re.compile(r"@claude\b", re.I)
 MENTION_ALL_RE = re.compile(r"@(all|herkes|both|ikisi)\b", re.I)
 
 # Error notices are included in agent context, but only this many characters of them.
@@ -51,15 +50,29 @@ MAX_MESSAGE_BYTES = 120_000  # one posted message
 CONTEXT_BYTES = 150_000  # all messages in one prompt; agy takes 180,000 bytes in total
 
 
-ROOM_AGENTS = ("agy", "claude")
-MODE_ORDER = ("plan", "accept-edits", "auto")
-SENDER_OF = {"agy": "antigravity", "claude": "claude"}
-# Where a room keeps an agent's conversation, and the last message the agent has read in it.
-SESSION_FIELDS = {
-    "agy": ("agy_conversation_id", "agy_last_seq"),
-    "claude": ("claude_session_id", "claude_last_seq"),
+@dataclass(frozen=True)
+class RoomAgent:
+    """What rooms need to know about an agent, besides how to run it (its Backend)."""
+
+    backend: type[Backend]
+    sender: str  # its name in the room file
+    mention: re.Pattern[str]
+    session_fields: tuple[str, str]  # where a room keeps its conversation and the last message it read
+
+
+# Every agent a room can have, in the order in which they are listed and take turns. This is the
+# only place in this file to add one to.
+ROOM_AGENTS: dict[str, RoomAgent] = {
+    "agy": RoomAgent(
+        AgyBackend, "antigravity", re.compile(r"@(agy|antigravity|gemini)\b", re.I),
+        ("agy_conversation_id", "agy_last_seq"),
+    ),
+    "claude": RoomAgent(
+        ClaudeBackend, "claude", re.compile(r"@claude\b", re.I), ("claude_session_id", "claude_last_seq"),
+    ),
 }
-AGENT_OF_SENDER = {v: k for k, v in SENDER_OF.items()}
+DEFAULT_MEMBERS = ("agy", "claude")  # also of rooms from before they had a list of members
+MODE_ORDER = ("plan", "accept-edits", "auto")
 # Told to every agent with the transcript, so it doesn't act on a request meant for the other.
 ADDRESSING_RULE = (
     "Lines marked [USER → name] are addressed to that participant. Act only on requests "
@@ -67,7 +80,15 @@ ADDRESSING_RULE = (
 )
 
 
-def speaker_label(msg: dict[str, Any]) -> str:
+def room_members(meta: dict[str, Any]) -> list[str]:
+    """The agents of a room, in the order of ROOM_AGENTS; one that this version doesn't know is left out."""
+    members = meta.get("members")
+    if not isinstance(members, list):
+        members = DEFAULT_MEMBERS
+    return [a for a in ROOM_AGENTS if a in members]
+
+
+def speaker_label(msg: dict[str, Any], members: Iterable[str] = DEFAULT_MEMBERS) -> str:
     """Transcript label for a room message: who wrote it and, for the user, to whom.
 
     [USER → Antigravity], [USER → all], [USER (note)]; plain [USER] for messages saved
@@ -81,11 +102,11 @@ def speaker_label(msg: dict[str, Any]) -> str:
     targets = msg.get("targets")
     if not isinstance(targets, list):
         return "USER"
-    names = [AGENT_NAMES[a] for a in ROOM_AGENTS if a in targets]
-    if not names:
+    if not targets:
         return "USER (note)"
-    if len(names) == len(ROOM_AGENTS):
+    if set(targets) == set(members):
         return "USER → all"
+    names = [AGENT_NAMES.get(a, a) for a in sorted(targets)]
     return f"USER → {', '.join(names)}"
 
 
@@ -97,23 +118,19 @@ def _now_iso() -> str:
     return dt.datetime.now().astimezone().isoformat(timespec="seconds")
 
 
-def resolve_targets(text: str, explicit_target: str | None = None) -> set[str]:
-    """Determine which agents should respond ('agy', 'claude', or both)."""
-    if explicit_target in ("agy", "claude", "both", "none"):
-        if explicit_target == "none":
-            return set()
-        if explicit_target == "both":
-            return {"agy", "claude"}
+def resolve_targets(
+    text: str, explicit_target: str | None = None, members: Iterable[str] = DEFAULT_MEMBERS
+) -> set[str]:
+    """The agents a message is for: all members, or the ones it names (members or not)."""
+    if explicit_target == "none":
+        return set()
+    if explicit_target in ("all", "both"):
+        return set(members)
+    if explicit_target in ROOM_AGENTS:
         return {explicit_target}
-
-    targets: set[str] = set()
     if MENTION_ALL_RE.search(text):
-        return {"agy", "claude"}
-    if MENTION_AGY_RE.search(text):
-        targets.add("agy")
-    if MENTION_CLAUDE_RE.search(text):
-        targets.add("claude")
-    return targets
+        return set(members)
+    return {a for a, info in ROOM_AGENTS.items() if info.mention.search(text)}
 
 
 @dataclass
@@ -162,7 +179,7 @@ def first_blocked_seq(
 
 
 class RoomManager:
-    """Manages shared 3-way rooms stored as JSONL files under <log_dir>/rooms/."""
+    """Manages shared rooms stored as JSONL files under <log_dir>/rooms/."""
 
     def __init__(self, config: BridgeConfig, runner: AgyRunner) -> None:
         self.config = config
@@ -174,7 +191,7 @@ class RoomManager:
         self._cond = threading.Condition()
         self._version = 0
         self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agy-room")
-        # room_id -> {"agy": bool, "claude": bool}
+        # room_id -> agent -> whether a turn of it is running
         self._busy: dict[str, dict[str, bool]] = {}
         # room_id -> agent -> ids of messages that arrived while that agent was busy.
         # They are not lost: the agent's next turn reads every message since its last one.
@@ -235,8 +252,8 @@ class RoomManager:
         rooms = list(index.values())
         for r in rooms:
             rid = r["room_id"]
-            r["busy"] = dict(self._busy.get(rid, {"agy": False, "claude": False}))
-            r["queued"] = self._queued_snapshot(rid)
+            members = r["members"] = room_members(r)
+            r["busy"], r["queued"] = self._busy_snapshot(rid, members), self._queued_snapshot(rid, members)
             r["agents"] = self._agents_from_meta(r)
         rooms.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
         return rooms
@@ -302,31 +319,36 @@ class RoomManager:
         settings["effort"] = level
         return settings, note
 
-    def _default_claude_settings(self) -> dict[str, Any]:
-        effort = str(getattr(self.config, "room_effort", "") or "").strip().lower()
+    def _default_settings(self, agent: str) -> dict[str, Any]:
+        """The settings of an agent other than agy in a new room."""
+        effort = str(self.config.room_effort or "").strip().lower()
+        levels = ROOM_AGENTS[agent].backend.effort_levels
         return {
-            "model": str(getattr(self.config, "room_claude_model", "") or "sonnet"),
-            "effort": effort if effort in CLAUDE_EFFORT_LEVELS else "medium",
+            "model": str(self.config.room_claude_model or "sonnet") if agent == "claude" else None,
+            "effort": effort if effort in levels else "medium",
             "mode": self._default_mode(),
         }
 
     def _agents_from_meta(self, meta: dict[str, Any]) -> dict[str, dict[str, Any]]:
-        """Each agent's settings; rooms created before per-agent settings are read from
+        """Each member's settings; rooms created before per-agent settings are read from
         their old single `mode` / `agy_model` / `claude_model` fields."""
-        agents = meta.get("agents")
-        if isinstance(agents, dict) and all(isinstance(agents.get(a), dict) for a in ROOM_AGENTS):
-            return {a: dict(agents[a]) for a in ROOM_AGENTS}
-        mode = str(meta.get("mode") or "plan")
-        agy_model = meta.get("agy_model") or None
-        m = EFFORT_SUFFIX_RE.match(agy_model) if agy_model else None
-        return {
-            "agy": {"model": agy_model, "effort": m["level"] if m else None, "mode": mode},
-            "claude": {
-                "model": meta.get("claude_model") or self._default_claude_settings()["model"],
-                "effort": self._default_claude_settings()["effort"],
-                "mode": mode,
-            },
-        }
+        saved = meta.get("agents")
+        if not isinstance(saved, dict):
+            saved = {}
+        result: dict[str, dict[str, Any]] = {}
+        for agent in room_members(meta):
+            if isinstance(saved.get(agent), dict):
+                result[agent] = dict(saved[agent])
+                continue
+            model = meta.get(f"{agent}_model") or None
+            if agent == "agy":
+                m = EFFORT_SUFFIX_RE.match(model) if model else None
+                result[agent] = {"model": model, "effort": m["level"] if m else None}
+            else:
+                default = self._default_settings(agent)
+                result[agent] = {"model": model or default["model"], "effort": default["effort"]}
+            result[agent]["mode"] = str(meta.get("mode") or "plan")
+        return result
 
     def room_options(self, refresh: bool = False) -> dict[str, Any]:
         """Choices for the room settings bar."""
@@ -348,12 +370,8 @@ class RoomManager:
 
     def _check_model(self, agent: str, model: str, ids: set[str] | None) -> None:
         """Refuse a model that is malformed (it becomes a command-line argument), blocked or unknown."""
-        if agent == "claude":
-            if not CLAUDE_MODEL_RE.fullmatch(model):
-                raise BridgeError(f"Invalid Claude model: {model!r}")
-            return
-        if not MODEL_RE.fullmatch(model):
-            raise BridgeError(f"Invalid model id: {model!r}")
+        if not ROOM_AGENTS[agent].backend.model_re.fullmatch(model):
+            raise BridgeError(f"Invalid {AGENT_NAMES[agent]} model: {model!r}")
         if self.runner.is_model_blocked(model):
             raise BridgeError(f"Model is blocked by bridge policy: {model}")
         if ids is not None and model not in ids:
@@ -368,11 +386,14 @@ class RoomManager:
         mode: str | None = None,
     ) -> dict[str, Any]:
         """Change one agent's model / effort / mode. Applies from that agent's next turn
-        (a running turn keeps its settings) and posts a note both agents will see."""
+        (a running turn keeps its settings) and posts a note every agent will see."""
         if agent not in ROOM_AGENTS:
             raise BridgeError(f"Invalid agent: {agent!r}. Allowed: {', '.join(ROOM_AGENTS)}")
         if not self._can_run(agent) and (model is not None or effort is not None):
-            raise BridgeError("Claude runs through Claude Desktop (MCP) here; Desktop decides its model.")
+            raise BridgeError(
+                "Claude runs through Claude Desktop (MCP) here; Desktop decides its model." if agent == "claude"
+                else f"{AGENT_NAMES[agent]} CLI not found."
+            )
         if mode is not None and mode not in ALLOWED_MODES:
             raise BridgeError(f"Invalid mode: {mode}. Allowed: {', '.join(MODE_ORDER)}")
 
@@ -381,10 +402,9 @@ class RoomManager:
         ids = self.runner._available_model_ids() if agent == "agy" and (model or effort) else None
         if model:
             self._check_model(agent, model, ids)
-        if agent == "agy" and effort and effort not in EFFORT_LEVELS:
-            raise BridgeError(f"Invalid effort: {effort}. Allowed: {', '.join(EFFORT_LEVELS)}")
-        if agent == "claude" and effort and effort not in CLAUDE_EFFORT_LEVELS:
-            raise BridgeError(f"Invalid effort: {effort}. Allowed: {', '.join(CLAUDE_EFFORT_LEVELS)}")
+        levels = ROOM_AGENTS[agent].backend.effort_levels
+        if effort and effort not in levels:
+            raise BridgeError(f"Invalid effort: {effort}. Allowed: {', '.join(levels)}")
 
         with self._lock:
             index = self._load_index()
@@ -392,6 +412,8 @@ class RoomManager:
             if not meta:
                 raise BridgeError(f"Room not found: {room_id!r}")
             agents = self._agents_from_meta(meta)
+            if agent not in agents:
+                raise BridgeError(f"{AGENT_NAMES[agent]} is not in this room.")
             cur = agents[agent]
             new = dict(cur)
             if model:
@@ -419,7 +441,8 @@ class RoomManager:
             ]
             if changes:
                 agents[agent] = new
-                meta["agents"] = agents
+                saved = meta.get("agents")
+                meta["agents"] = {**(saved if isinstance(saved, dict) else {}), **agents}
                 self._save_index(index)
         if changes:
             self._append_message(room_id, {
@@ -438,27 +461,37 @@ class RoomManager:
         mode: str | None = None,
         agy_model: str | None = None,
         claude_model: str | None = None,
+        members: Iterable[str] = DEFAULT_MEMBERS,
     ) -> dict[str, Any]:
-        """Create a room. Both agents start from the room defaults in config; `mode` /
+        """Create a room. Its agents start from the room defaults in config; `mode` /
         `agy_model` / `claude_model` override them (each agent can be changed later)."""
         cwd = self.runner.check_folder(folder)
+        chosen = set(members)
+        if unknown := sorted(chosen - set(ROOM_AGENTS)):
+            raise BridgeError(f"Unknown agent: {', '.join(unknown)}. Allowed: {', '.join(ROOM_AGENTS)}")
+        if len(chosen) < 2:
+            raise BridgeError("A room needs at least two agents.")
         if mode is not None and mode not in ALLOWED_MODES:
             raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}")
         if agy_model:
             self._check_model("agy", agy_model, self.runner._available_model_ids())
         if claude_model:
             self._check_model("claude", claude_model, None)
-        agy, note = self._default_agy_settings()
-        claude = self._default_claude_settings()
-        if agy_model:
-            agy["model"] = agy_model
+        note = None
+        agents: dict[str, dict[str, Any]] = {}
+        for agent in (a for a in ROOM_AGENTS if a in chosen):
+            if agent == "agy":
+                agents[agent], note = self._default_agy_settings()
+            else:
+                agents[agent] = self._default_settings(agent)
+            if mode:
+                agents[agent]["mode"] = mode
+        if agy_model and "agy" in agents:
             m = EFFORT_SUFFIX_RE.match(agy_model)
-            agy["effort"] = m["level"] if m else agy["effort"]
+            agents["agy"].update(model=agy_model, effort=m["level"] if m else agents["agy"]["effort"])
             note = None
-        if claude_model:
-            claude["model"] = claude_model
-        if mode:
-            agy["mode"] = claude["mode"] = mode
+        if claude_model and "claude" in agents:
+            agents["claude"]["model"] = claude_model
         clean_name = (name or cwd.name).strip()[:80] or cwd.name
         room_id = uuid.uuid4().hex[:10]
         now = _now_iso()
@@ -466,9 +499,9 @@ class RoomManager:
             "room_id": room_id,
             "name": clean_name,
             "folder": str(cwd),
-            "agents": {"agy": agy, "claude": claude},
-            "agy_conversation_id": None,
-            "claude_session_id": None,
+            "members": list(agents),
+            "agents": agents,
+            **{ROOM_AGENTS[a].session_fields[0]: None for a in agents},
             "created_at": now,
             "updated_at": now,
             "message_count": 0,
@@ -490,9 +523,10 @@ class RoomManager:
         if not meta:
             raise BridgeError(f"Room not found: {room_id!r}")
         meta = dict(meta)
-        meta["busy"] = dict(self._busy.get(room_id, {"agy": False, "claude": False}))
-        meta["queued"] = self._queued_snapshot(room_id)
-        meta["live"] = self.live_snapshot(room_id)
+        members = meta["members"] = room_members(meta)
+        meta["busy"] = self._busy_snapshot(room_id, members)
+        meta["queued"] = self._queued_snapshot(room_id, members)
+        meta["live"] = self.live_snapshot(room_id, members)
         meta["agents"] = self._agents_from_meta(meta)
         return meta
 
@@ -548,10 +582,15 @@ class RoomManager:
 
     # --- One turn per room and agent; messages to a busy agent wait --------------
 
-    def _queued_snapshot(self, room_id: str) -> dict[str, list[str]]:
+    def _busy_snapshot(self, room_id: str, members: Iterable[str]) -> dict[str, bool]:
+        with self._lock:
+            slot = self._busy.get(room_id, {})
+            return {a: bool(slot.get(a)) for a in members}
+
+    def _queued_snapshot(self, room_id: str, members: Iterable[str]) -> dict[str, list[str]]:
         with self._lock:
             q = self._queued.get(room_id, {})
-            return {a: [m for m in q.get(a, []) if m] for a in ROOM_AGENTS}
+            return {a: [m for m in q.get(a, []) if m] for a in members}
 
     def _request_turn(self, room_id: str, agent: str, msg_id: str | None = None) -> bool:
         """Start a turn for `agent`, or queue it if that agent is already working in this room
@@ -580,9 +619,9 @@ class RoomManager:
         if not any(queues.values()):
             return []
         agents = self._agents_from_meta(self._load_index().get(room_id) or {})
-        slot = self._busy.setdefault(room_id, {"agy": False, "claude": False})
+        slot = self._busy.setdefault(room_id, {})
         ready: list[str] = []
-        for agent in ROOM_AGENTS:
+        for agent in agents:
             if not queues.get(agent) or slot.get(agent) or self._blocked_seq(room_id, agent, agents) is not None:
                 continue
             queues.pop(agent)
@@ -636,7 +675,7 @@ class RoomManager:
         which it has to wait for another agent: having read it, it would act on it."""
         with self._lock:
             agents = self._agents_from_meta(self._load_index().get(room_id) or {})
-            self._busy.setdefault(room_id, {"agy": False, "claude": False})[agent] = True
+            self._busy.setdefault(room_id, {})[agent] = True
             runs = self._running.setdefault(room_id, {})
             if agent not in runs:  # run directly, not through _claim_ready
                 runs[agent] = self._describe_turn(room_id, agent, agents[agent])
@@ -670,7 +709,7 @@ class RoomManager:
             else:
                 upto = int(run["upto"])
             self._turn_cancel.pop((room_id, agent), None)
-            self._busy.setdefault(room_id, {"agy": False, "claude": False})[agent] = False
+            self._busy.setdefault(room_id, {})[agent] = False
             shared = self._shared.get(room_id, [])
             for msg in shared:
                 if msg.seq <= upto and agent in msg.pending:
@@ -697,6 +736,8 @@ class RoomManager:
         participants are sent (delta mode). This avoids re-sending the whole transcript
         on every turn, which is a significant token cost with long agent sessions.
         """
+        with self._lock:
+            members = room_members(self._load_index().get(room_id) or {})
         all_msgs = [m for m in self.get_messages(room_id) if upto_seq is None or m["_seq"] <= upto_seq]
         last_seq = all_msgs[-1]["_seq"] if all_msgs else 0
         # Plain system notices carry no conversational value; error notices are kept (shortened)
@@ -717,7 +758,8 @@ class RoomManager:
         else:
             msgs = convo[-limit:]
             lines = [
-                "You are participating in a shared 3-way engineering room (User + Claude + Antigravity).",
+                "You are participating in a shared engineering room "
+                f"({' + '.join(['User', *(AGENT_NAMES[a] for a in members)])}).",
                 f"You are replying as {for_agent}. Be concise, collaborative, and build on what others already said.",
                 ADDRESSING_RULE,
                 "",
@@ -741,7 +783,7 @@ class RoomManager:
             if len(raw) > left:
                 text = raw[:left].decode("utf-8", "ignore") + "\n...[truncated]"
             left = max(0, left - len(raw))
-            shown.append(f"[{speaker_label(m)}]: {text}")
+            shown.append(f"[{speaker_label(m, members)}]: {text}")
         lines.extend(reversed(shown))
         lines.extend(self._coordination_notes(room_id, own_sender, all_msgs, last_seq))
         return "\n".join(lines), last_seq
@@ -752,7 +794,7 @@ class RoomManager:
         """Lines the bridge adds on its own (the user never writes them):
         - what the other agents are working on right now, so they don't collide;
         - on a message agents take in turns, who already worked on it."""
-        agent = AGENT_OF_SENDER.get(own_sender)
+        agent = next((a for a, info in ROOM_AGENTS.items() if info.sender == own_sender), None)
         if agent is None:
             return []
         with self._lock:
@@ -811,12 +853,12 @@ class RoomManager:
         target: str | None = None,
     ) -> dict[str, Any]:
         self._check_message(text)
-        self.get_room(room_id)  # raises for an unknown room
-        targets = resolve_targets(text, explicit_target=target)
+        members = self.get_room(room_id)["members"]  # raises for an unknown room
+        named = resolve_targets(text, target, members)
+        targets = named.intersection(members)
         first = self.config.room_all_first
         runnable = sorted(
-            (a for a in ROOM_AGENTS if a in targets and self._can_run(a)),
-            key=lambda a: (a != first, ROOM_AGENTS.index(a)),
+            (a for a in members if a in targets and self._can_run(a)), key=lambda a: a != first
         )
         with self._lock:
             # In one go: no turn may read the message before it is known who has to wait on it.
@@ -830,6 +872,9 @@ class RoomManager:
             for a in runnable:
                 self._queued.setdefault(room_id, {}).setdefault(a, []).append(rec["id"])
         self._start_ready(room_id)
+        for agent in ROOM_AGENTS:
+            if agent in named - targets:
+                self._append_message(room_id, {"sender": "system", "text": f"{AGENT_NAMES[agent]} is not in this room."})
         if "claude" in targets and not self._can_run("claude"):
             # Claude through Claude Desktop (MCP): it has to be asked there.
             self._append_message(room_id, {
@@ -853,13 +898,15 @@ class RoomManager:
     ) -> dict[str, Any]:
         """`sender="guest"` is an MCP client other than Claude (e.g. Codex), shown by `name`."""
         self._check_message(text)
-        self.get_room(room_id)  # raises for an unknown room
+        members = self.get_room(room_id)["members"]  # raises for an unknown room
+        if trigger_agy and "agy" not in members:
+            raise BridgeError("Antigravity is not in this room; post without trigger_agy.")
         guest: dict[str, Any] = {}
         if sender == "guest":
             who = describe_client(name) or {"name": UNKNOWN_NAME}
             guest = {"name": who["name"], "kind": kind if kind in ("codex", "cursor") else "other"}
         rec = self._append_message(room_id, {
-            "sender": sender if sender in ("claude", "antigravity", "user", "guest") else "claude",
+            "sender": sender if sender in {"user", "guest", *(info.sender for info in ROOM_AGENTS.values())} else "claude",
             **guest,
             "model": model or None,
             "text": text.strip(),
@@ -880,8 +927,8 @@ class RoomManager:
         settings, upto, cancel_ev = self._begin_turn(room_id, agent)
         # Read after _begin_turn: a previous turn may have stored a new session / last_seq.
         meta = self.get_room(room_id)
-        session_field, seen_field = SESSION_FIELDS[agent]
-        name, sender = AGENT_NAMES[agent], SENDER_OF[agent]
+        session_field, seen_field = ROOM_AGENTS[agent].session_fields
+        name, sender = AGENT_NAMES[agent], ROOM_AGENTS[agent].sender
         session = meta.get(session_field)
         since = int(meta.get(seen_field) or 0) if session else 0
         started = time.monotonic()
@@ -967,16 +1014,16 @@ class RoomManager:
             self._queued.pop(room_id, None)
             self._shared.pop(room_id, None)
             job_ids = [job for (rid, _agent), job in self._jobs.items() if rid == room_id]
-            for agent in ROOM_AGENTS:
-                if self._busy.get(room_id, {}).get(agent):
+            for agent, busy in self._busy.get(room_id, {}).items():
+                if busy:
                     self._turn_cancel.setdefault((room_id, agent), threading.Event()).set()
         for job_id in job_ids:
             self.runner.cancel_job(job_id)
 
-    def live_snapshot(self, room_id: str) -> dict[str, Any]:
+    def live_snapshot(self, room_id: str, members: Iterable[str]) -> dict[str, Any]:
         """Live progress of the room's running turns, for the room view."""
         with self._lock:
-            jobs = {agent: self._jobs.get((room_id, agent)) for agent in ROOM_AGENTS}
+            jobs = {agent: self._jobs.get((room_id, agent)) for agent in members}
         runs = {run.get("job_id"): run for run in self.runner.live_status()} if any(jobs.values()) else {}
         return {
             agent: {k: runs[job].get(k) for k in ("current", "steps", "elapsed_s", "idle_s", "watchdog_idle_s")}
