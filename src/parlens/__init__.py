@@ -1,3 +1,3 @@
 """parlens: Transparent, cross-platform MCP bridge for Google Antigravity CLI (agy)."""
 
-__version__ = "2.6.0"
+__version__ = "2.7.0"
