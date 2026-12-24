@@ -74,7 +74,7 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 | 3 | **Claude'u hedef yap:** `ask_agent`, yazma kilidi, viewer'da ad ve logo, `doctor`; agy'nin çağıran olması (`parlens init` çıktısına `agy mcp add`, çağıran adı ve logosu). _Bitti (24 Aralık)_ | Orta | 2.2.0 |
 | 4 | Codex denemesi: gerçek çıktı, salt okunur (yeni ve sürdürülen), MCP kapatma, Windows sandbox'ı. _Bitti (24 Aralık)_ | Küçük | - |
 | 5 | **Codex'i hedef yap.** _Bitti (24 Aralık)_ | Orta | 2.3.0 |
-| 6 | Codex'i odalara üçüncü üye olarak ekle (`@codex`) | Büyük | 2.4.0 |
+| 6 | Codex'i odalara üçüncü üye olarak ekle (`@codex`). _Bitti (24 Aralık)_ | Büyük | 2.4.0 |
 
 **Neden önce Claude?** Çalıştırma kodu hazır. 2.2.0 çıkınca Codex kullanan biri Claude'u çağırabilir; istenen iki yönden biri biter.
 
