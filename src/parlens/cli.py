@@ -156,7 +156,7 @@ def client_setup(python_exe: str, config: str | None) -> list[tuple[str, str]]:
         ("Claude Code (run this in a terminal):", f'claude mcp add -s user parlens {env_arg}-- "{python_exe}" -m parlens'),
         ("Codex (add to ~/.codex/config.toml):", "\n".join(codex)),
         (
-            "Antigravity CLI (run this in a terminal; it lets agy hand work to Claude):",
+            "Antigravity CLI (run this in a terminal; it lets agy hand work to Claude and Codex):",
             f'agy mcp add {env_arg.replace("-e ", "--env ", 1)}parlens -- "{python_exe}" -m parlens',
         ),
         (
@@ -223,6 +223,32 @@ def _check_claude(cfg: BridgeConfig) -> None:
         print("                Turned off for MCP clients (disabled_agents).")
 
 
+def _check_codex(cfg: BridgeConfig) -> None:
+    """Optional, so it never makes doctor fail."""
+    from .backends import discover_codex_path
+
+    path = discover_codex_path(cfg.codex_path)
+    if not path:
+        print("Codex CLI     : not found (optional: lets other agents hand work to Codex)")
+        return
+    try:  # uses no quota; a version without this command just can't tell us
+        done = subprocess.run(
+            [path, "login", "status"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, stdin=subprocess.DEVNULL,
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"Codex CLI     : FOUND, BUT NOT WORKING ({path}): {e}")
+        return
+    if "not logged in" in f"{done.stdout}\n{done.stderr}".lower() and not os.environ.get("CODEX_API_KEY"):
+        print(f"Codex CLI     : FOUND, BUT NOT SIGNED IN ({path}); run `codex login` in a terminal")
+    else:
+        print(f"Codex CLI     : OK ({path})")
+    if os.environ.get("CODEX_API_KEY"):  # OPENAI_API_KEY doesn't replace the ChatGPT sign-in
+        print("                CODEX_API_KEY is set: Codex bills that API account instead of your ChatGPT plan.")
+    if "codex" in cfg.disabled_agents:
+        print("                Turned off for MCP clients (disabled_agents).")
+
+
 def _check_service(cfg: BridgeConfig) -> None:
     from .service import ServiceClient
 
@@ -254,6 +280,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
 
     ok = _check_agy(cfg)
     _check_claude(cfg)
+    _check_codex(cfg)
 
     if cfg.allowed_roots:
         print(f"Allowed roots : OK ({len(cfg.allowed_roots)} directories)")

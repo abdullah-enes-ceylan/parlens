@@ -29,10 +29,12 @@ from .backends import (
     Backend,
     BridgeError,
     ClaudeBackend,
+    CodexBackend,
     FolderNotAllowed,
     QuotaError,
     WatchdogError,
     discover_claude_path,
+    discover_codex_path,
     is_quota_error,
     truncate,
 )
@@ -393,6 +395,8 @@ class AgyRunner:
         self.backends: dict[str, Backend] = {"agy": self.agy}
         if claude := discover_claude_path(config.claude_path):
             self.backends["claude"] = ClaudeBackend(claude)
+        if codex := discover_codex_path(config.codex_path):
+            self.backends["codex"] = CodexBackend(codex)
         # turn_id -> live progress of a running agy call (for the viewer)
         self._live: dict[str, dict[str, Any]] = {}
         # turn_id -> the MCP client behind a running call (see caller.py)
@@ -1123,6 +1127,8 @@ class AgyRunner:
                     f"{backend.cli} finished without a result event.\n"
                     f"--- stdout ---\n{shown_out}\n--- stderr ---\n{shown_err}"
                 )
+            if hint := backend.hint(stderr):
+                err_text = f"{hint}\n{err_text}"
             _record("error", status, err_text)
             exc_cls = QuotaError if is_quota_error(f"{stderr}\n{stdout}") else BridgeError
             raise exc_cls(err_text)

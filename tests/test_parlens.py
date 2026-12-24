@@ -175,6 +175,16 @@ def claude_events(text="ok", session="s1", model=None, usage=None, subtype="succ
     return evs
 
 
+def codex_events(text="ok", session="s1", usage=None, error=None, extra=()):
+    """A `codex exec --json` run, as parsed events (shapes captured from codex 0.180.0)."""
+    evs = [{"type": "thread.started", "thread_id": session}, {"type": "turn.started"}, *extra]
+    if error is not None:
+        return evs + [{"type": "error", "message": error}, {"type": "turn.failed", "error": {"message": error}}]
+    evs.append({"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": text, "phase": "final_answer"}})
+    evs.append({"type": "turn.completed", "usage": usage or {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 5}})
+    return evs
+
+
 def fake_exec_stream(events, seen=None, rc=0, err="", raise_exc=None):
     """Stand-in for parlens.room.exec_stream: feeds `events` to on_line, records the call."""
     def _run(cmd, cwd, **kw):
@@ -500,6 +510,133 @@ class TestAgentBackends(unittest.TestCase):
         gone[-1]["errors"] = ["No conversation found with session ID: s9"]
         self.assertIn("No conversation found", self._claude(gone, rc=1).text)
 
+    def _codex_cmd(self, windows: bool = True, home: str = "nowhere", **req):
+        from parlens.backends import AgentRequest, CodexBackend
+
+        with mock.patch("parlens.backends.IS_WINDOWS", windows), mock.patch.dict(os.environ, {"CODEX_HOME": home}):
+            return CodexBackend("codex").command(AgentRequest(**{"prompt": "--help me", **req}))
+
+    def test_codex_command(self) -> None:
+        call = self._codex_cmd(mode="plan", session="s1", model="gpt-6-luna", effort="high")
+        cmd = call.cmd
+        self.assertEqual((call.stdin, cmd[-1]), ("--help me", "-"))
+        self.assertNotIn("--help me", cmd)
+        self.assertEqual(call.env["PARLENS_NESTED"], "1")
+        self.assertEqual((cmd[cmd.index("--model") + 1], cmd[cmd.index("--effort") + 1]), ("gpt-6-luna", "high"))
+        # `codex exec resume` has no --sandbox of its own, so it must come before.
+        self.assertLess(cmd.index("--sandbox"), cmd.index("resume"))
+        self.assertEqual(cmd[cmd.index("resume") + 1], "s1")
+        for mode, sandbox in (("plan", "read-only"), ("something-new", "read-only"),
+                              ("accept-edits", "workspace-write"), ("auto", "workspace-write")):
+            cmd = self._codex_cmd(mode=mode).cmd
+            with self.subTest(mode=mode):
+                self.assertEqual(cmd[cmd.index("--sandbox") + 1], sandbox)
+                # An allow rule in a .rules file runs its command outside the sandbox, and a
+                # user's MCP servers are not in the sandbox at all.
+                self.assertIn("--ignore-rules", cmd)
+                self.assertIn("--ignore-user-config", cmd)
+                self.assertIn("approval_policy=never", cmd)
+                # Its background git keeps the output open long after Codex has ended.
+                self.assertEqual(cmd[cmd.index("--disable") + 1], "plugins")
+                self.assertNotIn("resume", cmd)
+                self.assertFalse([a for a in cmd if '"' in a], "npm's codex.cmd would garble quotes")
+
+    def test_codex_is_told_what_the_run_allows(self) -> None:
+        # Without a note Codex often answered a read-only request without opening a file, and
+        # after a read-only turn it would not write when it was allowed to.
+        def note(mode: str) -> str:
+            found = [a for a in self._codex_cmd(mode=mode, session="s1").cmd if a.startswith("developer_instructions=")]
+            self.assertEqual(len(found), 1)
+            self.assertNotRegex(found[0], r'["%&|<>^!]')  # special in a .cmd file
+            return found[0]
+
+        self.assertIn("read-only run", note("plan"))
+        self.assertIn("may change files", note("accept-edits"))
+        self.assertEqual(note("auto"), note("accept-edits"))
+
+    def test_codex_windows_sandbox(self) -> None:
+        # Without this setting Codex refuses every command, and --ignore-user-config drops the user's.
+        with tempfile.TemporaryDirectory() as tmp:
+            config = Path(tmp) / "config.toml"
+            for text, expected in (
+                (None, "unelevated"), ('[windows]\nsandbox = "elevated"\n', "elevated"), ("broken = [", "unelevated"),
+                ('[windows]\nsandbox = "x y"\n', "unelevated"), ("windows = 3\n", "unelevated"),
+            ):
+                with self.subTest(config=text):
+                    if text is not None:
+                        config.write_text(text, encoding="utf-8")
+                    self.assertIn(f"windows.sandbox={expected}", self._codex_cmd(home=tmp).cmd)
+            self.assertNotIn("windows.sandbox", " ".join(self._codex_cmd(windows=False, home=tmp).cmd))
+
+    def _codex(self, events: list[dict], rc: int = 0):
+        from parlens.backends import AgentRequest, CodexBackend
+
+        codex = CodexBackend("codex")
+        stream = codex.new_stream()
+        labels = [stream.feed(json.dumps(ev)) for ev in events]
+        self.assertEqual(stream.feed("not json"), (None, False))
+        return codex.outcome(stream, rc, "", AgentRequest("x")), stream, labels
+
+    def test_codex_outcome(self) -> None:
+        shell = r'"C:\WINDOWS\System32\WindowsPowerShell\v1.0\powershell.exe" -Command \'git log -1\''
+        item = lambda state, **kw: {"type": f"item.{state}", "item": {"id": "i", **kw}}
+        extra = [
+            item("completed", type="error", message="Model metadata not found.", severity="warning"),
+            item("started", type="tool_call", tool="exec"),
+            item("started", type="command_execution", command=shell, status="in_progress"),
+            item("completed", type="command_execution", command=shell, status="completed", exit_code=0),
+            item("completed", type="tool_call", tool="exec"),
+            item("completed", type="agent_message", text="Let me look.", phase="commentary"),
+            item("completed", type="file_change", changes=[{"path": "C:\\p\\a.txt", "kind": "add"}], status="completed"),
+            {"type": "error", "message": "Reconnecting... 1/5 (timeout)"},  # it goes on after this
+        ]
+        end, stream, labels = self._codex(codex_events("hello", session="s9", extra=extra))
+        self.assertEqual((end.status, end.text, end.session, end.error), ("SUCCESS", "hello", "s9", ""))
+        self.assertEqual((end.tokens, end.cache_tokens), (25, 80))  # its input count includes the cache
+        self.assertEqual(stream.steps, 2)  # the command and the edit
+        shown = " | ".join(str(label) for label, _ in labels)
+        self.assertIn("git log -1", shown)
+        self.assertNotIn("powershell", shown)
+        self.assertIn("a.txt", shown)
+        self.assertEqual(stream.partial_text, "Let me look.\n\nhello")
+        # Without a phase the last message is the answer.
+        plain = codex_events("the end", extra=[item("completed", type="agent_message", text="first")])
+        del plain[-2]["item"]["phase"]
+        self.assertEqual(self._codex(plain)[0].text, "the end")
+
+    def test_codex_command_labels(self) -> None:
+        from parlens.backends import describe_codex_item
+
+        for command, shown in (
+            ("""/bin/bash -lc 'git commit -m "x"'""", 'git commit -m "x"'), ("bash -lc ls", "ls"),
+            ("git log -c 5", "git log -c 5"), ("""'a' 'b'""", """'a' 'b'"""), ("", ""),
+        ):
+            with self.subTest(command=command):
+                self.assertEqual(describe_codex_item({"type": "command_execution", "command": command}), f"command: {shown}")
+
+    def test_codex_failure(self) -> None:
+        end = self._codex(codex_events(error="You've hit your usage limit."), rc=1)[0]
+        self.assertEqual((end.status, end.text), ("ERROR", "You've hit your usage limit."))
+        self.assertIn("usage limit", end.error)
+        # The server's own JSON error is unpacked, and text written before the failure is kept.
+        packed = json.dumps({"type": "error", "error": {"message": "Invalid value: 'banana'."}, "status": 400})
+        said = {"type": "item.completed", "item": {"type": "agent_message", "text": "half an answer"}}
+        end = self._codex(codex_events(error=packed, extra=[said]), rc=1)[0]
+        self.assertEqual(end.error, "Invalid value: 'banana'.")
+        self.assertIn("half an answer", end.text)
+        self.assertIn("banana", end.text)
+        self.assertIsNone(self._codex(codex_events("x")[:2], rc=1)[0])  # it ended in the middle
+        self.assertIsNone(self._codex([], rc=1)[0])
+
+    def test_codex_explains_errors_that_come_before_any_event(self) -> None:
+        from parlens.backends import CodexBackend
+
+        hint = CodexBackend("codex").hint
+        self.assertIn("still working", hint("Error: thread/resume failed: thread 01a2 already has an active writer (code"))
+        self.assertIn("omit conversation_id", hint("thread/resume failed: no rollout found for thread id 01a2 (code -32600)"))
+        self.assertIn("codex login", hint("Not logged in. Please run codex login"))
+        self.assertEqual(hint("something else"), "")
+
     def test_events_say_which_agent_ran(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
@@ -530,7 +667,8 @@ class TestAskAgent(unittest.TestCase):
         self.work = self.root / "work"
         (self.work / "sub").mkdir(parents=True)
         self.cfg = BridgeConfig(
-            agy_path=sys.executable, claude_path=sys.executable, allowed_roots=[self.root], log_dir=self.root / "logs",
+            agy_path=sys.executable, claude_path=sys.executable, codex_path=sys.executable,
+            allowed_roots=[self.root], log_dir=self.root / "logs",
         )
         self.events: list[dict] = []
 
@@ -605,11 +743,13 @@ class TestAskAgent(unittest.TestCase):
 
         found = tools()
         for name in ("ask_agent", "ask_agent_start", "deep_search", "analyze_files", "adversarial_review"):
-            self.assertEqual(agents(found[name]), ["agy", "claude"], name)
+            self.assertEqual(agents(found[name]), ["agy", "claude", "codex"], name)
         self.assertEqual(found["ask_agent"].input_schema["properties"]["mode"]["default"], "plan")
         self.assertEqual(found["deep_search"].input_schema["properties"]["agent"]["default"], "agy")
         self.assertNotIn("agent", found["ask_agy"].input_schema["properties"])
         self.cfg.disabled_agents = ["claude"]
+        self.assertEqual(agents(tools()["ask_agent"]), ["agy", "codex"])
+        self.cfg.disabled_agents = ["claude", "codex"]
         found = tools()
         self.assertNotIn("ask_agent", found)  # ask_agy is enough
         self.assertEqual(agents(found["deep_search"]), ["agy"])
@@ -645,6 +785,54 @@ class TestAskAgent(unittest.TestCase):
         self.assertIn("claude", convs)
         modes = [s["cmd"][s["cmd"].index("--permission-mode") + 1] for s in seen]
         self.assertEqual(modes, ["dontAsk", "acceptEdits", "dontAsk"])
+
+    def test_codex_answers_and_is_read_only_by_default(self) -> None:
+        runner, seen = self._runner(default_model="gemini-x", default_effort="none", fallback_models=["gemini-y"]), []
+        run = self._claude_run(seen, codex_events("hi from codex", session=SESSION))
+        with mock.patch.object(runner, "_exec_stream", side_effect=run):
+            out = runner.ask_sync("hello", str(self.work), agent="codex", tool_name="ask_agent")
+            runner.ask_sync("more", str(self.work), agent="codex", mode="accept-edits", conversation_id=SESSION)
+        self.assertIn("<<< Codex response:\nhi from codex", out)
+        self.assertIn(f"conversation_id={SESSION}", out)
+        self.assertIn("tokens=25 (cache=80)", out)
+        first, second = (s["cmd"] for s in seen)
+        self.assertEqual(first[first.index("--sandbox") + 1], "read-only")
+        for agy_only in ("--model", "--effort"):  # defaults meant for agy
+            self.assertNotIn(agy_only, first)
+        self.assertEqual(second[second.index("--sandbox") + 1], "workspace-write")
+        self.assertEqual(second[second.index("resume") + 1], SESSION)
+        self.assertEqual({e["agent"] for e in self.events}, {"codex"})
+        self.assertEqual({e["sender"] for e in self.events if e["event"] == "response"}, {"codex"})
+
+    def test_codex_errors_reach_the_caller(self) -> None:
+        runner, seen = self._runner(fallback_models=["gemini-y"]), []
+        limit = self._claude_run(seen, codex_events(error="You've hit your usage limit: rate limit"))
+        with mock.patch.object(runner, "_exec_stream", side_effect=limit), \
+                self.assertRaisesRegex(BridgeError, "usage limit"):
+            runner.ask_sync("hello", str(self.work), agent="codex")
+        self.assertEqual(len(seen), 1)  # no fallback to an agy model
+        busy = (1, "", "Error: thread/resume failed: thread x already has an active writer")
+        with mock.patch.object(runner, "_exec_stream", return_value=busy), \
+                self.assertRaisesRegex(BridgeError, "(?s)still working.*active writer"):
+            runner.ask_sync("hello", str(self.work), agent="codex", conversation_id=SESSION)
+        with self.assertRaisesRegex(BridgeError, "effort"):
+            runner.ask_sync("hello", str(self.work), agent="codex", effort="none")
+
+    def test_codex_is_found(self) -> None:
+        from parlens.backends import discover_codex_path
+
+        name = "codex.exe" if sys.platform == "win32" else "codex"
+        local = self.root / "Programs/OpenAI/Codex/bin" if sys.platform == "win32" else self.root / ".local/bin"
+        local.mkdir(parents=True)
+        (local / name).write_text("stub", encoding="utf-8")
+        env = {"PATH": "", "LOCALAPPDATA": str(self.root), "APPDATA": str(self.root / "none")}
+        with mock.patch.dict(os.environ, env), mock.patch.object(Path, "home", return_value=self.root):
+            self.assertEqual(discover_codex_path(), str(local / name))
+        self.assertEqual(discover_codex_path(sys.executable), sys.executable)
+        path = self.root / "c.json"
+        path.write_text(json.dumps({"codex_path": "x/codex", "disabled_agents": ["codex"], "log_dir": str(self.root / "l")}), encoding="utf-8")
+        cfg = load_config(path)
+        self.assertEqual((cfg.codex_path, cfg.disabled_agents), ("x/codex", ["codex"]))
 
     # --- two agents changing the same files ---
 
@@ -774,6 +962,41 @@ class TestAskAgent(unittest.TestCase):
         self.assertIn("ANTHROPIC_API_KEY", doctor('{"loggedIn": true}', env={"ANTHROPIC_API_KEY": "x"}))
         self.cfg.disabled_agents = ["claude"]
         self.assertIn("disabled_agents", doctor('{"loggedIn": true}'))
+
+    def test_doctor_checks_codex(self) -> None:
+        import contextlib
+        import io
+
+        from parlens import cli
+
+        def doctor(stderr: str, rc: int = 0, env: dict | None = None) -> str:
+            out = io.StringIO()
+            done = subprocess.CompletedProcess([], rc, "", stderr)
+            with mock.patch("subprocess.run", return_value=done), contextlib.redirect_stdout(out), \
+                    mock.patch.dict(os.environ, env or {}):
+                if not env:
+                    os.environ.pop("CODEX_API_KEY", None)
+                cli._check_codex(self.cfg)
+            return out.getvalue()
+
+        self.assertIn("OK", doctor("Logged in using ChatGPT"))
+        self.assertNotIn("API", doctor("Logged in using ChatGPT"))
+        self.assertIn("NOT SIGNED IN", doctor("WARNING: something\nNot logged in", 1))
+        self.assertIn("OK", doctor("unknown command", 2))  # a version that can't say
+        # Tried: OPENAI_API_KEY does not replace the ChatGPT sign-in, CODEX_API_KEY does.
+        self.assertIn("CODEX_API_KEY", doctor("Logged in using ChatGPT", env={"CODEX_API_KEY": "x"}))
+        self.cfg.disabled_agents = ["codex"]
+        self.assertIn("disabled_agents", doctor("Logged in using ChatGPT"))
+
+    def test_viewer_knows_every_agent(self) -> None:
+        from parlens.backends import AGENT_NAMES
+        from parlens.config import KNOWN_AGENTS
+        from parlens.viewer import HTML_PAGE
+
+        self.assertEqual(set(KNOWN_AGENTS), set(AGENT_NAMES))
+        table = re.search(r"const AGENTS = \{.*?\};", HTML_PAGE, re.S).group(0)
+        for agent, name in AGENT_NAMES.items():
+            self.assertRegex(table, rf'{agent}: \{{ name: "{name}"')
 
 
 class TestNestedAgents(unittest.TestCase):

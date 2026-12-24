@@ -1809,7 +1809,11 @@ function roleMark(cls, kind) {
 }
 
 // The agent an event was sent to or came from. Older events have no `agent`: all agy's.
-const AGENTS = { agy: { name: "Antigravity", logo: "antigravity" }, claude: { name: "Claude", logo: "claude" } };
+const AGENTS = {
+  agy: { name: "Antigravity", logo: "antigravity" },
+  claude: { name: "Claude", logo: "claude" },
+  codex: { name: "Codex", logo: "codex" },
+};
 function agentOf(ev) {
   const id = ev.agent || "agy";
   return AGENTS[id] || { name: String(id), logo: "other" };

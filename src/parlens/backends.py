@@ -10,6 +10,7 @@ import json
 import os
 import re
 import shutil
+import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -19,7 +20,7 @@ from .processes import agent_env
 
 # Agent id -> the name people see. Logged events carry the id as `agent`; older ones have none
 # and are all agy's.
-AGENT_NAMES = {"agy": "Antigravity", "claude": "Claude"}
+AGENT_NAMES = {"agy": "Antigravity", "claude": "Claude", "codex": "Codex"}
 # Modes that let an agent change files or run commands.
 WRITE_MODES = ("accept-edits", "auto")
 
@@ -127,6 +128,10 @@ class Backend:
         """None: it ended without a usable result; the caller reports the exit code and output."""
         raise NotImplementedError
 
+    def hint(self, stderr: str) -> str:
+        """What to do about an error the CLI only wrote to stderr, if we know."""
+        return ""
+
 
 # --- agy ---------------------------------------------------------------------------------
 
@@ -233,20 +238,21 @@ CLAUDE_READ_ONLY = (
 )
 
 
-def discover_claude_path(configured: str | None = None) -> str | None:
-    """Locate Claude Code CLI (`claude`) if installed."""
+def _find_cli(name: str, configured: str | None, candidates: list[Path]) -> str | None:
+    """The configured program, else the one on PATH, else the first usual place that has it."""
     if configured:
         p = Path(configured).expanduser()
         if p.is_file():
             return str(p)
-        found = shutil.which(configured)
-        if found:
+        if found := shutil.which(configured):
             return found
-
-    found = shutil.which("claude")
-    if found:
+    if found := shutil.which(name):
         return found
+    return next((str(c) for c in candidates if c.is_file()), None)
 
+
+def discover_claude_path(configured: str | None = None) -> str | None:
+    """Locate Claude Code CLI (`claude`) if installed."""
     candidates: list[Path] = []
     if IS_WINDOWS:
         appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
@@ -264,10 +270,7 @@ def discover_claude_path(configured: str | None = None) -> str | None:
             Path("/usr/local/bin/claude"),
             Path("/opt/homebrew/bin/claude"),
         ])
-    for cand in candidates:
-        if cand.is_file():
-            return str(cand)
-    return None
+    return _find_cli("claude", configured, candidates)
 
 
 def claude_turn_env() -> dict[str, str]:
@@ -465,3 +468,226 @@ class ClaudeBackend(Backend):
             model=model,
             note=claude_model_mismatch(req.model, model) or "",
         )
+
+
+# --- Codex -------------------------------------------------------------------------------
+
+# Levels `codex exec --effort` accepts for its current models.
+CODEX_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+# Flags of every run (each one tried with codex 0.180.0). No value is quoted: npm installs
+# Codex as a .cmd file on Windows, and cmd.exe would garble the quotes.
+CODEX_FLAGS = (
+    "--json",
+    "--skip-git-repo-check",
+    # An allow rule in a .rules file runs its command outside the sandbox: a read-only run
+    # changed files that way.
+    "--ignore-rules",
+    # No MCP servers of the user: they run outside the sandbox. AGENTS.md is still read.
+    "--ignore-user-config",
+    # On first use Codex fetches its plugin list with a background git, which keeps the
+    # output open, so the run would seem to go on long after Codex has ended.
+    "--disable", "plugins",
+    # Nobody can answer a question here.
+    "-c", "approval_policy=never",
+)
+# The shell Codex puts around a command, e.g. `"C:\\...\\powershell.exe" -Command 'git log'`.
+# The sandbox decides what is possible; this only tells Codex. Without it, Codex often took
+# "read-only" to mean that it can't look at files either and answered without opening one (6 of
+# 6 tries, none with the note). It stays in the conversation, so a run with write access has to
+# take it back, or Codex refuses to write there.
+CODEX_READ_ONLY_NOTE = (
+    "This is a read-only run. You can read files, search, and run commands that only read, such as "
+    "git log; use them to look at the folder before you answer. Anything that changes files is "
+    "refused, so do not try; describe the changes in your reply instead."
+)
+CODEX_WRITE_NOTE = (
+    "This run may change files in the folder. If an earlier turn of this conversation was "
+    "read-only, that no longer applies."
+)
+_SHELL = r"(?:powershell|pwsh|bash|zsh|sh|cmd)(?:\.exe)?"
+CODEX_SHELL_RE = re.compile(rf'(?:"[^"]*{_SHELL}"|\S*{_SHELL})\s+(?:-Command|-lc|-c|/c)\s+(.+)', re.S | re.I)
+
+
+def discover_codex_path(configured: str | None = None) -> str | None:
+    """Locate Codex CLI (`codex`) if installed."""
+    if IS_WINDOWS:
+        appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
+        localapp = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
+        candidates = [
+            localapp / "Programs" / "OpenAI" / "Codex" / "bin" / "codex.exe",
+            appdata / "npm" / "codex.cmd",
+        ]
+    else:
+        candidates = [
+            Path.home() / ".local" / "bin" / "codex",
+            Path("/usr/local/bin/codex"),
+            Path("/opt/homebrew/bin/codex"),
+        ]
+    return _find_cli("codex", configured, candidates)
+
+
+def codex_windows_sandbox() -> str:
+    """The kind of sandbox Codex uses on Windows.
+
+    It must be passed: --ignore-user-config drops the user's choice, and without one Codex
+    refuses every command. "unelevated" needs no setup, so it is used if there is no choice.
+    """
+    home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
+    try:
+        chosen = tomllib.loads((home / "config.toml").read_text(encoding="utf-8"))["windows"]["sandbox"]
+    except (OSError, ValueError, KeyError, TypeError):
+        chosen = None
+    return chosen if chosen in ("elevated", "unelevated") else "unelevated"
+
+
+def describe_codex_item(item: dict[str, Any]) -> str | None:
+    """Short live-step text for something Codex does; None if there is nothing new to say."""
+    kind = item.get("type")
+    if kind == "command_execution":
+        command = str(item.get("command") or "")
+        if inner := CODEX_SHELL_RE.fullmatch(command):
+            command = inner[1].strip()
+            if len(command) > 1 and command[0] == command[-1] and command[0] in "'\"":
+                command = command[1:-1]
+        return f"command: {_short(command, 80)}"
+    if kind == "file_change":
+        changes = [c for c in item.get("changes") or [] if isinstance(c, dict)]
+        names = [re.split(r"[\\/]", str(c.get("path") or ""))[-1] for c in changes]
+        return f"editing: {_short(', '.join(names), 80)}"
+    if kind == "web_search":
+        return f"web search: {_short(item.get('query'), 80)}"
+    if kind == "agent_message":
+        return "writing the reply"
+    return "thinking" if kind == "reasoning" else None
+
+
+def _codex_error(message: Any) -> str:
+    """The text of an error; the server's own ones arrive as JSON inside a string."""
+    text = str(message or "").strip()
+    try:
+        inner = json.loads(text)["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        return text
+    return str(inner or text)
+
+
+class CodexStream:
+    """Incremental parser for `codex exec --json` (one JSON event per line).
+
+    thread.started (thread_id), turn.started, item.started / item.completed (item.type:
+    agent_message, command_execution, file_change, reasoning, ...), then turn.completed
+    (usage) or turn.failed (error). An `error` event or item alone is not the end: Codex
+    reports warnings and reconnects that way and goes on.
+    """
+
+    def __init__(self) -> None:
+        self.session_id: str | None = None
+        self.messages: list[tuple[str, str]] = []  # (phase, text)
+        self.steps = 0
+        self.usage: dict[str, Any] = {}
+        self.completed = False
+        self.failure: str | None = None  # why the turn failed
+
+    def feed(self, line: str) -> tuple[str | None, bool]:
+        """Consume one line; return (label for the live view or None, whether a step finished)."""
+        try:
+            ev = json.loads(line)
+        except ValueError:
+            return None, False
+        if not isinstance(ev, dict):
+            return None, False
+        kind = ev.get("type")
+        if kind == "thread.started":
+            self.session_id = str(ev.get("thread_id") or "") or None
+            return "thinking", False
+        if kind == "turn.completed":
+            self.completed = True
+            self.usage = ev["usage"] if isinstance(ev.get("usage"), dict) else {}
+            return "finishing", False
+        if kind == "turn.failed":
+            error = ev.get("error")
+            self.failure = _codex_error(error.get("message") if isinstance(error, dict) else error) or "unknown error"
+            return "finishing", False
+        if kind == "error":
+            return _short(ev.get("message")), False
+        item = ev.get("item")
+        if not isinstance(item, dict):
+            return None, False
+        label = describe_codex_item(item)
+        if kind != "item.completed":
+            return label, False
+        if item.get("type") == "agent_message":
+            if text := str(item.get("text") or "").strip():
+                self.messages.append((str(item.get("phase") or ""), text))
+            return label, False
+        done = item.get("type") in ("command_execution", "file_change", "web_search", "mcp_tool_call")
+        self.steps += done
+        return label, done
+
+    @property
+    def partial_text(self) -> str:
+        return "\n\n".join(text for _, text in self.messages)
+
+    @property
+    def answer(self) -> str:
+        """The final answer without the remarks made on the way to it."""
+        final = [text for phase, text in self.messages if phase == "final_answer"]
+        return "\n\n".join(final) if final else (self.messages[-1][1] if self.messages else "")
+
+
+class CodexBackend(Backend):
+    id = "codex"
+    cli = "codex"
+    effort_levels = CODEX_EFFORT_LEVELS
+
+    def __init__(self, path: str) -> None:
+        self.path = path
+
+    def command(self, req: AgentRequest) -> AgentCommand:
+        cmd = [self.path, "exec", *CODEX_FLAGS]
+        # Always passed, so read-only also holds for a conversation that started with write
+        # access. "auto" gets no more than the workspace either.
+        writes = req.mode in WRITE_MODES
+        cmd += ["--sandbox", "workspace-write" if writes else "read-only"]
+        cmd += ["-c", f"developer_instructions={CODEX_WRITE_NOTE if writes else CODEX_READ_ONLY_NOTE}"]
+        if IS_WINDOWS:
+            cmd += ["-c", f"windows.sandbox={codex_windows_sandbox()}"]
+        if req.model:
+            cmd += ["--model", req.model]
+        if req.effort:
+            cmd += ["--effort", req.effort]
+        if req.session:
+            cmd += ["resume", req.session]
+        return AgentCommand([*cmd, "-"], req.prompt, agent_env())  # "-": the prompt comes on stdin
+
+    def new_stream(self) -> CodexStream:
+        return CodexStream()
+
+    def outcome(self, stream: CodexStream, returncode: int, stdout: str, req: AgentRequest) -> AgentOutcome | None:
+        if stream.failure is not None:
+            said = stream.partial_text
+            return AgentOutcome(
+                status="ERROR", text=f"{said}\n\n{stream.failure}" if said else stream.failure,
+                session=stream.session_id, error=stream.failure,
+            )
+        if not stream.completed:
+            return None
+        used, cached, written = (
+            stream.usage.get(k) for k in ("input_tokens", "cached_input_tokens", "output_tokens")
+        )
+        return AgentOutcome(
+            status="SUCCESS", text=stream.answer, session=stream.session_id,
+            # Codex counts the cached tokens as input too.
+            tokens=None if used is None else max(0, int(used) - int(cached or 0)) + int(written or 0),
+            cache_tokens=cached,
+        )
+
+    def hint(self, stderr: str) -> str:
+        text = (stderr or "").lower()
+        if "active writer" in text:
+            return "Codex is still working in this conversation. Wait until it is done, or omit conversation_id to start a new one."
+        if "no rollout found" in text:
+            return "Codex doesn't know this conversation (any more); omit conversation_id to start a new one."
+        if "not logged in" in text:
+            return "Codex is not signed in. The user has to run `codex login` in a terminal."
+        return ""

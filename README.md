@@ -2,7 +2,7 @@
 
 > **Your agents talk. You see everything.**
 
-**Cross-platform MCP bridge that lets Claude, Codex, Cursor, Antigravity and other MCP clients hand work to Google Antigravity CLI (`agy`) and Claude Code** — featuring quota-aware model fallback, cancellable background jobs, purpose-built delegation tools, optional allowlisted `npm` runners, and a **zero-dependency live web viewer**.
+**Cross-platform MCP bridge that lets Claude, Codex, Cursor, Antigravity and other MCP clients hand work to Google Antigravity CLI (`agy`), Claude Code and Codex** — featuring quota-aware model fallback, cancellable background jobs, purpose-built delegation tools, optional allowlisted `npm` runners, and a **zero-dependency live web viewer**.
 
 ---
 
@@ -13,7 +13,7 @@
 - **No 60-second MCP Timeout Failures:** Long-running tasks use `ask_agy_start` + `ask_agy_result` + `ask_agy_cancel` + `ask_agy_list` so clients with short MCP call timeouts never drop work.
 - **Quota-Aware Model Fallback:** Configure `fallback_models` and `quota_cooldown_s`; when a model hits rate/quota limits, Parlens places it on cooldown and retries automatically with the next candidate.
 - **Purpose-Built Delegation Tools:** Beyond raw `ask_agy`, expose `analyze_files`, `adversarial_review`, and `deep_search` (all read-only `plan` mode by default) plus `agy_conversations` and `agy_stats` for session resumption and usage visibility.
-- **Hand Work to Claude Too:** With the `claude` CLI installed, `ask_agent` lets Codex, agy or any other MCP client give Claude a task, read-only unless asked otherwise. One agent is in charge; the ones it calls can't call further agents.
+- **Hand Work to Claude and Codex Too:** With the `claude` or `codex` CLI installed, `ask_agent` lets any MCP client (Claude, Codex, agy, Cursor, ...) give them a task, read-only unless asked otherwise. One agent is in charge; the ones it calls can't call further agents.
 - **Security by Default:** Strict `allowed_roots` sandboxing (`resolve(strict=True)` + `is_relative_to`), `shell=False` everywhere, regex validation on models & UUIDs, quota blocklist (`blocked_model_patterns`), prompts starting with `/` can't run agy slash commands, and read-only `plan` mode as default.
 - **Cross-Platform:** Works on Windows, macOS, and Linux with clean process-tree termination (`taskkill /T /F` on Windows, `killpg` on POSIX).
 
@@ -24,6 +24,7 @@
 - Python **3.11+**
 - Authenticated **Google Antigravity CLI (`agy`)** installed on your `PATH` (or configured via `agy_path`)
 - Optional: a signed-in **Claude Code** CLI (`claude`), to hand work to Claude and for rooms
+- Optional: a signed-in **Codex** CLI (`codex`), to hand work to Codex
 - Any MCP client (Claude Desktop, Claude Code, Codex, Cursor, etc.)
 
 ---
@@ -89,7 +90,7 @@ args = ["-m", "parlens"]
 tool_timeout_sec = 3600  # Codex stops a tool after 60 seconds by default
 ```
 
-**Antigravity CLI** (in a terminal; it lets agy hand work to Claude):
+**Antigravity CLI** (in a terminal; it lets agy hand work to Claude and Codex):
 ```bash
 agy mcp add parlens -- /path/to/.venv/bin/python -m parlens
 ```
@@ -112,7 +113,7 @@ agy mcp add parlens -- /path/to/.venv/bin/python -m parlens
 parlens doctor
 ```
 
-This checks that `agy` works and is signed in, which folders are allowed, whether the `claude` CLI is there and signed in (optional), and whether the running service has the same version and log folder.
+This checks that `agy` works and is signed in, which folders are allowed, whether the `claude` and `codex` CLIs are there and signed in (optional), and whether the running service has the same version and log folder.
 
 *(Existing setups pointing directly to `python server.py` continue to work via the root compatibility shim.)*
 
@@ -170,7 +171,7 @@ Features included in the viewer:
 | --- | --- |
 | `ask_agy` | Run a synchronous Antigravity task (`plan`, `accept-edits`, or `auto`). |
 | `ask_agy_start` | Start a background task immediately and return `job_id`. |
-| `ask_agent` | Give a task to a chosen agent, `agy` or `claude`, and wait for the answer (`plan` by default). Only there when the `claude` CLI is installed. |
+| `ask_agent` | Give a task to a chosen agent, `agy`, `claude` or `codex`, and wait for the answer (`plan` by default). Only there when the `claude` or `codex` CLI is installed. |
 | `ask_agent_start` | The same in the background; returns a `job_id` at once. |
 | `ask_agy_result` | Poll a background job of any agent (waits up to 45s per call). |
 | `ask_agy_cancel` | Cancel a running background job and terminate its process tree. |
@@ -235,6 +236,8 @@ Claude as a target: `ask_agent` runs `claude -p` with your own Claude Code sign-
 
 Read-only for Claude (`plan`, here and in rooms) is enforced by Claude Code itself: it can read files, search, look up the web and run commands that only read, such as `git log`; everything else is refused. Claude's own plan mode is not used, because it lets shell commands write files. Such a run also ignores your Claude Code settings files (your default model, hooks and allow rules), since an allow rule could let writes through.
 
+Codex as a target: `ask_agent` runs `codex exec` with your own Codex sign-in, in Codex's own sandbox: `read-only` for `plan`, `workspace-write` for `accept-edits` and `auto`. In the sandbox it can run commands but has no network access; with write access it can change files in the folder and the system's temp folder, but not in `.git`, so it can't commit. Your `AGENTS.md` files are read, the rest of your Codex setup is not: `config.toml` (your default model and MCP servers), plugins and `.rules` files. MCP servers run outside the sandbox, and so does a command that a rule allows, which would let a read-only run write files. Without `model` and `effort`, Codex picks its own defaults. If `CODEX_API_KEY` is set, Codex bills that API account instead of your ChatGPT plan; `parlens doctor` says so.
+
 Two agents don't change the same files: while a run in `accept-edits` or `auto` mode works in a folder, a second one there (or in a folder inside or around it) is refused with a message that names the first. Read-only runs are never held back. Rooms keep their own order (see below).
 
 `agy_compact`: runs agy's own `/compact` on a saved conversation. Each turn that continues a conversation re-reads its whole history; compaction replaces that history with a summary checkpoint, so later turns send far fewer input tokens. (`agy conversations compact` is different: it only shrinks the files on disk.) For a new topic, start a new conversation instead of continuing an old one.
@@ -245,7 +248,7 @@ Two agents don't change the same files: while a run in `accept-edits` or `auto` 
 
 `room_claude_strict_mcp`: `true` by default: Group Room turns run `claude -p` with `--strict-mcp-config`, so your MCP servers are not loaded for room replies (faster start; the room Claude has only its built-in tools, and a room turn can't start Parlens again and post back into the rooms). Set it to `false` only if the room Claude needs your MCP servers.
 
-Agents can't call each other in circles: a Parlens MCP server that was started by an agent Parlens itself runs (agy or Claude) refuses to delegate, opens no viewer and offers no room tools. Only the agent you talk to hands out work.
+Agents can't call each other in circles: a Parlens MCP server that was started by an agent Parlens itself runs (agy, Claude or Codex) refuses to delegate, opens no viewer and offers no room tools. Only the agent you talk to hands out work.
 
 Room settings: each agent in a room has its own model, reasoning effort and mode (`plan`, `accept-edits`, `auto`), set from the settings bar above the room's message box. A change applies from that agent's next turn (a running turn keeps its settings) and posts a short note to the room, so both agents see it. A new room starts with `room_agy_model`, `room_claude_model` and `room_effort` for both agents and `default_mode`. These are not model ids on purpose, because model lists change often: `room_agy_model` is matched against `agy models` (`"helium"` picks a `gemini-helium-*` model; if no model matches, the first available one is used and the room says so), and `room_claude_model` / `room_claude_models` are Claude CLI aliases (`sonnet`, `opus`, ...) that always point to the latest model of that family; full model ids also work (e.g. `claude-haiku-5-5`: the CLI does not resolve the `haiku` alias and silently runs its default model instead). If the CLI runs another model than the one picked, the room posts a warning. Claude's settings apply only when rooms run the `claude` CLI; through Claude Desktop (MCP) Desktop decides.
 
@@ -255,7 +258,7 @@ Group Rooms resume each agent's own session and send only the messages that arri
 
 Environment variable overrides are also supported:
 
-- **Paths:** `PARLENS_CONFIG`, `PARLENS_LOG_DIR`, `PARLENS_AGY_PATH`, `PARLENS_CLAUDE_PATH`, `PARLENS_DISABLED_AGENTS`, `PARLENS_ALLOWED_ROOTS` (several folders separated by `;` on Windows and `:` elsewhere; replaces the list in the config)
+- **Paths:** `PARLENS_CONFIG`, `PARLENS_LOG_DIR`, `PARLENS_AGY_PATH`, `PARLENS_CLAUDE_PATH`, `PARLENS_CODEX_PATH`, `PARLENS_DISABLED_AGENTS`, `PARLENS_ALLOWED_ROOTS` (several folders separated by `;` on Windows and `:` elsewhere; replaces the list in the config)
 - **Defaults:** `PARLENS_DEFAULT_MODEL`, `PARLENS_DEFAULT_MODE`, `PARLENS_DEFAULT_EFFORT`, `PARLENS_CALLER_MODEL`, `PARLENS_FALLBACK_MODELS`, `PARLENS_BLOCKED_MODELS`
 - **Viewer and tools:** `PARLENS_VIEWER_ENABLED`, `PARLENS_VIEWER_HOST`, `PARLENS_VIEWER_PORT`, `PARLENS_ENABLE_NPM`, `PARLENS_ALLOW_AGY_SLASH_COMMANDS`
 - **Rooms:** `PARLENS_ROOM_AGY_MODEL`, `PARLENS_ROOM_CLAUDE_MODEL`, `PARLENS_ROOM_CLAUDE_MODELS`, `PARLENS_ROOM_EFFORT`, `PARLENS_ROOM_ALL_FIRST`, `PARLENS_ROOM_CLAUDE_STRICT_MCP`

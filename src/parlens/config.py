@@ -19,7 +19,7 @@ from .live import _replace_with_retry
 
 log = logging.getLogger("parlens.config")
 
-KNOWN_AGENTS = ("agy", "claude")
+KNOWN_AGENTS = ("agy", "claude", "codex")
 
 IS_WINDOWS = sys.platform == "win32"
 
@@ -225,6 +225,7 @@ def _parse_csv(val: str | None) -> list[str]:
 class BridgeConfig:
     agy_path: str | None = None
     claude_path: str | None = None
+    codex_path: str | None = None
     allowed_roots: list[Path] = field(default_factory=list)
     # Agents that MCP clients may not use, although their CLI is installed (rooms are not affected).
     disabled_agents: list[str] = field(default_factory=list)
@@ -363,6 +364,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     agy_override = env("AGY_PATH") or raw.get("agy_path")
     agy_path = discover_agy_path(str(agy_override) if agy_override else None)
     claude_override = env("CLAUDE_PATH") or raw.get("claude_path")
+    codex_override = env("CODEX_PATH") or raw.get("codex_path")
 
     env_disabled = env("DISABLED_AGENTS")
     disabled = _parse_csv(env_disabled) if env_disabled is not None else raw.get("disabled_agents") or []
@@ -378,6 +380,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     return BridgeConfig(
         agy_path=agy_path,
         claude_path=str(claude_override) if claude_override else None,
+        codex_path=str(codex_override) if codex_override else None,
         allowed_roots=resolved_roots,
         disabled_agents=disabled,
         default_mode=str(

@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- `ask_agent`, `ask_agent_start` and the optional `agent` of `analyze_files`, `adversarial_review` and `deep_search` can also hand work to Codex. Read-only unless asked otherwise, enforced by Codex's own sandbox. It appears when the `codex` CLI is installed; `disabled_agents` turns it off, `codex_path` says where it is.
+- The viewer shows Codex's work under its own name and logo.
+- `parlens doctor` checks that Codex is signed in and warns if `CODEX_API_KEY` is set.
+
 ## 2.2.0
 
 ### New

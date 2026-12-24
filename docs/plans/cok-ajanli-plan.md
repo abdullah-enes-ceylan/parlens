@@ -34,8 +34,13 @@ Hepsi aynı viewer'da görünür; aynı klasör izni, durdurma, takılma korumas
 | Claude sohbeti başka klasörden de sürdürülebiliyor | Denendi (24 Aralık) |
 | Claude'u çalıştırma, çıktısını okuma, durdurma kodu | Odalarda var ve çalışıyor |
 | Claude `--strict-mcp-config` ile kullanıcının MCP sunucularını yüklemiyor | Denendi |
-| Codex: `codex exec --json -` istemi stdin'den alıyor, olayları satır satır yazıyor, varsayılanı salt okunur | Resmî belge, denenmedi |
-| Codex sürdürmede eski sohbetin yazma iznini kullanıyor; izin her seferinde açıkça verilmeli | Resmî belge, denenmedi |
+| Codex: `codex exec --json -` istemi stdin'den alıyor, olayları satır satır yazıyor | Denendi (24 Aralık) |
+| Codex'in salt okunur sandbox'ı yeni ve sürdürülen sohbette tutuyor; izin her çağrıda `resume`'dan önce açıkça veriliyor | Denendi (24 Aralık) |
+| Codex'te `.rules` dosyasındaki izin kuralı komutu sandbox dışında çalıştırıyor, salt okunurda bile yazıyor; `--ignore-rules` bunu kapatıyor | Denendi (24 Aralık) |
+| `--ignore-user-config` Codex'in MCP sunucularını kapatıyor, `AGENTS.md` yine okunuyor. Windows'ta sandbox türü ayrıca verilmezse Codex hiçbir komutu çalıştırmıyor | Denendi (24 Aralık) |
+| Codex ilk kullanımda eklenti listesini arka planda indiriyor ve çıktıyı açık tutuyor; `--disable plugins` bunu önlüyor | Denendi (24 Aralık) |
+| Aynı Codex sohbetini iki çağrı aynı anda sürdüremiyor | Denendi (24 Aralık) |
+| Codex'in Linux ve macOS sandbox'ı, gerçek kota dolması hatası | Denenmedi |
 | Codex, MCP sunucularına ortam değişkenlerinin çoğunu geçirmiyor; süreç zinciri kontrolü ise agy, Claude ve Codex'te çalışıyor | Denendi (24 Aralık) |
 | Codex ana ajan olarak Parlens üzerinden agy'yi çağırabiliyor | Denendi (24 Aralık) |
 | `codex exec` onay soramadığı için MCP araçlarını varsayılanda reddediyor (`default_tools_approval_mode = "approve"` gerekir); ekransız agy de `mcp(...)` izni istiyor | Denendi (24 Aralık) |
@@ -58,7 +63,7 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 
 **Aynı klasöre iki ajanın yazması.** MCP'den gelen ikinci yazma işi beklemez, hemen reddedilir ve mesajda hangi işin yazdığı söylenir. Salt okunur işler hiç engellenmez. Odaların bugünkü sıralama kuralı değişmez.
 
-**Ücret.** Ortamda `OPENAI_API_KEY` ya da `ANTHROPIC_API_KEY` varsa ajan abonelik yerine API hesabından harcayabilir. `parlens doctor` bunu söyler.
+**Ücret.** Ortamda `CODEX_API_KEY` ya da `ANTHROPIC_API_KEY` varsa ajan abonelik yerine API hesabından harcayabilir. `parlens doctor` bunu söyler.
 
 ## Adımlar
 
@@ -67,8 +72,8 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 | 1 | Döngü koruması (agy için bugün de gerekli). _Bitti (24 Aralık)_ | Küçük | 2.2.0 |
 | 2 | `backends.py` ve kayıtlara `agent` alanı; davranış değişmez. _Bitti (24 Aralık)_ | Orta | 2.2.0 |
 | 3 | **Claude'u hedef yap:** `ask_agent`, yazma kilidi, viewer'da ad ve logo, `doctor`; agy'nin çağıran olması (`parlens init` çıktısına `agy mcp add`, çağıran adı ve logosu). _Bitti (24 Aralık)_ | Orta | 2.2.0 |
-| 4 | Codex denemesi: gerçek çıktı, salt okunur (yeni ve sürdürülen), MCP kapatma, Windows sandbox'ı | Küçük | - |
-| 5 | **Codex'i hedef yap** | Orta | 2.3.0 |
+| 4 | Codex denemesi: gerçek çıktı, salt okunur (yeni ve sürdürülen), MCP kapatma, Windows sandbox'ı. _Bitti (24 Aralık)_ | Küçük | - |
+| 5 | **Codex'i hedef yap.** _Bitti (24 Aralık)_ | Orta | 2.3.0 |
 | 6 | Codex'i odalara üçüncü üye olarak ekle (`@codex`) | Büyük | 2.4.0 |
 
 **Neden önce Claude?** Çalıştırma kodu hazır. 2.2.0 çıkınca Codex kullanan biri Claude'u çağırabilir; istenen iki yönden biri biter.

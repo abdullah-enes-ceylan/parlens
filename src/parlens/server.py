@@ -147,7 +147,7 @@ def create_server(
             "Cross-platform bridge to Google Antigravity CLI (agy). "
             "Use ask_agy (or ask_agy_start + ask_agy_result for long tasks) to delegate work, "
             "analyze_files / deep_search to offload heavy context, and adversarial_review for "
-            "independent second opinions. With other agent CLIs installed (Claude), ask_agent hands work "
+            "independent second opinions. With other agent CLIs installed (Claude, Codex), ask_agent hands work "
             "to them too. All operations are restricted to allowed_roots."
         ),
     )
@@ -271,10 +271,11 @@ def create_server(
             For tasks over ~45s, or to use several agents at once, use ask_agent_start.
 
             Args:
-                agent: 'agy' (Google Antigravity) or 'claude' (Claude Code), as far as installed.
+                agent: 'agy' (Google Antigravity), 'claude' (Claude Code) or 'codex' (OpenAI Codex), as far as installed.
                 prompt: The task. The agent sees the folder but not your conversation, so say all it needs.
                 folder: Project directory inside allowed_roots.
                 model: Optional. agy: see agy_models. claude: an alias (opus, sonnet) or a full model id.
+                    codex: a full model id. Omit it unless the user named one.
                 mode: 'plan' (read-only, default), 'accept-edits' (can edit files), or 'auto'. Only one agent
                     at a time can change files in a folder.
                 timeout_s: Optional hard time limit in seconds. Omit it: a stuck agent is stopped anyway.
