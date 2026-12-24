@@ -20,19 +20,24 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .backends import (
+    AGENT_NAMES,
+    WRITE_MODES,
     AgentCommand,
     AgentOutcome,
     AgentRequest,
     AgyStream,
     Backend,
     BridgeError,
+    ClaudeBackend,
     FolderNotAllowed,
     QuotaError,
     WatchdogError,
+    discover_claude_path,
     is_quota_error,
     truncate,
 )
 from .config import IS_WINDOWS, BridgeConfig, env
+from .filelock import file_lock
 from .live import HEARTBEAT_S, LiveBoard
 from .permissions import FolderPermissions
 from .processes import NESTED_TEXT, agent_env, ancestors, marked_nested
@@ -294,6 +299,9 @@ class AgyBackend(Backend):
 
     id = "agy"
     cli = "agy"
+    model_re = MODEL_RE
+    effort_levels = EFFORT_LEVELS
+    timeout_grace_s = 30
 
     def __init__(self, runner: AgyRunner) -> None:
         self.runner = runner
@@ -382,6 +390,9 @@ class AgyRunner:
         self._models_cache_ttl_s = 300.0
         self._agy_help: str | None = None  # `agy --help`, read once
         self.agy = AgyBackend(self)
+        self.backends: dict[str, Backend] = {"agy": self.agy}
+        if claude := discover_claude_path(config.claude_path):
+            self.backends["claude"] = ClaudeBackend(claude)
         # turn_id -> live progress of a running agy call (for the viewer)
         self._live: dict[str, dict[str, Any]] = {}
         # turn_id -> the MCP client behind a running call (see caller.py)
@@ -393,9 +404,11 @@ class AgyRunner:
         self.permissions = FolderPermissions(config.log_dir, self.live_instance)
         self._live_dirty = False
         self._agent_pids: set[int] = set()  # agents this process is running
+        self._writes: dict[str, dict[str, Any]] = {}  # runs of this process that may change files
         self._publish_lock = threading.Lock()
-        # Set in an MCP server: refuse to delegate when an agent of ours started that server.
-        self.guard_nesting = False
+        # Set in an MCP server: refuse callers that are agents of ours, agents that are turned off,
+        # and a second agent changing the same files. (Rooms have their own rules for turns.)
+        self.is_mcp_server = False
         self._ancestors: list[int] | None = None
         # Where agy keeps per-conversation transcripts (used to explain an empty reply).
         self.agy_brain_dir = Path.home() / ".gemini" / "antigravity-cli" / "brain"
@@ -404,7 +417,9 @@ class AgyRunner:
 
     # --- Live progress (watchdog life signals) --------------------------------
 
-    def _live_start(self, turn_id: str, job: JobRecord | None, folder: str, tool: str = "") -> None:
+    def _live_start(
+        self, turn_id: str, job: JobRecord | None, folder: str, tool: str = "", agent: str = "agy"
+    ) -> None:
         self._ensure_publisher()
         now = time.time()
         with self._live_lock:
@@ -413,12 +428,12 @@ class AgyRunner:
                 "turn_id": turn_id,
                 "job_id": job.job_id if job else None,
                 "folder": folder,
-                "agent": job.agent if job else "agy",
+                "agent": agent,
                 "tool": tool,
                 "started": now,
                 "last_signal": now,
                 "steps": 0,
-                "current": "starting agy",
+                "current": f"starting {agent}",
                 "watchdog_idle_s": self.config.watchdog_idle_s,
             }
 
@@ -444,10 +459,7 @@ class AgyRunner:
         self._ensure_publisher()
         with self._live_lock:
             self._agent_pids.add(pid)
-        try:
-            self._publish()
-        except OSError as e:
-            log.warning("could not publish the agent process: %s", e)
+        self._try_publish()
 
     def agent_ended(self, pid: int) -> None:
         with self._live_lock:
@@ -465,14 +477,79 @@ class AgyRunner:
             self._ancestors = ancestors()
         return not agents.isdisjoint(self._ancestors)
 
+    def claim_writes(
+        self, key: str, folder: Path, agent: str, mode: str,
+        caller: dict[str, str] | None = None, job_id: str | None = None,
+    ) -> None:
+        """Note that a run may change files in `folder`, until release_writes(key).
+
+        In an MCP server it is refused while another run, of any Parlens process, may change
+        files there: the two would overwrite each other's work. Reading is always possible. A
+        process that crashed holds a folder only until its live file is stale (LiveBoard).
+        """
+        if mode not in WRITE_MODES:
+            return
+        self._ensure_publisher()
+        entry = {
+            "folder": str(folder), "agent": agent, "started": time.time(),
+            "by": (caller or {}).get("name"), "job_id": job_id,
+        }
+        # The lock makes "is it free?" and "it's mine" one step for all processes.
+        self.config.log_dir.mkdir(parents=True, exist_ok=True)
+        with file_lock(self.config.log_dir / "writes.lock") as locked:
+            if not locked:
+                log.warning("no lock on %s; two writers starting at the same moment could both pass", self.config.log_dir)
+            if self.is_mcp_server and (other := self._writer_in(folder)):
+                name = AGENT_NAMES.get(str(other.get("agent")), "Another agent")
+                details = [f"job_id={other['job_id']}"] if other.get("job_id") else []
+                details.append(f"for {max(0, time.time() - float(other.get('started') or 0)):.0f}s")
+                if other.get("by"):
+                    details.append(f"started by {other['by']}")
+                raise BridgeError(
+                    f"{name} is already changing files in {other['folder']} ({', '.join(details)}). Two agents "
+                    "changing the same files would overwrite each other. Wait until it is done, or use mode='plan'."
+                )
+            with self._live_lock:
+                self._writes[key] = entry
+                self._live_dirty = True
+            self._try_publish()
+
+    def release_writes(self, key: str) -> None:
+        with self._live_lock:
+            if self._writes.pop(key, None) is None:
+                return
+            self._live_dirty = True
+        self._try_publish()
+
+    def _writer_in(self, folder: Path) -> dict[str, Any] | None:
+        """A run that may change files in `folder`, inside it or in a folder around it."""
+        with self._live_lock:
+            writes = list(self._writes.values())
+        for snap in self.live_board.snapshots(exclude=self.live_instance):
+            found = snap.get("writes")
+            writes += [w for w in found if isinstance(w, dict) and w.get("folder")] if isinstance(found, list) else []
+        for w in writes:
+            other = Path(str(w["folder"]))
+            if folder.is_relative_to(other) or other.is_relative_to(folder):
+                return w
+        return None
+
+    def _try_publish(self) -> None:
+        if self._publisher_stop.is_set():
+            return  # closing: the live file is removed for good
+        try:
+            self._publish()
+        except OSError as e:
+            log.warning("could not publish the live state: %s", e)
+
     def _publish(self) -> bool:
         """Write this process's live file, or remove it when there is nothing to report."""
         with self._publish_lock:
             runs, jobs = self.live_status(), self.list_jobs()
             with self._live_lock:
-                agents = sorted(self._agent_pids)
-            if runs or jobs or agents:
-                self.live_board.publish(self.live_instance, runs, jobs, agents)
+                agents, writes = sorted(self._agent_pids), list(self._writes.values())
+            if runs or jobs or agents or writes:
+                self.live_board.publish(self.live_instance, runs, jobs, agents, writes)
                 return True
             self.live_board.withdraw(self.live_instance)
             return False
@@ -570,22 +647,29 @@ class AgyRunner:
         model: str | None,
         mode: str,
         conversation_id: str | None,
+        agent: str = "agy",
     ) -> Path:
-        if self.guard_nesting and self.nested():
+        if self.is_mcp_server and self.nested():
             raise BridgeError(NESTED_TEXT)
+        name = AGENT_NAMES.get(agent)
+        if name is None:
+            raise BridgeError(f"Unknown agent: {agent!r}. Known: {', '.join(AGENT_NAMES)}")
+        if self.is_mcp_server and agent in self.config.disabled_agents:
+            raise BridgeError(f"The user turned {name} off (disabled_agents in the Parlens config).")
         if not prompt or not prompt.strip():
             raise BridgeError("Prompt cannot be empty.")
         size = len(prompt.encode("utf-8", "replace"))
         if size > MAX_PROMPT_BYTES:
             raise BridgeError(
-                f"Prompt too long: {size:,} bytes, the limit is {MAX_PROMPT_BYTES:,}. agy would silently cut off "
-                "its end. Put the long part in a file inside the folder and ask agy to read that file."
+                f"Prompt too long: {size:,} bytes, the limit is {MAX_PROMPT_BYTES:,} (agy silently cuts off "
+                f"what is longer). Put the long part in a file inside the folder and ask {name} to read that file."
             )
         cwd = self.check_folder(folder)
         if mode not in ALLOWED_MODES:
             raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}")
         if model is not None:
-            if not MODEL_RE.fullmatch(model):
+            backend = self.backends.get(agent, self.agy)
+            if not backend.model_re.fullmatch(model):
                 raise BridgeError(f"Invalid model name: {model!r}")
             if self.is_model_blocked(model):
                 raise BridgeError(
@@ -594,12 +678,19 @@ class AgyRunner:
                 )
         if conversation_id is not None and not CONVERSATION_RE.fullmatch(conversation_id):
             raise BridgeError(f"Invalid conversation_id (must be UUID): {conversation_id!r}")
-        if not self.config.agy_path or not Path(self.config.agy_path).is_file():
+        if agent not in self.backends:
+            raise BridgeError(f"{name} CLI not found. Install it, or set {agent}_path in config.json, and restart Parlens.")
+        if agent == "agy" and (not self.config.agy_path or not Path(self.config.agy_path).is_file()):
             raise BridgeError(
                 f"Antigravity CLI (agy) not found ({self.config.agy_path!r}). "
                 "Ensure `agy` is installed and on PATH or set agy_path in config.json."
             )
         return cwd
+
+    def available_agents(self) -> list[str]:
+        """Agents an MCP client can use here: installed and not turned off."""
+        installed = [a for a in self.backends if a != "agy" or (self.config.agy_path and Path(self.config.agy_path).is_file())]
+        return [a for a in installed if a not in self.config.disabled_agents]
 
     # --- Event emission -----------------------------------------------------
 
@@ -615,14 +706,15 @@ class AgyRunner:
 
     # --- Reasoning effort -----------------------------------------------------
 
-    def normalize_effort(self, effort: str | None) -> str | None:
-        """Validate an effort level (falls back to config.default_effort); None = agy's default."""
-        raw = (effort if effort is not None else self.config.default_effort) or ""
+    def normalize_effort(self, effort: str | None, agent: str = "agy") -> str | None:
+        """Validate an effort level; None = the agent's default. config.default_effort is agy's."""
+        raw = (effort if effort is not None or agent != "agy" else self.config.default_effort) or ""
         level = raw.strip().lower()
         if not level:
             return None
-        if level not in EFFORT_LEVELS:
-            raise BridgeError(f"Invalid effort: {raw!r}. Allowed: {', '.join(EFFORT_LEVELS)}")
+        levels = self.backends[agent].effort_levels
+        if level not in levels:
+            raise BridgeError(f"Invalid effort: {raw!r}. Allowed: {', '.join(levels)}")
         return level
 
     def _available_model_ids(self) -> set[str] | None:
@@ -821,12 +913,13 @@ class AgyRunner:
         job: JobRecord | None = None,
         effort: str | None = None,
         raw_command: bool = False,
+        agent: str = "agy",
     ) -> str:
-        """Run one agy turn. raw_command=True sends the prompt as an agy slash command
+        """Run one turn of an agent (agy by default). raw_command=True sends the prompt as an agy slash command
         (internal use only, e.g. "/compact"); user prompts always go through the slash guard."""
         eff_mode = mode or self.config.default_mode
-        cwd = self.validate_request(prompt, folder, model, eff_mode, conversation_id)
-        eff_effort = self.normalize_effort(effort)
+        cwd = self.validate_request(prompt, folder, model, eff_mode, conversation_id, agent)
+        eff_effort = self.normalize_effort(effort, agent)
         # No total time limit by default: the inactivity watchdog (watchdog_idle_s) decides
         # when a silent agy is stuck. An explicit timeout_s > 0 still acts as a hard cap.
         raw_timeout = int(timeout_s if timeout_s is not None else self.config.default_timeout_s)
@@ -837,34 +930,41 @@ class AgyRunner:
         eff_caller = raw_caller[:64] if raw_caller else None
 
         turn_id = job.turn_id if job else uuid.uuid4().hex[:12]
-        # Effort is applied to the requested model first (so cooldowns see the real id),
-        # then best-effort to fallback models (each keeps its own level if unavailable).
-        primary, primary_flag = self._apply_effort(model or self.config.default_model, eff_effort, strict=True)
-        if primary and self.is_model_blocked(primary):
-            raise BridgeError(f"Model is blocked by bridge policy (quota protection): {primary}.")
-        candidates: list[tuple[str | None, str | None]] = []
-        for idx, cand in enumerate(self._build_model_chain(primary)):
-            candidates.append(
-                (cand, primary_flag) if idx == 0 and cand == primary
-                else self._apply_effort(cand, eff_effort, strict=False)
-            )
+        candidates = self._agy_candidates(model, eff_effort) if agent == "agy" else [(model, eff_effort)]
         display_model = candidates[0][0] or "default"
 
         # Register live progress before the request event, so the viewer never sees a
         # request whose run is not yet known.
+        if job is None:  # start_job claims for a job, so that its caller hears at once
+            self.claim_writes(turn_id, cwd, agent, eff_mode, caller)
         self._callers[turn_id] = caller
-        self._live_start(turn_id, job, str(cwd), tool_name)
+        self._live_start(turn_id, job, str(cwd), tool_name, agent)
         try:
             return self._ask_candidates(
-                prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
+                self.backends[agent], prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
                 conversation_id, eff_caller, turn_id, tool_name, job, eff_effort, raw_command,
             )
         finally:
             self._callers.pop(turn_id, None)
             self._live_end(turn_id)
+            if job is None:
+                self.release_writes(turn_id)
+
+    def _agy_candidates(self, model: str | None, effort: str | None) -> list[tuple[str | None, str | None]]:
+        """(model, --effort value) to try in turn: the requested one, then the fallbacks."""
+        # Effort is applied to the requested model first (so cooldowns see the real id),
+        # then best-effort to fallback models (each keeps its own level if unavailable).
+        primary, primary_flag = self._apply_effort(model or self.config.default_model, effort, strict=True)
+        if primary and self.is_model_blocked(primary):
+            raise BridgeError(f"Model is blocked by bridge policy (quota protection): {primary}.")
+        return [
+            (cand, primary_flag) if idx == 0 and cand == primary else self._apply_effort(cand, effort, strict=False)
+            for idx, cand in enumerate(self._build_model_chain(primary))
+        ]
 
     def _ask_candidates(
         self,
+        backend: Backend,
         prompt: str,
         cwd: Path,
         candidates: list[tuple[str | None, str | None]],
@@ -879,7 +979,6 @@ class AgyRunner:
         effort: str | None = None,
         raw_command: bool = False,
     ) -> str:
-        backend = self.agy
         self._emit({
             "event": "request",
             "agent": backend.id,
@@ -984,7 +1083,7 @@ class AgyRunner:
             returncode, stdout, stderr = self._exec_stream(
                 call.cmd,
                 cwd,
-                req.timeout_s + 30 if req.timeout_s else None,
+                req.timeout_s + backend.timeout_grace_s if req.timeout_s else None,
                 job=job,
                 idle_s=self.config.watchdog_idle_s or None,
                 on_line=_on_line,
@@ -1166,10 +1265,11 @@ class AgyRunner:
         tool_name: str = "ask_agy_start",
         effort: str | None = None,
         raw_command: bool = False,
+        agent: str = "agy",
     ) -> str:
         eff_mode = mode or self.config.default_mode
-        cwd = self.validate_request(prompt, folder, model, eff_mode, conversation_id)
-        self.normalize_effort(effort)  # fail fast on an invalid level
+        cwd = self.validate_request(prompt, folder, model, eff_mode, conversation_id, agent)
+        self.normalize_effort(effort, agent)  # fail fast on an invalid level
         self._prune_jobs()
         self._ensure_publisher()
 
@@ -1179,8 +1279,9 @@ class AgyRunner:
             job_id=job_id,
             turn_id=turn_id,
             folder=str(cwd),
-            model=model or self.config.default_model,
+            model=model or (self.config.default_model if agent == "agy" else None),
             mode=eff_mode,
+            agent=agent,
             prompt_preview=prompt.strip().replace("\n", " ")[:100],
             started_monotonic=time.monotonic(),
             started_wall=time.time(),
@@ -1202,17 +1303,26 @@ class AgyRunner:
                     job=job,
                     effort=effort,
                     raw_command=raw_command,
+                    agent=agent,
                 )
                 job.status = "DONE"
                 return res
             except Exception:
                 job.status = "CANCELLED" if job.cancelled else "ERROR"
                 raise
+            finally:
+                self.release_writes(turn_id)  # before the result is out: the next job may start at once
 
         def _finished(_future: Future[str]) -> None:
             job.finished_monotonic = time.monotonic()
+            self.release_writes(turn_id)  # for a job cancelled before it started
 
-        job.future = self._executor.submit(_worker)
+        self.claim_writes(turn_id, cwd, agent, eff_mode, caller, job_id)
+        try:
+            job.future = self._executor.submit(_worker)
+        except BaseException:
+            self.release_writes(turn_id)
+            raise
         job.future.add_done_callback(_finished)  # also runs for a job cancelled before it started
         with self._jobs_lock:
             self._jobs[job_id] = job

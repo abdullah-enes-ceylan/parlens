@@ -19,6 +19,8 @@ from .live import _replace_with_retry
 
 log = logging.getLogger("parlens.config")
 
+KNOWN_AGENTS = ("agy", "claude")
+
 IS_WINDOWS = sys.platform == "win32"
 
 
@@ -224,6 +226,8 @@ class BridgeConfig:
     agy_path: str | None = None
     claude_path: str | None = None
     allowed_roots: list[Path] = field(default_factory=list)
+    # Agents that MCP clients may not use, although their CLI is installed (rooms are not affected).
+    disabled_agents: list[str] = field(default_factory=list)
     default_mode: str = "plan"
     default_model: str | None = None
     # Default agy reasoning effort (none|low|medium|high|xhigh|max); None = agy's own default.
@@ -360,6 +364,14 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     agy_path = discover_agy_path(str(agy_override) if agy_override else None)
     claude_override = env("CLAUDE_PATH") or raw.get("claude_path")
 
+    env_disabled = env("DISABLED_AGENTS")
+    disabled = _parse_csv(env_disabled) if env_disabled is not None else raw.get("disabled_agents") or []
+    if isinstance(disabled, list):
+        disabled = [str(a).strip().lower() for a in disabled]
+    if not isinstance(disabled, list) or not set(disabled) <= set(KNOWN_AGENTS):
+        # A typo must not leave an agent on that the user wanted off.
+        raise ConfigError(f"disabled_agents must be a list of: {', '.join(KNOWN_AGENTS)}; not {disabled!r}.")
+
     viewer_port = _int("viewer_port", 8765, "VIEWER_PORT")
     viewer_host = env("VIEWER_HOST") or str(raw.get("viewer_host") or "127.0.0.1")
 
@@ -367,6 +379,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         agy_path=agy_path,
         claude_path=str(claude_override) if claude_override else None,
         allowed_roots=resolved_roots,
+        disabled_agents=disabled,
         default_mode=str(
             env("DEFAULT_MODE")
             or raw.get("default_mode") or "plan"

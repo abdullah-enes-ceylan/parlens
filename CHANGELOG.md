@@ -2,8 +2,22 @@
 
 ## Unreleased
 
+### New
+
+- `ask_agent` and `ask_agent_start` hand work to Claude as well as to agy, so Codex, agy or Cursor can call Claude. Read-only unless asked otherwise. They appear when the `claude` CLI is installed; `disabled_agents` turns an agent off.
+- `analyze_files`, `adversarial_review` and `deep_search` take an optional `agent` (default: agy, as before).
+- agy can be the one who calls: `parlens init` prints the `agy mcp add` command, and the viewer shows it as Antigravity.
+- The viewer shows which agent did the work, with its own name and logo.
+- `parlens doctor` checks that Claude is signed in and warns if `ANTHROPIC_API_KEY` is set.
+
+### Changed
+
+- While an agent may change files in a folder (`accept-edits` or `auto`), a second one there is refused instead of overwriting its work. Read-only calls are never held back.
+- `ask_agy_list` and `agy_conversations` also show the agent of each line.
+
 ### Fixed
 
+- Claude in a read-only (`plan`) room could still change files with a shell command, because Claude's own plan mode only stops its file tools. Read-only is now enforced by Claude Code's permission check.
 - Agents could call each other in circles and burn quota: with Parlens also set up as an MCP server in agy, Claude -> agy -> Parlens -> agy had no end. An agent that Parlens runs can no longer start others through Parlens.
 
 ## 2.1.0

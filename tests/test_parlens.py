@@ -161,6 +161,9 @@ class TestEffortAndCompact(unittest.TestCase):
         self.assertFalse(self.sent.startswith("/"))
 
 
+SESSION = "11111111-2222-4333-8444-555555555555"
+
+
 def claude_events(text="ok", session="s1", model=None, usage=None, subtype="success", is_error=False, extra=()):
     """A `claude -p --output-format stream-json --verbose` run, as parsed events."""
     evs = [{"type": "system", "subtype": "init", "session_id": session, "model": model}]
@@ -455,15 +458,21 @@ class TestAgentBackends(unittest.TestCase):
         call = claude.command(AgentRequest("--help me", mode="plan", session="s1"))
         cmd = call.cmd
         self.assertEqual((call.stdin, cmd[cmd.index("--resume") + 1]), ("--help me", "s1"))
-        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "plan")  # also when resuming
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")  # also when resuming
         self.assertIn("--strict-mcp-config", cmd)
         self.assertNotIn("--help me", cmd)
+        # Plan mode let shell commands write; so did an allow rule in the user's settings.
+        self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "")
+        tools = cmd[cmd.index("--tools") + 1].split(",")
+        self.assertFalse({"Write", "Edit", "NotebookEdit"} & set(tools), tools)
+        self.assertEqual(cmd[cmd.index("--allowedTools") + 1], "WebSearch")
         self.assertEqual(call.env["PARLENS_NESTED"], "1")
         cmd = claude.command(AgentRequest("x", mode="accept-edits", model="opus", effort="high")).cmd
+        self.assertNotIn("--tools", cmd)
         self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "acceptEdits")
         self.assertEqual((cmd[cmd.index("--model") + 1], cmd[cmd.index("--effort") + 1]), ("opus", "high"))
         cmd = claude.command(AgentRequest("x", mode="something-new")).cmd
-        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "plan")  # never more than asked for
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")  # never more than asked for
 
     def _claude(self, events: list[dict], rc: int = 0, **req):
         from parlens.backends import AgentRequest, ClaudeBackend
@@ -487,6 +496,9 @@ class TestAgentBackends(unittest.TestCase):
         self.assertIn("usage limit", end.text)
         self.assertEqual(self._claude(claude_events("", subtype="error_max_turns", is_error=True)).status, "error_max_turns")
         self.assertIsNone(self._claude(claude_events("x")[:1], rc=1))  # no result at all
+        gone = claude_events("", subtype="error_during_execution", is_error=True)
+        gone[-1]["errors"] = ["No conversation found with session ID: s9"]
+        self.assertIn("No conversation found", self._claude(gone, rc=1).text)
 
     def test_events_say_which_agent_ran(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -508,6 +520,262 @@ class TestAgentBackends(unittest.TestCase):
             self.assertIn("Claude ->", md)
 
 
+class TestAskAgent(unittest.TestCase):
+    """Any MCP client can hand work to Claude as well as to agy."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+        self.work = self.root / "work"
+        (self.work / "sub").mkdir(parents=True)
+        self.cfg = BridgeConfig(
+            agy_path=sys.executable, claude_path=sys.executable, allowed_roots=[self.root], log_dir=self.root / "logs",
+        )
+        self.events: list[dict] = []
+
+    def _runner(self, **cfg) -> AgyRunner:
+        for key, value in cfg.items():
+            setattr(self.cfg, key, value)
+        runner = AgyRunner(self.cfg, on_event=self.events.append)
+        runner.is_mcp_server = True
+        self.addCleanup(runner.cleanup_all)
+        return runner
+
+    def _claude_run(self, seen: list, events: list[dict] | None = None):
+        def run(cmd, cwd, timeout_s, on_line=None, stdin_text=None, **kw):
+            seen.append({"cmd": cmd, "stdin": stdin_text, "timeout_s": timeout_s, **kw})
+            for ev in events or claude_events("hi from claude", session=SESSION):
+                on_line(json.dumps(ev))
+            return 0, "", ""
+        return run
+
+    def test_claude_answers_and_is_read_only_by_default(self) -> None:
+        runner, seen = self._runner(default_model="gemini-x", default_effort="none", fallback_models=["gemini-y"]), []
+        with mock.patch.object(runner, "_exec_stream", side_effect=self._claude_run(seen)):
+            out = runner.ask_sync("hello", str(self.work), agent="claude", tool_name="ask_agent")
+            runner.ask_sync("more", str(self.work), agent="claude", model="opus[1m]", effort="high",
+                            conversation_id=SESSION, timeout_s=60)
+        self.assertIn("<<< Claude response:\nhi from claude", out)
+        self.assertIn(SESSION, out)
+        first, second = seen
+        cmd = first["cmd"]
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "dontAsk")
+        for agy_only in ("--model", "--effort"):  # defaults meant for agy
+            self.assertNotIn(agy_only, cmd)
+        self.assertEqual((first["stdin"], first["timeout_s"]), ("hello", None))
+        cmd = second["cmd"]
+        self.assertEqual((cmd[cmd.index("--resume") + 1], cmd[cmd.index("--effort") + 1]), (SESSION, "high"))
+        self.assertEqual(second["timeout_s"], 60)
+        self.assertEqual({e["agent"] for e in self.events}, {"claude"})
+
+    def test_quota_error_does_not_fall_back_to_agy_models(self) -> None:
+        runner, seen = self._runner(fallback_models=["gemini-y"]), []
+        limit = claude_events("You've hit your usage limit: rate limit", is_error=True)
+        with mock.patch.object(runner, "_exec_stream", side_effect=self._claude_run(seen, limit)), \
+                self.assertRaisesRegex(BridgeError, "usage limit"):
+            runner.ask_sync("hello", str(self.work), agent="claude")
+        self.assertEqual(len(seen), 1)
+
+    def test_bad_requests_are_refused(self) -> None:
+        runner = self._runner()
+        for kw, text in (
+            ({"model": "--x"}, "Invalid model"), ({"model": "argon-1"}, "blocked"), ({"effort": "none"}, "effort"),
+            ({"conversation_id": "x; y"}, "conversation_id"), ({"mode": "yolo"}, "mode"),
+        ):
+            with self.subTest(**kw), self.assertRaisesRegex(BridgeError, text):
+                runner.ask_sync("hello", str(self.work), agent="claude", **kw)
+        with self.assertRaisesRegex(BridgeError, "nobody"):
+            runner.ask_sync("hello", str(self.work), agent="nobody")
+        runner = self._runner(disabled_agents=["claude"])
+        with self.assertRaisesRegex(BridgeError, "disabled_agents"):
+            runner.start_job("hello", str(self.work), agent="claude")
+
+    def test_only_agents_that_can_run_are_offered(self) -> None:
+        import asyncio
+
+        from parlens.server import create_server
+
+        def tools() -> dict:
+            return {t.name: t for t in asyncio.run(create_server(self.cfg)[0].list_tools())}
+
+        def agents(tool) -> list:
+            schema = tool.input_schema["properties"]["agent"]
+            return schema.get("enum") or [schema["const"]]
+
+        found = tools()
+        for name in ("ask_agent", "ask_agent_start", "deep_search", "analyze_files", "adversarial_review"):
+            self.assertEqual(agents(found[name]), ["agy", "claude"], name)
+        self.assertEqual(found["ask_agent"].input_schema["properties"]["mode"]["default"], "plan")
+        self.assertEqual(found["deep_search"].input_schema["properties"]["agent"]["default"], "agy")
+        self.assertNotIn("agent", found["ask_agy"].input_schema["properties"])
+        self.cfg.disabled_agents = ["claude"]
+        found = tools()
+        self.assertNotIn("ask_agent", found)  # ask_agy is enough
+        self.assertEqual(agents(found["deep_search"]), ["agy"])
+
+    def test_tools_reach_claude(self) -> None:
+        import asyncio
+
+        from mcp import Client
+        from parlens.server import create_server
+
+        mcp, runner = create_server(self.cfg)[:2]
+        self.addCleanup(runner.cleanup_all)
+        seen: list = []
+
+        async def call() -> list[str]:
+            async with Client(mcp) as c:
+                async def text(name: str, **args) -> str:
+                    return (await c.call_tool(name, args)).content[0].text
+
+                folder = str(self.work)
+                direct = await text("ask_agent", agent="claude", prompt="q1", folder=folder)
+                started = await text("ask_agent_start", agent="claude", prompt="q2", folder=folder, mode="accept-edits")
+                job = started.split("job_id=")[1].split()[0]
+                result = await text("ask_agy_result", job_id=job)
+                search = await text("deep_search", agent="claude", query="q3", folder=folder)
+                return [direct, result, search, await text("ask_agy_list"), await text("agy_conversations")]
+
+        with mock.patch.object(runner, "_exec_stream", side_effect=self._claude_run(seen)):
+            direct, result, search, jobs, convs = asyncio.run(call())
+        for out in (direct, result, search):
+            self.assertIn("hi from claude", out)
+        self.assertIn("claude", jobs)
+        self.assertIn("claude", convs)
+        modes = [s["cmd"][s["cmd"].index("--permission-mode") + 1] for s in seen]
+        self.assertEqual(modes, ["dontAsk", "acceptEdits", "dontAsk"])
+
+    # --- two agents changing the same files ---
+
+    def _busy(self, runner: AgyRunner, folder: Path, mode: str = "accept-edits", agent: str = "claude"):
+        """Start a job that runs until the returned event is set."""
+        release, started = threading.Event(), threading.Event()
+
+        def run(*_a, on_line=None, job=None, **_kw):
+            started.set()
+            release.wait(20)
+            if job.cancelled:
+                raise BridgeError("Job was cancelled by user.")
+            for ev in claude_events("done"):
+                on_line(json.dumps(ev))
+            return 0, "", ""
+
+        patch = mock.patch.object(runner, "_exec_stream", side_effect=run)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.addCleanup(release.set)
+        job = runner.start_job("work", str(folder), agent=agent, mode=mode, caller={"kind": "codex", "name": "Codex"})
+        self.assertTrue(started.wait(10))
+        return job, release
+
+    def test_a_second_writer_in_the_same_folder_is_refused(self) -> None:
+        first, other = self._runner(), self._runner()  # two Parlens processes
+        job, release = self._busy(first, self.work)
+        for runner in (first, other):
+            for folder in (self.work, self.work / "sub", self.root):  # inside and around it too
+                with self.subTest(same=runner is first, folder=folder.name), \
+                        self.assertRaisesRegex(BridgeError, f"Claude is already changing files.*{job}.*Codex"):
+                    runner.start_job("x", str(folder), mode="accept-edits")
+                with self.assertRaisesRegex(BridgeError, "already changing files"):
+                    runner.ask_sync("x", str(folder), agent="claude", mode="auto")
+        seen: list = []
+        with mock.patch.object(other, "_exec_stream", side_effect=self._claude_run(seen)):
+            other.ask_sync("x", str(self.work), agent="claude")  # reading is always possible
+            (self.root / "elsewhere").mkdir()
+            other.ask_sync("x", str(self.root / "elsewhere"), agent="claude", mode="accept-edits")
+            release.set()
+            first.get_job_result(job, 10)
+            other.ask_sync("x", str(self.work), agent="claude", mode="accept-edits")  # free again
+            other.ask_sync("x", str(self.work), agent="claude", mode="accept-edits")
+        self.assertEqual(len(seen), 4)
+
+    def test_the_folder_is_free_after_a_cancel_or_a_failed_start(self) -> None:
+        runner = self._runner()
+        job, release = self._busy(runner, self.work)
+        runner.cancel_job(job)
+        release.set()
+        with self.assertRaises(BridgeError):
+            runner.get_job_result(job, 10)
+        self.assertEqual(runner._writes, {})
+        with mock.patch.object(runner._executor, "submit", side_effect=RuntimeError("closing")), \
+                self.assertRaises(RuntimeError):
+            runner.start_job("x", str(self.work), mode="accept-edits")
+        self.assertEqual(runner._writes, {})
+
+    def test_only_one_of_many_at_once_gets_the_folder(self) -> None:
+        for _round in range(5):
+            self._race(_round)
+
+    def _race(self, n: int) -> None:
+        folder = self.work / f"race{n}"
+        folder.mkdir()
+        runners = [self._runner() for _ in range(6)]
+        go, won = threading.Barrier(6), []
+
+        def claim(r: AgyRunner) -> None:
+            go.wait()
+            try:
+                r.claim_writes("k", folder, "claude", "accept-edits")
+                won.append(r)
+            except BridgeError:
+                pass
+
+        threads = [threading.Thread(target=claim, args=(r,)) for r in runners]
+        [t.start() for t in threads], [t.join() for t in threads]
+        self.assertEqual(len(won), 1)
+
+    def test_rooms_keep_their_own_order(self) -> None:
+        room, client = self._runner(), self._runner()
+        room.is_mcp_server = False  # the service that runs the rooms
+        client.claim_writes("k", self.work, "agy", "accept-edits")
+        room.claim_writes("r", self.work, "claude", "accept-edits")  # not refused
+        client.release_writes("k")
+        with self.assertRaisesRegex(BridgeError, "Claude is already changing files"):  # but seen by others
+            client.claim_writes("k", self.work, "agy", "accept-edits")
+
+    def test_disabled_agents_setting(self) -> None:
+        from parlens.config import ConfigError
+
+        path = self.root / "c.json"
+        path.write_text(json.dumps({"disabled_agents": ["Claude"], "log_dir": str(self.root / "l")}), encoding="utf-8")
+        self.assertEqual(load_config(path).disabled_agents, ["claude"])
+        for bad in (["cluade"], "claude"):
+            path.write_text(json.dumps({"disabled_agents": bad, "log_dir": str(self.root / "l")}), encoding="utf-8")
+            with self.assertRaisesRegex(ConfigError, "disabled_agents"):
+                load_config(path)
+
+    def test_antigravity_is_recognised_as_a_caller(self) -> None:
+        from parlens.caller import describe_client
+
+        who = describe_client("antigravity-client", None, "v1.0.0")
+        self.assertEqual((who["kind"], who["name"]), ("antigravity", "Antigravity"))
+
+    def test_doctor_checks_claude(self) -> None:
+        import contextlib
+        import io
+
+        from parlens import cli
+
+        def doctor(stdout: str, rc: int = 0, env: dict | None = None) -> str:
+            out = io.StringIO()
+            done = subprocess.CompletedProcess([], rc, stdout, "")
+            with mock.patch("subprocess.run", return_value=done), contextlib.redirect_stdout(out), \
+                    mock.patch.dict(os.environ, env or {}):
+                if not env:
+                    os.environ.pop("ANTHROPIC_API_KEY", None)
+                cli._check_claude(self.cfg)
+            return out.getvalue()
+
+        self.assertIn("OK", doctor('{"loggedIn": true}'))
+        self.assertNotIn("API", doctor('{"loggedIn": true}'))
+        self.assertIn("NOT SIGNED IN", doctor('{"loggedIn": false}', 1))
+        self.assertIn("OK", doctor("unknown command", 1))  # an older version that can't say
+        self.assertIn("ANTHROPIC_API_KEY", doctor('{"loggedIn": true}', env={"ANTHROPIC_API_KEY": "x"}))
+        self.cfg.disabled_agents = ["claude"]
+        self.assertIn("disabled_agents", doctor('{"loggedIn": true}'))
+
+
 class TestNestedAgents(unittest.TestCase):
     """An agent that Parlens started must not start further agents through Parlens."""
 
@@ -516,7 +784,7 @@ class TestNestedAgents(unittest.TestCase):
         "import sys; from pathlib import Path; from parlens.config import BridgeConfig\n"
         "from parlens.runner import AgyRunner, BridgeError\n"
         "r = AgyRunner(BridgeConfig(agy_path=sys.executable, allowed_roots=[Path(sys.argv[2])], log_dir=Path(sys.argv[1])))\n"
-        "r.guard_nesting = True\n"
+        "r.is_mcp_server = True\n"
         "try:\n    r.validate_request('hi', sys.argv[2], None, 'plan', None); print('ALLOWED')\n"
         "except BridgeError as e: print('REFUSED', e)\n"
     )
@@ -822,7 +1090,7 @@ class TestRoomClaudeTurn(unittest.TestCase):
         return seen
 
     def test_room_mode_is_passed_as_permission_mode(self) -> None:
-        for mode, expected in (("plan", "plan"), ("accept-edits", "acceptEdits"), ("auto", "auto")):
+        for mode, expected in (("plan", "dontAsk"), ("accept-edits", "acceptEdits"), ("auto", "auto")):
             cmd = self._turn(mode)["cmd"]
             self.assertEqual(cmd[cmd.index("--permission-mode") + 1], expected, mode)
 
@@ -1438,7 +1706,11 @@ class TestConfigSafety(unittest.TestCase):
         for python, config in (("/opt/venv/bin/python", None), ("C:\\Users\\Ö z\\python.exe", "C:\\it's\\config.json")):
             texts = {title.split(" (")[0]: text for title, text in client_setup(python, config)}
             with self.subTest(python=python):
-                self.assertEqual(set(texts), {"Claude Code", "Codex", "Claude Desktop"})
+                self.assertEqual(set(texts), {"Claude Code", "Codex", "Antigravity CLI", "Claude Desktop"})
+                # agy takes its own flags only before the name, and the command after "--".
+                agy = texts["Antigravity CLI"]
+                self.assertTrue(agy.endswith(f'parlens -- "{python}" -m parlens'), agy)
+                self.assertEqual("--env PARLENS_CONFIG=" in agy.split(" parlens -- ")[0], bool(config))
                 codex = tomllib.loads(texts["Codex"])["mcp_servers"]["parlens"]
                 self.assertGreater(codex.pop("tool_timeout_sec"), 600)  # Codex's default is 60 s
                 self.assertEqual(codex, json.loads(texts["Claude Desktop"])["mcpServers"]["parlens"])

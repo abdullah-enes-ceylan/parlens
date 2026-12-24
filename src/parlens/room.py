@@ -16,6 +16,9 @@ from typing import Any
 
 from .backends import (
     AGENT_NAMES,
+    CLAUDE_EFFORT_LEVELS,
+    CLAUDE_MODEL_RE,
+    WRITE_MODES,
     ClaudeStream,
     claude_command,
     claude_model_mismatch,
@@ -51,16 +54,10 @@ MAX_MESSAGE_BYTES = 120_000  # one posted message
 CONTEXT_BYTES = 150_000  # all messages in one prompt; agy takes 180,000 bytes in total
 
 
-# Levels `claude --effort` accepts.
-CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 ROOM_AGENTS = ("agy", "claude")
 MODE_ORDER = ("plan", "accept-edits", "auto")
-# Modes that let an agent change files or run commands.
-WRITE_MODES = ("accept-edits", "auto")
 SENDER_OF = {"agy": "antigravity", "claude": "claude"}
 AGENT_OF_SENDER = {v: k for k, v in SENDER_OF.items()}
-# Claude CLI model: an alias (sonnet) or a full id, optionally with a suffix like [1m].
-CLAUDE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,79}$")
 # Told to every agent with the transcript, so it doesn't act on a request meant for the other.
 ADDRESSING_RULE = (
     "Lines marked [USER → name] are addressed to that participant. Act only on requests "
@@ -917,6 +914,8 @@ class RoomManager:
         started = time.monotonic()
         cancel_ev = self._cancel_signal(room_id, "claude")
         streams: list[ClaudeStream] = []
+        # Rooms are never held back by it; it keeps an MCP client's agent out of these files.
+        write_key = f"room:{room_id}:claude"
 
         def _on_line(st: ClaudeStream, line: str) -> None:
             st.feed(line)
@@ -973,6 +972,7 @@ class RoomManager:
         try:
             if session_id and not self._has_news_for(room_id, "claude", since):
                 return  # a queued message was already read by the turn that just ended
+            self.runner.claim_writes(write_key, Path(meta["folder"]), "claude", str(claude.get("mode") or "plan"))
             try:
                 st, last_seq = _attempt(session_id, since)
             except BridgeError as first_err:
@@ -1023,6 +1023,7 @@ class RoomManager:
             with self._lock:
                 self._claude_live.pop(room_id, None)
                 self._turn_cancel.pop((room_id, "claude"), None)
+            self.runner.release_writes(write_key)
             self._finish_turn(room_id, "claude")
 
     def cancel_room(self, room_id: str) -> None:

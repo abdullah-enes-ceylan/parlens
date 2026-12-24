@@ -1,6 +1,6 @@
 # Çok ajanlı Parlens planı
 
-_Hazırlanma: 2026-12-24. Claude hazırladı, Neon high görüş verdi (sohbet `b68d6056`). Henüz kod yok._
+_Hazırlanma: 2026-12-24. Claude hazırladı, Neon high görüş verdi (sohbet `b68d6056`). Durum adım tablosunda._
 
 ## Hedef
 
@@ -29,7 +29,9 @@ Hepsi aynı viewer'da görünür; aynı klasör izni, durdurma, takılma korumas
 
 | Konu | Durum |
 | --- | --- |
-| Claude plan modu yeni, sürdürülen ve önce düzenleme modunda açılmış sohbette dosya yazmıyor | Denendi (24 Aralık, 3/3) |
+| Claude'un plan modu dosya aracını engelliyor ama kabuk komutuyla yazmayı engellemiyor (`echo x > b.txt` çalıştı) | Denendi (24 Aralık) |
+| Salt okunur Claude: `--permission-mode dontAsk` + `--setting-sources ""` + sınırlı `--tools`. Yeni, sürdürülen ve oda sohbetinde yazmalar reddediliyor, `git log` çalışıyor | Denendi (24 Aralık) |
+| Claude sohbeti başka klasörden de sürdürülebiliyor | Denendi (24 Aralık) |
 | Claude'u çalıştırma, çıktısını okuma, durdurma kodu | Odalarda var ve çalışıyor |
 | Claude `--strict-mcp-config` ile kullanıcının MCP sunucularını yüklemiyor | Denendi |
 | Codex: `codex exec --json -` istemi stdin'den alıyor, olayları satır satır yazıyor, varsayılanı salt okunur | Resmî belge, denenmedi |
@@ -37,7 +39,8 @@ Hepsi aynı viewer'da görünür; aynı klasör izni, durdurma, takılma korumas
 | Codex, MCP sunucularına ortam değişkenlerinin çoğunu geçirmiyor; süreç zinciri kontrolü ise agy, Claude ve Codex'te çalışıyor | Denendi (24 Aralık) |
 | Codex ana ajan olarak Parlens üzerinden agy'yi çağırabiliyor | Denendi (24 Aralık) |
 | `codex exec` onay soramadığı için MCP araçlarını varsayılanda reddediyor (`default_tools_approval_mode = "approve"` gerekir); ekransız agy de `mcp(...)` izni istiyor | Denendi (24 Aralık) |
-| agy MCP sunucusu ekleyebiliyor (`agy mcp add`), yani Parlens'i çağırabilir | Komut var, denenmedi |
+| agy, Parlens üzerinden Claude'u çağırabiliyor; kendini `antigravity-client` diye tanıtıyor. `agy mcp add` geçici bir ev klasöründe denendi | Denendi (24 Aralık) |
+| Codex, Parlens üzerinden Claude'u çağırabiliyor | Denendi (24 Aralık) |
 | Bu bilgisayarda Codex CLI 0.180.0 kurulu ve ChatGPT hesabıyla giriş yapılmış | Bakıldı (24 Aralık) |
 | `codex mcp-server` kaldırıldı, `app-server` deneysel; yol `codex exec` | Resmî belge |
 
@@ -63,7 +66,7 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 | --- | --- | --- | --- |
 | 1 | Döngü koruması (agy için bugün de gerekli). _Bitti (24 Aralık)_ | Küçük | 2.2.0 |
 | 2 | `backends.py` ve kayıtlara `agent` alanı; davranış değişmez. _Bitti (24 Aralık)_ | Orta | 2.2.0 |
-| 3 | **Claude'u hedef yap:** `ask_agent`, yazma kilidi, viewer'da ad ve logo, `doctor`; agy'nin çağıran olması (`parlens init` çıktısına `agy mcp add`, çağıran adı ve logosu) | Orta | 2.2.0 |
+| 3 | **Claude'u hedef yap:** `ask_agent`, yazma kilidi, viewer'da ad ve logo, `doctor`; agy'nin çağıran olması (`parlens init` çıktısına `agy mcp add`, çağıran adı ve logosu). _Bitti (24 Aralık)_ | Orta | 2.2.0 |
 | 4 | Codex denemesi: gerçek çıktı, salt okunur (yeni ve sürdürülen), MCP kapatma, Windows sandbox'ı | Küçük | - |
 | 5 | **Codex'i hedef yap** | Orta | 2.3.0 |
 | 6 | Codex'i odalara üçüncü üye olarak ekle (`@codex`) | Büyük | 2.4.0 |

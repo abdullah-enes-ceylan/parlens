@@ -134,7 +134,7 @@ def create_server(
             log.warning("failed to record chat event: %s", e)
 
     runner = AgyRunner(cfg, on_event=_safe_log_event)
-    runner.guard_nesting = True
+    runner.is_mcp_server = True
     npm_mgr = NpmManager(cfg, runner.check_folder)
     # Rooms run only in the Parlens service; the room tools below reach it over HTTP.
     room_mgr = None
@@ -147,11 +147,19 @@ def create_server(
             "Cross-platform bridge to Google Antigravity CLI (agy). "
             "Use ask_agy (or ask_agy_start + ask_agy_result for long tasks) to delegate work, "
             "analyze_files / deep_search to offload heavy context, and adversarial_review for "
-            "independent second opinions. All operations are restricted to allowed_roots."
+            "independent second opinions. With other agent CLIs installed (Claude), ask_agent hands work "
+            "to them too. All operations are restricted to allowed_roots."
         ),
     )
 
     mcp.runner, mcp.service = runner, service
+
+    agents = runner.available_agents()
+
+    def _agent_tool(fn: Any) -> Any:
+        """Register a tool whose `agent` can only be one that is installed and turned on."""
+        fn.__annotations__["agent"] = Literal[tuple(agents or ["agy"])]
+        return mcp.tool()(fn)
 
     def _wrap(fn: Any, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -242,9 +250,73 @@ def create_server(
         )
         return f"job_id={job_id} | status=RUNNING | poll with ask_agy_result or cancel with ask_agy_cancel"
 
+    if any(a != "agy" for a in agents):
+
+        @_agent_tool
+        def ask_agent(
+            agent: str,
+            prompt: str,
+            folder: str,
+            access: FolderAccess,
+            model: str | None = None,
+            mode: str = "plan",
+            timeout_s: int | None = None,
+            conversation_id: str | None = None,
+            caller_model: str | None = None,
+            effort: str | None = None,
+            ctx: Context | None = None,
+        ) -> str:
+            """Send a task to another AI agent on this computer and wait for its response.
+
+            For tasks over ~45s, or to use several agents at once, use ask_agent_start.
+
+            Args:
+                agent: 'agy' (Google Antigravity) or 'claude' (Claude Code), as far as installed.
+                prompt: The task. The agent sees the folder but not your conversation, so say all it needs.
+                folder: Project directory inside allowed_roots.
+                model: Optional. agy: see agy_models. claude: an alias (opus, sonnet) or a full model id.
+                mode: 'plan' (read-only, default), 'accept-edits' (can edit files), or 'auto'. Only one agent
+                    at a time can change files in a folder.
+                timeout_s: Optional hard time limit in seconds. Omit it: a stuck agent is stopped anyway.
+                conversation_id: Optional id from an earlier response of the same agent, to continue on the same
+                    topic. Send only the new request then.
+                caller_model: Optional exact id of the model you are, shown in the live viewer.
+                effort: Optional reasoning effort: low|medium|high|xhigh|max.
+            """
+            return _wrap(
+                runner.ask_sync, prompt=prompt, folder=folder, model=model, mode=mode, timeout_s=timeout_s,
+                conversation_id=conversation_id, caller_model=caller_model, caller=caller_from_context(ctx),
+                tool_name="ask_agent", effort=effort, agent=agent,
+            )
+
+        @_agent_tool
+        def ask_agent_start(
+            agent: str,
+            prompt: str,
+            folder: str,
+            access: FolderAccess,
+            model: str | None = None,
+            mode: str = "plan",
+            timeout_s: int | None = None,
+            conversation_id: str | None = None,
+            caller_model: str | None = None,
+            effort: str | None = None,
+            ctx: Context | None = None,
+        ) -> str:
+            """Like ask_agent (same arguments), but in the background: returns a job_id at once.
+
+            Get the result with ask_agy_result(job_id), stop it with ask_agy_cancel(job_id).
+            """
+            job_id = _wrap(
+                runner.start_job, prompt=prompt, folder=folder, model=model, mode=mode, timeout_s=timeout_s,
+                conversation_id=conversation_id, caller_model=caller_model, caller=caller_from_context(ctx),
+                tool_name="ask_agent_start", effort=effort, agent=agent,
+            )
+            return f"job_id={job_id} | status=RUNNING | poll with ask_agy_result or cancel with ask_agy_cancel"
+
     @mcp.tool()
     def ask_agy_result(job_id: str, wait_s: int = 40) -> str:
-        """Fetch the result of a background job started with ask_agy_start.
+        """Fetch the result of a background job started with ask_agy_start or ask_agent_start.
 
         Waits up to wait_s (1-45s). Returns status=RUNNING if still working, or the full response when DONE.
         """
@@ -263,12 +335,12 @@ def create_server(
 
     @mcp.tool()
     def ask_agy_list() -> str:
-        """List active and recent background Antigravity jobs."""
+        """List active and recent background jobs of every agent."""
         jobs = runner.list_jobs()
         if not jobs:
             return "No active or recent jobs."
         lines = [
-            f"{j['job_id']} | {j['status']} | {j['elapsed_s']}s | {j['mode']} | {j['model']} | {j['folder']} | {j['preview']}"
+            f"{j['job_id']} | {j['agent']} | {j['status']} | {j['elapsed_s']}s | {j['mode']} | {j['model']} | {j['folder']} | {j['preview']}"
             for j in jobs
         ]
         return "\n".join(lines)
@@ -303,7 +375,7 @@ def create_server(
 
     # --- Purpose-built delegation tools (read-only plan mode by default) ----
 
-    @mcp.tool()
+    @_agent_tool
     def analyze_files(
         folder: str,
         question: str,
@@ -313,6 +385,7 @@ def create_server(
         timeout_s: int | None = None,
         caller_model: str | None = None,
         effort: str | None = None,
+        agent: str = "agy",
         ctx: Context | None = None,
     ) -> str:
         """Offload large file, log, or codebase analysis to Antigravity (read-only plan mode) to save context tokens.
@@ -322,10 +395,11 @@ def create_server(
             question: What to analyze, summarize, or extract.
             paths: Relative file/directory paths to focus on. Pass them whenever you know the relevant files:
                 without paths agy explores the repository itself, which costs far more tokens and time.
-            model: Optional model override.
+            model: Optional model override (a model of the chosen agent).
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
                 summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
+            agent: Who does it: 'agy' (default) or another installed agent.
         """
         scope = ""
         if paths:
@@ -348,9 +422,10 @@ def create_server(
             caller=caller_from_context(ctx),
             tool_name="analyze_files",
             effort=effort,
+            agent=agent,
         )
 
-    @mcp.tool()
+    @_agent_tool
     def adversarial_review(
         folder: str,
         focus: str,
@@ -360,6 +435,7 @@ def create_server(
         timeout_s: int | None = None,
         caller_model: str | None = None,
         effort: str | None = None,
+        agent: str = "agy",
         ctx: Context | None = None,
     ) -> str:
         """Request an independent, critical second-opinion review of code, a diff, or a design plan (read-only).
@@ -368,10 +444,11 @@ def create_server(
             folder: Project directory inside allowed_roots.
             focus: What to critique (e.g., security, edge cases, race conditions, architecture).
             target: Optional file path, branch/diff description, or inline plan snippet.
-            model: Optional model override.
+            model: Optional model override (a model of the chosen agent).
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
                 summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
+            agent: Who does it: 'agy' (default) or another installed agent.
         """
         target_block = f"Target / context:\n{target}\n\n" if target else ""
         prompt = (
@@ -392,9 +469,10 @@ def create_server(
             caller=caller_from_context(ctx),
             tool_name="adversarial_review",
             effort=effort,
+            agent=agent,
         )
 
-    @mcp.tool()
+    @_agent_tool
     def deep_search(
         folder: str,
         query: str,
@@ -403,6 +481,7 @@ def create_server(
         timeout_s: int | None = None,
         caller_model: str | None = None,
         effort: str | None = None,
+        agent: str = "agy",
         ctx: Context | None = None,
     ) -> str:
         """Delegate broad repository search, call-graph tracing, or git history archaeology to Antigravity (read-only).
@@ -410,10 +489,11 @@ def create_server(
         Args:
             folder: Project directory inside allowed_roots.
             query: What to trace or investigate across the repository or git history.
-            model: Optional model override.
+            model: Optional model override (a model of the chosen agent).
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
                 summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
+            agent: Who does it: 'agy' (default) or another installed agent.
         """
         prompt = (
             "Perform a thorough read-only search and investigation across this repository "
@@ -433,19 +513,20 @@ def create_server(
             caller=caller_from_context(ctx),
             tool_name="deep_search",
             effort=effort,
+            agent=agent,
         )
 
     # --- Session history & analytics tools ----------------------------------
 
     @mcp.tool()
     def agy_conversations(folder: str | None = None, limit: int = 15) -> str:
-        """List recent Antigravity conversation sessions so you can resume one with conversation_id."""
+        """List recent conversations, each with its agent, so you can resume one with conversation_id."""
         eff_limit = max(1, min(int(limit), 50))
         convs = store.list_conversations(folder_filter=folder, limit=eff_limit)
         if not convs:
             return "No recorded conversations found."
         lines = [
-            f"{c['conversation_id']} | {c['folder']} | {c['count']} msgs | {c['last_ts']} | {c['preview']}"
+            f"{c['conversation_id']} | {c['agent']} | {c['folder']} | {c['count']} msgs | {c['last_ts']} | {c['preview']}"
             for c in convs
         ]
         return "\n".join(lines)

@@ -18,6 +18,7 @@ _KNOWN = (
     (re.compile(r"claude", re.I), "claude", "Claude"),
     (re.compile(r"codex", re.I), "codex", "Codex"),
     (re.compile(r"cursor", re.I), "cursor", "Cursor"),
+    (re.compile(r"antigravity", re.I), "antigravity", "Antigravity"),
 )
 UNKNOWN_NAME = "MCP client"
 # Events written before callers were recorded: they were always shown as Claude.

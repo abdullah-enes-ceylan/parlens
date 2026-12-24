@@ -920,6 +920,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .from-claude { --caller: var(--dot-claude); }
   .from-codex { --caller: var(--dot-codex); }
   .from-cursor { --caller: var(--dot-cursor); }
+  .from-antigravity { --caller: var(--dot-agy); }
   .from-other { --caller: var(--dot-other); }
   .card.msg-caller {
     align-self: flex-end;
@@ -1797,7 +1798,7 @@ function callerName(ev) {
 
 function callerKind(ev) {
   if (!("caller" in ev)) return "claude";
-  return ["claude", "codex", "cursor"].includes(ev.caller?.kind) ? ev.caller.kind : "other";
+  return ["claude", "codex", "cursor", "antigravity"].includes(ev.caller?.kind) ? ev.caller.kind : "other";
 }
 
 // The mark next to a name: the app's logo, or a dot where there is none (the user, unknown

@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import shlex
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any
@@ -154,6 +156,10 @@ def client_setup(python_exe: str, config: str | None) -> list[tuple[str, str]]:
         ("Claude Code (run this in a terminal):", f'claude mcp add -s user parlens {env_arg}-- "{python_exe}" -m parlens'),
         ("Codex (add to ~/.codex/config.toml):", "\n".join(codex)),
         (
+            "Antigravity CLI (run this in a terminal; it lets agy hand work to Claude):",
+            f'agy mcp add {env_arg.replace("-e ", "--env ", 1)}parlens -- "{python_exe}" -m parlens',
+        ),
+        (
             "Claude Desktop (claude_desktop_config.json), Cursor (~/.cursor/mcp.json) and most other MCP clients:",
             json.dumps({"mcpServers": {"parlens": entry}}, indent=2, ensure_ascii=False),
         ),
@@ -186,6 +192,37 @@ def _check_agy(cfg: BridgeConfig) -> bool:
     return True
 
 
+def _check_claude(cfg: BridgeConfig) -> None:
+    """Optional, so it never makes doctor fail."""
+    from .backends import claude_turn_env, discover_claude_path
+
+    path = discover_claude_path(cfg.claude_path)
+    if not path:
+        print("Claude CLI    : not found (optional: lets other agents hand work to Claude, and Claude answer in rooms)")
+        return
+    signed_in = True
+    try:  # uses no quota; a version without this command just can't tell us
+        done = subprocess.run(
+            [path, "auth", "status"], capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=30, stdin=subprocess.DEVNULL, env=claude_turn_env(),
+        )
+        status = json.loads(done.stdout)
+        signed_in = not isinstance(status, dict) or status.get("loggedIn") is not False
+    except ValueError:
+        pass
+    except (OSError, subprocess.SubprocessError) as e:
+        print(f"Claude CLI    : FOUND, BUT NOT WORKING ({path}): {e}")
+        return
+    if signed_in:
+        print(f"Claude CLI    : OK ({path})")
+    else:
+        print(f"Claude CLI    : FOUND, BUT NOT SIGNED IN ({path}); run `claude` in a terminal and sign in")
+    if os.environ.get("ANTHROPIC_API_KEY"):
+        print("                ANTHROPIC_API_KEY is set: Claude may bill that API account instead of your subscription.")
+    if "claude" in cfg.disabled_agents:
+        print("                Turned off for MCP clients (disabled_agents).")
+
+
 def _check_service(cfg: BridgeConfig) -> None:
     from .service import ServiceClient
 
@@ -215,11 +252,8 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     if others_can_open(cfg.log_dir):
         print(f"                Other users of this computer can open it. To prevent that: chmod 700 {shlex.quote(str(cfg.log_dir))}")
 
-    from .backends import discover_claude_path
-
     ok = _check_agy(cfg)
-    claude = discover_claude_path(cfg.claude_path)
-    print(f"Claude CLI    : {f'OK ({claude})' if claude else 'not found (optional: lets Claude answer in rooms by itself)'}")
+    _check_claude(cfg)
 
     if cfg.allowed_roots:
         print(f"Allowed roots : OK ({len(cfg.allowed_roots)} directories)")

@@ -48,6 +48,18 @@ def _replace_with_retry(src: Path, dst: Path, attempts: int = 5) -> None:
             time.sleep(0.02 * (i + 1))
 
 
+def _read_with_retry(path: Path, attempts: int = 5) -> str:
+    """Read a file that another process may be replacing right now (Windows then denies access)."""
+    for i in range(attempts):
+        try:
+            return path.read_text(encoding="utf-8")
+        except PermissionError:
+            if i == attempts - 1:
+                raise
+            time.sleep(0.01 * (i + 1))
+    raise AssertionError("unreachable")
+
+
 class LiveBoard:
     """A directory of per-process live snapshots plus cancel markers."""
 
@@ -62,12 +74,14 @@ class LiveBoard:
         return f"{os.getpid()}-{uuid.uuid4().hex[:6]}"
 
     def publish(
-        self, instance: str, runs: list[dict[str, Any]], jobs: list[dict[str, Any]], agents: list[int] | None = None
+        self, instance: str, runs: list[dict[str, Any]], jobs: list[dict[str, Any]],
+        agents: list[int] | None = None, writes: list[dict[str, Any]] | None = None,
     ) -> None:
-        """`agents`: ids of the agent processes this bridge is running (see processes.py)."""
+        """`agents`: ids of the agent processes this bridge is running (see processes.py).
+        `writes`: runs that may change files, so no other one starts in the same folder."""
         self.dir.mkdir(parents=True, exist_ok=True)
         payload = {"instance": instance, "pid": os.getpid(), "heartbeat": time.time(), "runs": runs, "jobs": jobs,
-                   "agents": agents or []}
+                   "agents": agents or [], "writes": writes or []}
         target = self.dir / f"{instance}.json"
         tmp = self.dir / f".{instance}.tmp"
         tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
@@ -94,9 +108,9 @@ class LiveBoard:
             if exclude and path.stem == exclude:
                 continue
             try:
-                data = json.loads(path.read_text(encoding="utf-8"))
+                data = json.loads(_read_with_retry(path))
             except (OSError, ValueError):
-                continue  # being replaced right now, or half-written by an older version
+                continue  # gone meanwhile, or half-written by an older version
             age = now - float(data.get("heartbeat") or 0)
             if age > DELETE_AFTER_S:
                 try:

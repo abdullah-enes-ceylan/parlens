@@ -20,6 +20,8 @@ from .processes import agent_env
 # Agent id -> the name people see. Logged events carry the id as `agent`; older ones have none
 # and are all agy's.
 AGENT_NAMES = {"agy": "Antigravity", "claude": "Claude"}
+# Modes that let an agent change files or run commands.
+WRITE_MODES = ("accept-edits", "auto")
 
 
 def agent_name(event: dict[str, Any]) -> str:
@@ -107,6 +109,9 @@ class Backend:
 
     id: str
     cli: str  # the program's name in messages
+    model_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+    effort_levels: tuple[str, ...] = ()
+    timeout_grace_s = 0  # how much longer to wait than a CLI that has a time limit of its own
 
     @property
     def name(self) -> str:
@@ -206,9 +211,26 @@ class AgyStream:
 
 # --- Claude Code -------------------------------------------------------------------------
 
-# Room mode -> `claude --permission-mode`. Without it a Claude turn ignored the room's mode,
-# so a read-only (plan) room could still let Claude edit files.
-CLAUDE_PERMISSION_MODES = {"plan": "plan", "accept-edits": "acceptEdits", "auto": "auto"}
+# Levels `claude --effort` accepts.
+CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
+# Claude CLI model: an alias (sonnet) or a full id, optionally with a suffix like [1m].
+CLAUDE_MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._\-\[\]]{0,79}$")
+# Mode -> `claude --permission-mode`, for the modes that may change files.
+CLAUDE_WRITE_PERMISSION = {"accept-edits": "acceptEdits", "auto": "auto"}
+# Read-only. Claude's own plan mode stops its file tools but runs shell commands that write
+# (`echo x > file`; seen with claude 2.1.350). With dontAsk Claude Code itself refuses all that
+# is not known to only read, so `git log` works and `git branch x` doesn't. The settings files
+# stay out because an allow rule in them (e.g. for Bash) would let writes through again.
+CLAUDE_READ_ONLY = (
+    "--permission-mode", "dontAsk",
+    "--setting-sources", "",
+    "--tools", "Read,Grep,Glob,Bash,Task,WebSearch" + (",PowerShell" if IS_WINDOWS else ""),
+    "--allowedTools", "WebSearch",
+    "--append-system-prompt",
+    "This is a read-only run: you can read files, search, and use commands that only read, such as "
+    "git log. Anything that changes files is refused, so do not try; describe the changes in your "
+    "reply instead. If the folder has a CLAUDE.md and the task is about the project, read it first.",
+)
 
 
 def discover_claude_path(configured: str | None = None) -> str | None:
@@ -386,10 +408,11 @@ def claude_command(
 
     Through stdin because a command line is limited to ~32 KB on Windows (8 KB through a
     .cmd shim, which also expands % & | ^). The mode is always passed: read-only holds for
-    resumed sessions too, whatever mode they were started in.
+    resumed sessions too, whatever mode they were started in. An unknown mode is read-only.
     """
     cmd = [path, "-p", "--output-format", "stream-json", "--verbose"]
-    cmd += ["--permission-mode", CLAUDE_PERMISSION_MODES.get(mode, "plan")]
+    writes = CLAUDE_WRITE_PERMISSION.get(mode)
+    cmd += ["--permission-mode", writes] if writes else CLAUDE_READ_ONLY
     if model:
         cmd += ["--model", model]
     if effort:
@@ -405,6 +428,8 @@ def claude_command(
 class ClaudeBackend(Backend):
     id = "claude"
     cli = "claude"
+    model_re = CLAUDE_MODEL_RE
+    effort_levels = CLAUDE_EFFORT_LEVELS
 
     def __init__(self, path: str) -> None:
         self.path = path
@@ -425,6 +450,8 @@ class ClaudeBackend(Backend):
             return None
         ok = not res.get("is_error") and res.get("subtype") == "success"
         text = str(res.get("result") or "").strip()
+        if not ok and not text and isinstance(res.get("errors"), list):
+            text = "\n".join(str(e) for e in res["errors"])  # e.g. an unknown conversation
         usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
         counts = [usage.get(k) for k in ("input_tokens", "cache_creation_input_tokens", "output_tokens")]
         model = stream.model or main_model_from_usage(res.get("modelUsage"))
