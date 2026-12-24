@@ -36,6 +36,8 @@ from pathlib import Path
 from typing import Any
 
 from .config import IS_WINDOWS, BridgeConfig, load_config
+from .filelock import file_lock
+from .live import _read_with_retry, _replace_with_retry
 from .processes import NESTED_ENV
 from .runner import BridgeError
 
@@ -73,10 +75,30 @@ def token_path(log_dir: Path) -> Path:
 
 def read_token(log_dir: Path) -> str | None:
     try:
-        tok = token_path(log_dir).read_text(encoding="utf-8").strip()
+        tok = _read_with_retry(token_path(log_dir)).strip()
     except OSError:
         return None
     return tok or None
+
+
+def _write_token(path: Path) -> str:
+    """Write a new token atomically (mode 0o600 on POSIX)."""
+    tok = secrets.token_urlsafe(32)
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.{secrets.token_hex(4)}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(tok)
+        if not IS_WINDOWS:
+            os.chmod(tmp, 0o600)
+        _replace_with_retry(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
+    return tok
 
 
 def load_or_create_token(log_dir: Path) -> str:
@@ -95,9 +117,10 @@ def load_or_create_token(log_dir: Path) -> str:
         else:
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 f.write(secrets.token_urlsafe(32))
-    elif not IS_WINDOWS and path.stat().st_mode & 0o077:
+    elif not IS_WINDOWS:
         try:
-            path.chmod(0o600)  # older versions left it readable for other users
+            if path.stat().st_mode & 0o077:
+                path.chmod(0o600)  # older versions left it readable for other users
         except OSError as e:
             log.warning("other users can read %s: %s", path, e)
     tok = read_token(log_dir)
@@ -106,6 +129,16 @@ def load_or_create_token(log_dir: Path) -> str:
             break
         time.sleep(0.05)  # another process has created it and is about to write it
         tok = read_token(log_dir)
+    if not tok:
+        # Likely left empty by a crash between creating and writing the file: recover under a lock.
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with file_lock(path.with_name(f"{TOKEN_FILE}.lock")) as locked:
+            tok = read_token(log_dir)
+            if not tok and locked:
+                try:
+                    tok = _write_token(path)
+                except OSError as e:
+                    log.warning("could not replace empty token %s: %s", path, e)
     if not tok:
         raise BridgeError(f"Could not create the service token at {path}")
     return tok
@@ -116,9 +149,19 @@ def load_or_create_token(log_dir: Path) -> str:
 class ServiceClient:
     """Plain HTTP to the viewer port on 127.0.0.1, without any system proxy."""
 
-    def __init__(self, cfg: BridgeConfig, timeout: float = 5.0) -> None:
-        host = cfg.viewer_host if cfg.viewer_host not in ("0.0.0.0", "::", "") else "127.0.0.1"
-        self.base = f"http://{host}:{cfg.viewer_port}"
+    def __init__(
+        self,
+        cfg: BridgeConfig,
+        timeout: float = 5.0,
+        host: str | None = None,
+        port: int | None = None,
+    ) -> None:
+        raw_host = cfg.viewer_host if host is None else host
+        eff_host = raw_host if raw_host not in ("0.0.0.0", "::", "") else "127.0.0.1"
+        if ":" in eff_host and not eff_host.startswith("["):
+            eff_host = f"[{eff_host}]"
+        eff_port = cfg.viewer_port if port is None else port
+        self.base = f"http://{eff_host}:{eff_port}"
         self.log_dir = cfg.log_dir
         self.timeout = timeout
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -199,7 +242,7 @@ def _bind(cfg: BridgeConfig, host: str, port: int, factory: Any, attempts: int =
 
     Returns the server, or None if another Parlens service already runs there.
     """
-    client = ServiceClient(cfg)
+    client = ServiceClient(cfg, host=host, port=port)
     refused = False
     for _ in range(attempts):
         try:
@@ -272,6 +315,7 @@ def run_service(
             return
         stopping.set()
         log.info("stopping the Parlens service")
+        server.begin_close()
         threading.Thread(target=server.shutdown, name="parlens-service-stop", daemon=True).start()
 
     server.on_shutdown = _shutdown

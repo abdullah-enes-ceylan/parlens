@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import re
 import time
@@ -58,6 +59,50 @@ def _read_with_retry(path: Path, attempts: int = 5) -> str:
                 raise
             time.sleep(0.01 * (i + 1))
     raise AssertionError("unreachable")
+
+
+def _ends_with_newline(path: Path) -> bool:
+    """True for a missing or empty file too."""
+    try:
+        with path.open("rb") as f:
+            f.seek(-1, os.SEEK_END)
+            return f.read(1) == b"\n"
+    except OSError:
+        return True
+
+
+def tail_lines(path: Path, lines: int, max_bytes: int = 262_144) -> str | None:
+    """Last `lines` lines of `path`, reading from the end (at most `max_bytes`). None if unreadable."""
+    want = max(1, int(lines))
+    try:
+        with path.open("rb") as f:
+            f.seek(0, os.SEEK_END)
+            pos = f.tell()
+            if pos == 0:
+                return ""
+            chunks: list[bytes] = []
+            newlines = 0
+            remaining = max_bytes
+            while pos > 0 and newlines <= want and remaining > 0:
+                step = min(8192, pos, remaining)
+                pos -= step
+                f.seek(pos)
+                buf = f.read(step)
+                if not buf:
+                    break
+                chunks.append(buf)
+                newlines += buf.count(b"\n")
+                remaining -= len(buf)
+    except OSError:
+        return None
+    data = b"".join(reversed(chunks))
+    if pos > 0:
+        # Drop a leading partial UTF-8 character if we cut inside one.
+        i = 0
+        while i < len(data) and (data[i] & 0xC0) == 0x80:
+            i += 1
+        data = data[i:]
+    return "\n".join(data.decode("utf-8", errors="replace").splitlines()[-want:])
 
 
 class LiveBoard:
@@ -111,7 +156,14 @@ class LiveBoard:
                 data = json.loads(_read_with_retry(path))
             except (OSError, ValueError):
                 continue  # gone meanwhile, or half-written by an older version
-            age = now - float(data.get("heartbeat") or 0)
+            if not isinstance(data, dict):
+                continue
+            hb = data.get("heartbeat")
+            if hb is None:
+                hb = 0.0
+            elif isinstance(hb, bool) or not isinstance(hb, (int, float)) or not math.isfinite(hb):
+                continue
+            age = now - float(hb)
             if age > DELETE_AFTER_S:
                 try:
                     path.unlink()

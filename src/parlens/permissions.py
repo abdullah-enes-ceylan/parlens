@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
+import math
 import re
 import threading
 import time
@@ -146,18 +147,26 @@ class FolderPermissions:
 
 def open_requests(log_dir: Path) -> list[dict[str, Any]]:
     """Unanswered requests of every bridge, oldest first; removes expired ones."""
-    out = []
-    for file in (Path(log_dir) / "permissions").glob("*.json"):
+    out: list[dict[str, Any]] = []
+    try:
+        files = list((Path(log_dir) / "permissions").glob("*.json"))
+    except OSError:
+        return out
+    now = time.time()
+    for file in files:
         data = _read(file)
-        if data is None or not data.get("folder"):
+        if data is None or not isinstance(data.get("folder"), str) or not data["folder"]:
+            continue
+        ts = data.get("ts")
+        if isinstance(ts, bool) or not isinstance(ts, (int, float)) or not math.isfinite(ts):
             continue
         answer = file.with_suffix(".answer")
-        if time.time() - float(data.get("ts") or 0) > REQUEST_TTL_S:
+        if now - float(ts) > REQUEST_TTL_S:
             _delete(file)
             _delete(answer)
         elif not answer.exists():
             out.append(data)
-    return sorted(out, key=lambda d: d["ts"])
+    return sorted(out, key=lambda d: float(d["ts"]))
 
 
 def find_request(log_dir: Path, request_id: str) -> dict[str, Any] | None:

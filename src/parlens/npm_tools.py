@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import BridgeConfig
+from .live import tail_lines
 from .runner import BridgeError, kill_process_tree, popen_platform_kwargs
 
 log = logging.getLogger("parlens.npm")
@@ -77,10 +78,8 @@ class NpmManager:
         return self.config.log_dir / f"{safe}-{digest}-{task}.log"
 
     def _tail(self, path: Path, lines: int) -> str:
-        if not path.is_file():
-            return "(no log)"
-        text = path.read_text(encoding="utf-8", errors="replace")
-        return "\n".join(text.splitlines()[-lines:]) or "(empty)"
+        text = tail_lines(path, lines)
+        return "(no log)" if text is None else (text or "(empty)")
 
     def run(self, folder: str, task: str) -> str:
         if task not in NPM_TASKS:
@@ -204,33 +203,6 @@ class NpmManager:
             for (folder, task), p in self._procs.items()
         ]
         return "\n".join(rows) or "No running processes."
-
-    def list_logs(self) -> list[dict[str, Any]]:
-        """Return metadata for *.log files in log_dir for the web viewer."""
-        items: list[dict[str, Any]] = []
-        if not self.config.log_dir.is_dir():
-            return items
-        logs = (p for p in self.config.log_dir.glob("*.log") if p.name != "service.log")  # Parlens' own
-        for p in sorted(logs, key=lambda f: f.stat().st_mtime, reverse=True):
-            try:
-                st = p.stat()
-                items.append({
-                    "name": p.name,
-                    "size": st.st_size,
-                    "mtime": st.st_mtime,
-                })
-            except OSError:
-                continue
-        return items
-
-    def read_log_by_name(self, name: str, lines: int = 200) -> str:
-        """Safely read a single .log file by basename (no path traversal)."""
-        if "/" in name or "\\" in name or ".." in name or not name.endswith(".log"):
-            return "(invalid log name)"
-        target = (self.config.log_dir / name).resolve()
-        if target.parent != self.config.log_dir.resolve() or not target.is_file():
-            return "(log not found)"
-        return self._tail(target, max(1, min(lines, 1000)))
 
     def cleanup_all(self) -> None:
         with self._lock:
