@@ -207,12 +207,16 @@ def _existing_dirs(folders: list[str]) -> list[Path]:
     return out
 
 
+_TRUE_WORDS = {"1", "true", "yes", "on"}
+_FALSE_WORDS = {"0", "false", "no", "off"}
+
+
 def _parse_bool(val: str | bool | None, default: bool) -> bool:
     if isinstance(val, bool):
         return val
     if val is None:
         return default
-    return str(val).strip().lower() in {"1", "true", "yes", "on"}
+    return str(val).strip().lower() in _TRUE_WORDS
 
 
 def _parse_csv(val: str | None) -> list[str]:
@@ -330,6 +334,31 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         except (TypeError, ValueError):
             raise ConfigError(f"{source} must be a whole number, not {val!r}.") from None
 
+    def _bool(key: str, default: bool, env_name: str) -> bool:
+        """True or false from the environment or the file; missing, null or "" = default."""
+        env_val = env(env_name)
+        if env_val is not None:
+            return _parse_bool(env_val, default)
+        val = raw.get(key)
+        if val is None or val == "":
+            return default
+        word = str(val).strip().lower()  # "false" in quotes means false, and so does 0
+        if word in _TRUE_WORDS | _FALSE_WORDS:
+            return word in _TRUE_WORDS
+        raise ConfigError(f'"{key}" in {cfg_file} must be true or false, not {val!r}.')
+
+    def _str_list(key: str, default: list[str], env_name: str) -> list[str]:
+        """A list of strings from the environment or the file; missing or null = default."""
+        env_val = env(env_name)
+        if env_val is not None:
+            return _parse_csv(env_val)
+        val = raw.get(key)
+        if val is None:
+            return list(default)
+        if not isinstance(val, list):
+            raise ConfigError(f'"{key}" in {cfg_file} must be a list, not {val!r}.')
+        return [str(item).strip() for item in val if str(item).strip()]
+
     # Determine log directory: env -> config -> repo/logs -> ~/.parlens/logs
     env_log_dir = env("LOG_DIR")
     if env_log_dir:
@@ -348,22 +377,8 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     else:
         resolved_roots = _resolve_roots(raw)
 
-    # Fallback models
-    env_fallbacks = env("FALLBACK_MODELS")
-    fallback_models = (
-        _parse_csv(env_fallbacks)
-        if env_fallbacks is not None
-        else [str(m).strip() for m in raw.get("fallback_models") or [] if str(m).strip()]
-    )
-
-    # Blocked model patterns
-    env_blocked = env("BLOCKED_MODELS")
-    if env_blocked is not None:
-        blocked = _parse_csv(env_blocked)
-    elif "blocked_model_patterns" in raw and isinstance(raw["blocked_model_patterns"], list):
-        blocked = [str(p).strip() for p in raw["blocked_model_patterns"] if str(p).strip()]
-    else:
-        blocked = ["argon", "orchestrator-g1-pro"]
+    fallback_models = _str_list("fallback_models", [], "FALLBACK_MODELS")
+    blocked = _str_list("blocked_model_patterns", ["argon", "orchestrator-g1-pro"], "BLOCKED_MODELS")
 
     agy_override = env("AGY_PATH") or raw.get("agy_path")
     agy_path = discover_agy_path(str(agy_override) if agy_override else None)
@@ -401,34 +416,21 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         watchdog_idle_s=_int("watchdog_idle_s", 1200, "WATCHDOG_IDLE_S"),
         max_output_chars=_int("max_output_chars", 50_000),
         max_err_chars=_int("max_err_chars", 4_000),
-        enable_npm_tools=_parse_bool(
-            env("ENABLE_NPM"),
-            bool(raw.get("enable_npm_tools", True)),
-        ),
-        viewer_enabled=_parse_bool(
-            env("VIEWER_ENABLED"),
-            bool(raw.get("viewer_enabled", True)),
-        ),
+        enable_npm_tools=_bool("enable_npm_tools", True, "ENABLE_NPM"),
+        viewer_enabled=_bool("viewer_enabled", True, "VIEWER_ENABLED"),
         viewer_host=viewer_host,
         viewer_port=viewer_port,
-        chat_md=_parse_bool(env("CHAT_MD"), bool(raw.get("chat_md", False))),
-        allow_agy_slash_commands=_parse_bool(
-            env("ALLOW_AGY_SLASH_COMMANDS"),
-            bool(raw.get("allow_agy_slash_commands", False)),
-        ),
-        room_claude_strict_mcp=_parse_bool(
-            env("ROOM_CLAUDE_STRICT_MCP"),
-            bool(raw.get("room_claude_strict_mcp", True)),
-        ),
+        chat_md=_bool("chat_md", False, "CHAT_MD"),
+        allow_agy_slash_commands=_bool("allow_agy_slash_commands", False, "ALLOW_AGY_SLASH_COMMANDS"),
+        room_claude_strict_mcp=_bool("room_claude_strict_mcp", True, "ROOM_CLAUDE_STRICT_MCP"),
         room_agy_model=str(env("ROOM_AGY_MODEL") or raw.get("room_agy_model") or "helium").strip(),
         room_claude_model=str(env("ROOM_CLAUDE_MODEL") or raw.get("room_claude_model") or "sonnet").strip(),
         room_codex_model=str(env("ROOM_CODEX_MODEL") or raw.get("room_codex_model") or "").strip(),
         room_effort=str(env("ROOM_EFFORT") or raw.get("room_effort") or "medium").strip().lower(),
         room_claude_models=(
-            _parse_csv(env("ROOM_CLAUDE_MODELS"))
-            if env("ROOM_CLAUDE_MODELS") is not None
-            else [str(m).strip() for m in raw.get("room_claude_models") or [] if str(m).strip()]
-        ) or ["fable", "opus", "sonnet"],
+            _str_list("room_claude_models", ["fable", "opus", "sonnet"], "ROOM_CLAUDE_MODELS")
+            or ["fable", "opus", "sonnet"]
+        ),
         room_all_first=str(env("ROOM_ALL_FIRST") or raw.get("room_all_first") or "agy").strip().lower(),
         log_dir=log_dir,
         config_file=cfg_file,

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -24,6 +25,35 @@ from .config import (
     read_config_file,
     write_config_file,
 )
+
+
+def _note_if_home(folder: Path) -> None:
+    if Path.home().resolve().is_relative_to(folder):
+        print(f"Note: {folder} contains your whole home folder, including private files.")
+
+
+def _linux_desktop() -> Path | None:
+    """The desktop folder under its own name (~/Masaüstü on a Turkish Ubuntu), if the system says it."""
+    config = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
+    try:
+        text = (config / "user-dirs.dirs").read_text(encoding="utf-8")
+    except (OSError, ValueError):
+        return None
+    found = re.search(r'^XDG_DESKTOP_DIR="(\$HOME)?/(.*)"\s*$', text, re.M)
+    return (Path.home() if found[1] else Path("/")) / found[2] if found else None
+
+
+def _proposed_roots() -> list[str]:
+    """Folders `parlens init` offers: never the home folder or one above it."""
+    desktop = _linux_desktop() if sys.platform.startswith("linux") else None
+    usual = [Path.home() / "Projects", Path.home() / "Desktop", *([desktop] if desktop else [])]
+    home = Path.home().resolve()
+
+    def usable(folders: list[Path]) -> list[str]:
+        found = [f.resolve() for f in folders if f.is_dir()]
+        return [str(f) for f in dict.fromkeys(found) if not home.is_relative_to(f)]
+
+    return usable(usual) or usable([Path.cwd()])
 
 
 def _cmd_allow(args: argparse.Namespace) -> int:
@@ -54,8 +84,7 @@ def _cmd_allow(args: argparse.Namespace) -> int:
             continue
         else:
             roots.append(str(folder))
-            if Path.home().resolve().is_relative_to(folder):
-                print(f"Note: {folder} contains your whole home folder, including private files.")
+            _note_if_home(folder)
         changed = True
     if changed:
         data["allowed_roots"] = roots
@@ -74,6 +103,8 @@ def _cmd_allow(args: argparse.Namespace) -> int:
 
 
 def _cmd_init(args: argparse.Namespace) -> int:
+    if not 1 <= args.port <= 65535:
+        raise ConfigError(f"--port must be between 1 and 65535, not {args.port}.")
     target = Path(args.output).expanduser() if args.output else (default_config_home() / "config.json")
     is_default = target.resolve() == (default_config_home() / "config.json").resolve()
     target = target.resolve()
@@ -81,23 +112,39 @@ def _cmd_init(args: argparse.Namespace) -> int:
     print(f"parlens v{__version__} setup")
     print("-" * 40)
 
-    default_roots = [str(Path.home() / "Projects"), str(Path.home() / "Desktop")]
-    existing_defaults = [r for r in default_roots if Path(r).is_dir()] or [str(Path.cwd())]
+    existing_defaults = _proposed_roots()
 
     if args.non_interactive:
-        roots = args.roots or existing_defaults
+        roots = [r.strip() for r in args.roots if r.strip()] if args.roots is not None else existing_defaults
         enable_npm = not args.no_npm
         port = args.port
     else:
-        raw_roots = input(f"Allowed root folders (comma-separated) [{', '.join(existing_defaults)}]: ").strip()
+        prompt = (
+            f"Allowed root folders (comma-separated) [{', '.join(existing_defaults)}]: "
+            if existing_defaults
+            else "Allowed root folders (comma-separated): "
+        )
+        raw_roots = input(prompt).strip()
         roots = [r.strip() for r in raw_roots.split(",") if r.strip()] if raw_roots else existing_defaults
         npm_ans = input("Enable optional npm tools (install/build/test/dev/preview)? [Y/n]: ").strip().lower()
         enable_npm = npm_ans not in {"n", "no"}
         port_raw = input(f"Live viewer port [{args.port}]: ").strip()
-        port = int(port_raw) if port_raw.isdigit() else args.port
+        port = int(port_raw) if port_raw.isdecimal() else args.port
+        if port_raw and (not port_raw.isdecimal() or not 1 <= port <= 65535):
+            print(f"Invalid port {port_raw!r} (must be 1-65535); using {args.port}.")
+            port = args.port
 
     # Absolute: a relative folder would mean another place wherever Parlens is started.
-    roots = [str(Path(r).expanduser().resolve()) for r in roots]
+    resolved_roots: list[str] = []
+    for raw in roots:
+        folder = Path(raw).expanduser().resolve()
+        if str(folder) in resolved_roots:
+            continue
+        resolved_roots.append(str(folder))
+        _note_if_home(folder)
+        if not folder.is_dir():
+            print(f"Warning: {folder} does not exist (saved anyway).")
+    roots = resolved_roots
 
     cfg = {
         "agy_path": None,
@@ -125,6 +172,8 @@ def _cmd_init(args: argparse.Namespace) -> int:
         print(f"\nThe previous config was kept as: {backup}")
     write_config_file(target, cfg)
     print(f"\nSaved config to: {target}")
+    if not roots:
+        print("No folder is allowed yet; add one with `parlens allow <folder>`.")
 
     print("\nNow add Parlens to the app you use, then restart that app:")
     # Parlens only finds the default path by itself

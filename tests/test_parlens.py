@@ -2170,6 +2170,233 @@ class TestConfigSafety(unittest.TestCase):
         self._cli("init", "--non-interactive", "--roots", str(self.proj))
         self.assertIn("my_key", self.home_cfg.with_name("config.json.bak").read_text(encoding="utf-8"))
 
+    def test_init_never_proposes_home_or_above(self) -> None:
+        with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": ""}):
+            for broad in (self.home, self.root):
+                with self.subTest(cwd=broad.name):
+                    os.chdir(broad)
+                    rc, out = self._cli("init", "--non-interactive")
+                    self.assertEqual(rc, 0, out)
+                    self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [])
+                    self.assertIn("No folder is allowed yet", out)
+                    self.assertIn("parlens allow <folder>", out)
+
+                    prompts: list[str] = []
+
+                    def fake_input(prompt: str = "") -> str:
+                        prompts.append(prompt)
+                        return ""
+
+                    with mock.patch("builtins.input", side_effect=fake_input):
+                        rc, out = self._cli("init")
+                    self.assertEqual(rc, 0, out)
+                    self.assertNotIn("[", prompts[0])
+                    self.assertNotIn(str(broad), prompts[0])
+                    self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [])
+                    self.assertIn("No folder is allowed yet", out)
+                    self.assertIn("parlens allow <folder>", out)
+
+            os.chdir(self.proj)
+            rc, out = self._cli("init", "--non-interactive")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [str(self.proj)])
+            self.assertNotIn("No folder is allowed yet", out)
+
+    def test_init_recognises_linux_xdg_desktop_dir(self) -> None:
+        os.chdir(self.home)
+        turkish = self.home / "Masa\u00fcst\u00fc"
+        turkish.mkdir()
+        xdg_default = self.home / ".config" / "user-dirs.dirs"
+        xdg_default.parent.mkdir(parents=True)
+        self._write(xdg_default, '# localized desktop\nXDG_DESKTOP_DIR="$HOME/Masa\u00fcst\u00fc"\n')
+
+        with mock.patch("parlens.cli.sys.platform", "linux"), \
+                mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": ""}):
+            rc, out = self._cli("init", "--non-interactive")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [str(turkish)])
+
+            german = self.home / "Schreibtisch"
+            german.mkdir()
+            custom_cfg = self.root / "xdg"
+            custom_cfg.mkdir()
+            self._write(custom_cfg / "user-dirs.dirs", 'XDG_DESKTOP_DIR="$HOME/Schreibtisch"\n')
+            with mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": str(custom_cfg)}):
+                rc, out = self._cli("init", "--non-interactive")
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [str(german)])
+
+            for content in (
+                'XDG_DESKTOP_DIR="$HOME/"\n',
+                'XDG_DESKTOP_DIR="$HOME"\n',
+                'XDG_DESKTOP_DIR="$HOME/.."\n',
+                f'XDG_DESKTOP_DIR="{self.root.as_posix()}"\n',
+                'XDG_DESKTOP_DIR="$HOME/nope"\n',
+                'XDG_DESKTOP_DIR="unclosed\n',
+                "not a valid dirs file\n",
+            ):
+                with self.subTest(content=content):
+                    self._write(xdg_default, content)
+                    rc, out = self._cli("init", "--non-interactive")
+                    self.assertEqual(rc, 0, out)
+                    self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [])
+
+            desktop = self.home / "Desktop"
+            desktop.mkdir()
+            self._write(xdg_default, 'XDG_DESKTOP_DIR="$HOME/Desktop"\n')
+            rc, out = self._cli("init", "--non-interactive")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [str(desktop)])
+            desktop.rmdir()
+
+        self._write(xdg_default, 'XDG_DESKTOP_DIR="$HOME/Masa\u00fcst\u00fc"\n')
+        for platform in ("win32", "darwin"):
+            with self.subTest(platform=platform), mock.patch("parlens.cli.sys.platform", platform), \
+                    mock.patch.dict("os.environ", {"XDG_CONFIG_HOME": ""}):
+                rc, out = self._cli("init", "--non-interactive")
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [])
+
+    def test_init_explicit_home_and_missing_folder(self) -> None:
+        rc_allow, out_allow = self._cli("allow", str(self.home))
+        self.assertEqual(rc_allow, 0, out_allow)
+        note = next(line for line in out_allow.splitlines() if line.startswith("Note:"))
+
+        rc, out = self._cli("init", "--non-interactive", "--roots", str(self.home))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [str(self.home)])
+        self.assertIn(note, out)
+
+        with mock.patch("builtins.input", side_effect=[str(self.home), "", ""]):
+            rc, out = self._cli("init")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [str(self.home)])
+        self.assertIn(note, out)
+
+        missing = self.root / "not-created-yet"
+        rc, out = self._cli("init", "--non-interactive", "--roots", str(missing))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [str(missing)])
+        self.assertIn("Warning:", out)
+        self.assertIn(str(missing), out)
+
+        with mock.patch("builtins.input", side_effect=[str(missing), "", ""]):
+            rc, out = self._cli("init")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [str(missing)])
+        self.assertIn("Warning:", out)
+        self.assertIn(str(missing), out)
+
+    def test_init_validates_port(self) -> None:
+        import argparse
+
+        from parlens.cli import _cmd_init
+        from parlens.config import ConfigError
+
+        for bad in ("0", "-1", "65536"):
+            with self.subTest(cli_port=bad):
+                rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj), "--port", bad)
+                self.assertEqual(rc, 2)
+                self.assertIn("65535", out)
+                self.assertNotIn("Traceback", out)
+                self.assertFalse(self.home_cfg.exists())
+
+        with self.assertRaises(ConfigError):
+            _cmd_init(argparse.Namespace(output=None, roots=[str(self.proj)], port=0, no_npm=False, non_interactive=True))
+
+        for ok in (1, 65535):
+            with self.subTest(ok_port=ok):
+                rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj), "--port", str(ok))
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["viewer_port"], ok)
+
+        for bad in ("0", "-5", "65536", "abc"):
+            with self.subTest(prompt_port=bad), mock.patch("builtins.input", side_effect=[str(self.proj), "", bad]):
+                rc, out = self._cli("init")
+            self.assertEqual(rc, 0, out)
+            self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["viewer_port"], 8765)
+            self.assertIn("1-65535", out)
+
+        with mock.patch("builtins.input", side_effect=[str(self.proj), "", "9123"]):
+            rc, out = self._cli("init")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["viewer_port"], 9123)
+        self.assertNotIn("Invalid port", out)
+
+    def test_config_booleans_accept_words_and_reject_invalid(self) -> None:
+        from parlens.config import ConfigError
+
+        bool_keys = (
+            "allow_agy_slash_commands",
+            "enable_npm_tools",
+            "viewer_enabled",
+            "chat_md",
+            "room_claude_strict_mcp",
+        )
+        defaults = BridgeConfig()
+        for key in bool_keys:
+            with self.subTest(key=key):
+                self._write(self.home_cfg, {key: False})
+                self.assertIs(getattr(load_config(), key), False)
+                self._write(self.home_cfg, {key: True})
+                self.assertIs(getattr(load_config(), key), True)
+                self._write(self.home_cfg, {key: "false"})
+                self.assertIs(getattr(load_config(), key), False)
+                self._write(self.home_cfg, {key: "true"})
+                self.assertIs(getattr(load_config(), key), True)
+                self._write(self.home_cfg, {key: None})
+                self.assertIs(getattr(load_config(), key), getattr(defaults, key))
+                for bad in ("maybe", 2, []):
+                    self._write(self.home_cfg, {key: bad})
+                    with self.assertRaises(ConfigError) as ctx:
+                        load_config()
+                    self.assertIn(key, str(ctx.exception))
+                    self.assertIn(str(self.home_cfg), str(ctx.exception))
+
+        for text, expected in (
+            ("true", True), ("TRUE", True), (" Yes ", True), ("On", True), ("1", True),
+            ("false", False), ("FALSE", False), (" No ", False), ("Off", False), ("0", False),
+            (1, True), (0, False), ("", False),
+        ):
+            with self.subTest(text=text):
+                self._write(self.home_cfg, {"allow_agy_slash_commands": text})
+                self.assertIs(load_config().allow_agy_slash_commands, expected)
+
+        self._write(self.home_cfg, {"allow_agy_slash_commands": True})
+        with mock.patch.dict("os.environ", {"PARLENS_ALLOW_AGY_SLASH_COMMANDS": "false"}):
+            self.assertIs(load_config().allow_agy_slash_commands, False)
+        with mock.patch.dict("os.environ", {"PARLENS_ALLOW_AGY_SLASH_COMMANDS": "anything"}):
+            self.assertIs(load_config().allow_agy_slash_commands, False)
+        with mock.patch.dict("os.environ", {"PARLENS_ALLOW_AGY_SLASH_COMMANDS": "1"}):
+            self.assertIs(load_config().allow_agy_slash_commands, True)
+
+    def test_config_list_fields_reject_non_lists(self) -> None:
+        from parlens.config import ConfigError
+
+        defaults = BridgeConfig()
+        for key in ("blocked_model_patterns", "fallback_models", "room_claude_models"):
+            with self.subTest(key=key):
+                self._write(self.home_cfg, {key: None})
+                self.assertEqual(getattr(load_config(), key), getattr(defaults, key))
+                for bad in ("argon", 123, True, {"a": 1}):
+                    self._write(self.home_cfg, {key: bad})
+                    with self.assertRaises(ConfigError) as ctx:
+                        load_config()
+                    self.assertIn(key, str(ctx.exception))
+                    self.assertIn(str(self.home_cfg), str(ctx.exception))
+
+        self._write(self.home_cfg, {"blocked_model_patterns": []})
+        self.assertEqual(load_config().blocked_model_patterns, [])
+        self._write(self.home_cfg, {
+            "blocked_model_patterns": ["foo"],
+            "fallback_models": ["gemini-flash", " gemini-pro "],
+            "room_claude_models": ["opus"],
+        })
+        cfg = load_config()
+        self.assertEqual(cfg.blocked_model_patterns, ["foo"])
+        self.assertEqual(cfg.fallback_models, ["gemini-flash", "gemini-pro"])
+        self.assertEqual(cfg.room_claude_models, ["opus"])
+
 
 class TestCaller(unittest.TestCase):
     """The MCP client that calls is recorded and shown by its own name, not always as Claude."""
