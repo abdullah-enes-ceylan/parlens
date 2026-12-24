@@ -437,11 +437,12 @@ class AgyBackend(Backend):
 class AgyRunner:
     """Runs agents safely, with validation, job tracking, cancellation and (for agy) model fallback."""
 
-    def __init__(self, config: BridgeConfig, on_event: EventCallback | None = None) -> None:
+    def __init__(self, config: BridgeConfig, on_event: EventCallback | None = None, max_jobs: int = 4) -> None:
         self.config = config
         self._on_event = on_event
         self._blocked_patterns = config.compiled_blocked_patterns()
-        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agy-job")
+        self._executor = ThreadPoolExecutor(max_workers=max_jobs, thread_name_prefix="agy-job")
+        self._codex_models: list[str] | None = None
         self._jobs: dict[str, JobRecord] = {}
         self._jobs_lock = threading.Lock()
         self._cooldowns: dict[str, float] = {}
@@ -1546,6 +1547,29 @@ class AgyRunner:
                 "blocked": self.is_model_blocked(model_id),
             })
         return entries
+
+    def list_codex_models(self, refresh: bool = False) -> list[str]:
+        """The models Codex offers to the signed-in user, best first; empty if it doesn't say.
+
+        `codex debug models` costs no quota. As a debugging command it may change any time, so
+        nothing depends on it: without a list, Codex still runs its own default model."""
+        backend = self.backends.get("codex")
+        if not isinstance(backend, CodexBackend):
+            return []
+        if self._codex_models is not None and not refresh:
+            return self._codex_models
+        models: list[str] = []
+        try:
+            rc, out, err = self._exec_process([backend.path, "debug", "models"], self.config.log_dir, 20)
+            if rc != 0:
+                raise BridgeError(truncate(err.strip(), 300))
+            listed = [m for m in json.loads(out)["models"] if m.get("visibility") == "list"]
+            listed.sort(key=lambda m: m.get("priority") or 0)
+            models = [str(m["slug"]) for m in listed if not self.is_model_blocked(str(m["slug"]))]
+        except (BridgeError, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
+            log.warning("no model list from codex: %s", e)
+        self._codex_models = models
+        return models
 
     def cleanup_all(self) -> None:
         with self._jobs_lock:

@@ -728,6 +728,9 @@ class CodexBackend(Backend):
             cache_tokens=cached,
         )
 
+    def session_missing(self, error: str) -> bool:
+        return "no rollout found" in (error or "").lower()
+
     def hint(self, stderr: str) -> str:
         text = (stderr or "").lower()
         if "active writer" in text:

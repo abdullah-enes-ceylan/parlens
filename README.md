@@ -183,7 +183,7 @@ Features included in the viewer:
 | `agy_compact` | Compact a long Antigravity conversation before continuing it (saves input tokens). |
 | `agy_conversations` | List recent sessions so your agent can resume one with `conversation_id`. |
 | `agy_stats` | Aggregated token, cache hit, latency, and per-model usage stats. |
-| `room_list` | List shared 3-way Group Rooms (User + Claude + Antigravity). |
+| `room_list` | List the shared Group Rooms. |
 | `room_read` | Read messages from a shared Group Room (supports `since_seq`). |
 | `room_post` | Post into a Group Room under the calling app's own name (optionally triggering Antigravity). |
 | `npm_run` *(optional)* | Allowlisted npm tasks: `install`, `ci`, `build`, `test`, `lint`, `dev`, `preview` (auto-detects localhost URLs). |
@@ -220,6 +220,7 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
   "room_claude_strict_mcp": true,
   "room_agy_model": "helium",
   "room_claude_model": "sonnet",
+  "room_codex_model": "",
   "room_effort": "medium",
   "room_claude_models": ["fable", "opus", "sonnet"],
   "room_all_first": "agy",
@@ -250,9 +251,11 @@ Two agents don't change the same files: while a run in `accept-edits` or `auto` 
 
 Agents can't call each other in circles: a Parlens MCP server that was started by an agent Parlens itself runs (agy, Claude or Codex) refuses to delegate, opens no viewer and offers no room tools. Only the agent you talk to hands out work.
 
-Room settings: each agent in a room has its own model, reasoning effort and mode (`plan`, `accept-edits`, `auto`), set from the settings bar above the room's message box. A change applies from that agent's next turn (a running turn keeps its settings) and posts a short note to the room, so both agents see it. A new room starts with `room_agy_model`, `room_claude_model` and `room_effort` for both agents and `default_mode`. These are not model ids on purpose, because model lists change often: `room_agy_model` is matched against `agy models` (`"helium"` picks a `gemini-helium-*` model; if no model matches, the first available one is used and the room says so), and `room_claude_model` / `room_claude_models` are Claude CLI aliases (`sonnet`, `opus`, ...) that always point to the latest model of that family; full model ids also work (e.g. `claude-haiku-5-5`: the CLI does not resolve the `haiku` alias and silently runs its default model instead). If the CLI runs another model than the one picked, the room posts a warning. Claude's settings apply only when rooms run the `claude` CLI; through Claude Desktop (MCP) Desktop decides.
+Room settings: each agent in a room has its own model, reasoning effort and mode (`plan`, `accept-edits`, `auto`), set from the settings bar above the room's message box. A change applies from that agent's next turn (a running turn keeps its settings) and posts a short note to the room, so the other agents see it too. A new room starts with `room_agy_model`, `room_claude_model`, `room_codex_model`, `room_effort` and `default_mode`. These are not model ids on purpose, because model lists change often: `room_agy_model` is matched against `agy models` (`"helium"` picks a `gemini-helium-*` model; if no model matches, the first available one is used and the room says so), and `room_claude_model` / `room_claude_models` are Claude CLI aliases (`sonnet`, `opus`, ...) that always point to the latest model of that family; full model ids also work (e.g. `claude-haiku-5-5`: the CLI does not resolve the `haiku` alias and silently runs its default model instead). If the CLI runs another model than the one picked, the room posts a warning. Claude's settings apply only when rooms run the `claude` CLI; through Claude Desktop (MCP) Desktop decides.
 
-Turns in a room: each agent runs one turn at a time; a message to an agent that is still working waits (marked "queued" in the room) and its next turn gets all waiting messages at once. Agents don't wait for each other: messages to different agents run in parallel, even when both can change files. Only an `@all` message to two agents that can both write (`accept-edits` or `auto`) runs one after the other: `room_all_first` (`"agy"` by default, or `"claude"`) does the work, then the other sees its reply and is told to check it and add only what is missing. The order stays the same when the first agent is busy with something else: the other one waits. If the first one fails or is cut off, the next one is told so and carries on. With at least one agent in `plan` mode, `@all` runs both at once. Each agent's prompt also says what the other agent is working on right now, and who each user message was addressed to.
+Room members: a room has two or three of agy, Claude and Codex, chosen when it is created; `@all` goes to all of them. The CLI has to be installed (Claude can also answer through Claude Desktop). Agents can join and leave later. One that leaves keeps its settings and its conversation and goes on where it was if it comes back; one that is working or has messages waiting has to finish, or be stopped, first. Rooms from before 2.4 have agy and Claude.
+
+Turns in a room: each agent runs one turn at a time; a message to an agent that is still working waits (marked "queued" in the room) and its next turn gets all waiting messages at once. Agents don't wait for each other: messages to different agents run in parallel, even when both can change files. Only an `@all` message to agents that can write (`accept-edits` or `auto`) is taken in turns: `room_all_first` (`"agy"` by default, or `"claude"` or `"codex"`) does the work, then the others follow one by one (in the order agy, Claude, Codex), see the replies and are told to check the work and add only what is missing. The order stays the same when the first agent is busy with something else: the others wait. If the first one fails or is cut off, the next one is told so and carries on. An agent in `plan` mode never waits and is never waited for. Each agent's prompt also says what the other agents are working on right now, and who each user message was addressed to.
 
 Group Rooms resume each agent's own session and send only the messages that arrived since that agent's last reply. If the saved session no longer exists, the turn is retried once with a fresh session and the full recent transcript. (Only when the CLI says so: Claude's "No conversation found", agy's `conversation "<id>" not found`. Other errors keep the session and its memory.)
 
@@ -261,7 +264,7 @@ Environment variable overrides are also supported:
 - **Paths:** `PARLENS_CONFIG`, `PARLENS_LOG_DIR`, `PARLENS_AGY_PATH`, `PARLENS_CLAUDE_PATH`, `PARLENS_CODEX_PATH`, `PARLENS_DISABLED_AGENTS`, `PARLENS_ALLOWED_ROOTS` (several folders separated by `;` on Windows and `:` elsewhere; replaces the list in the config)
 - **Defaults:** `PARLENS_DEFAULT_MODEL`, `PARLENS_DEFAULT_MODE`, `PARLENS_DEFAULT_EFFORT`, `PARLENS_CALLER_MODEL`, `PARLENS_FALLBACK_MODELS`, `PARLENS_BLOCKED_MODELS`
 - **Viewer and tools:** `PARLENS_VIEWER_ENABLED`, `PARLENS_VIEWER_HOST`, `PARLENS_VIEWER_PORT`, `PARLENS_ENABLE_NPM`, `PARLENS_ALLOW_AGY_SLASH_COMMANDS`
-- **Rooms:** `PARLENS_ROOM_AGY_MODEL`, `PARLENS_ROOM_CLAUDE_MODEL`, `PARLENS_ROOM_CLAUDE_MODELS`, `PARLENS_ROOM_EFFORT`, `PARLENS_ROOM_ALL_FIRST`, `PARLENS_ROOM_CLAUDE_STRICT_MCP`
+- **Rooms:** `PARLENS_ROOM_AGY_MODEL`, `PARLENS_ROOM_CLAUDE_MODEL`, `PARLENS_ROOM_CLAUDE_MODELS`, `PARLENS_ROOM_CODEX_MODEL`, `PARLENS_ROOM_EFFORT`, `PARLENS_ROOM_ALL_FIRST`, `PARLENS_ROOM_CLAUDE_STRICT_MCP`
 
 ### Upgrading from agy-lens
 

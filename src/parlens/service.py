@@ -232,7 +232,7 @@ def run_service(
     cfg: BridgeConfig | None = None,
 ) -> int:
     """Run the Parlens service (viewer + rooms) in this process until stopped."""
-    from .room import RoomManager
+    from .room import MAX_TURNS, RoomManager
     from .runner import AgyRunner
     from .viewer import ViewerStore, _BridgeHTTPServer, _ViewerHandler
 
@@ -243,7 +243,7 @@ def run_service(
     url = f"http://{eff_host}:{eff_port}"
     token = load_or_create_token(cfg.log_dir)
     store = ViewerStore(cfg.log_dir)
-    runner = AgyRunner(cfg, on_event=store.append_event)
+    runner = AgyRunner(cfg, on_event=store.append_event, max_jobs=MAX_TURNS)
     room_mgr = RoomManager(cfg, runner)
 
     def factory() -> Any:

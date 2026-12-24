@@ -24,6 +24,7 @@
   "room_claude_strict_mcp": true,
   "room_agy_model": "helium",
   "room_claude_model": "sonnet",
+  "room_codex_model": "",
   "room_effort": "medium",
   "room_claude_models": ["fable", "opus", "sonnet"],
   "room_all_first": "agy",

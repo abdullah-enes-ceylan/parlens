@@ -22,6 +22,7 @@ from .backends import (
     AgentOutcome,
     Backend,
     ClaudeBackend,
+    CodexBackend,
     NoReplyError,
     no_reply_text,
 )
@@ -70,9 +71,13 @@ ROOM_AGENTS: dict[str, RoomAgent] = {
     "claude": RoomAgent(
         ClaudeBackend, "claude", re.compile(r"@claude\b", re.I), ("claude_session_id", "claude_last_seq"),
     ),
+    "codex": RoomAgent(
+        CodexBackend, "codex", re.compile(r"@codex\b", re.I), ("codex_session_id", "codex_last_seq"),
+    ),
 }
 DEFAULT_MEMBERS = ("agy", "claude")  # also of rooms from before they had a list of members
 MODE_ORDER = ("plan", "accept-edits", "auto")
+MAX_TURNS = 16  # turns running at the same time, in all rooms together
 # Told to every agent with the transcript, so it doesn't act on a request meant for the other.
 ADDRESSING_RULE = (
     "Lines marked [USER → name] are addressed to that participant. Act only on requests "
@@ -190,7 +195,7 @@ class RoomManager:
         self._lock = threading.Lock()
         self._cond = threading.Condition()
         self._version = 0
-        self._executor = ThreadPoolExecutor(max_workers=4, thread_name_prefix="agy-room")
+        self._executor = ThreadPoolExecutor(max_workers=MAX_TURNS, thread_name_prefix="agy-room")
         # room_id -> agent -> whether a turn of it is running
         self._busy: dict[str, dict[str, bool]] = {}
         # room_id -> agent -> ids of messages that arrived while that agent was busy.
@@ -243,8 +248,23 @@ class RoomManager:
             "agy_cli": bool(self.config.agy_path and Path(self.config.agy_path).is_file()),
             "claude_cli": self._can_run("claude"),
             "claude_mode": "cli" if self._can_run("claude") else "mcp",
+            "agents": [{"id": a, "name": AGENT_NAMES[a], "installed": self._installed(a)} for a in ROOM_AGENTS],
             "allowed_roots": [str(r) for r in self.config.refresh_allowed_roots()],
         }
+
+    def _installed(self, agent: str) -> bool:
+        if agent == "agy":
+            return bool(self.config.agy_path and Path(self.config.agy_path).is_file())
+        return agent in self.runner.backends
+
+    def _check_member(self, agent: Any) -> None:
+        """Refuse an agent that could not answer in a room."""
+        if not isinstance(agent, str) or agent not in ROOM_AGENTS:
+            raise BridgeError(f"Unknown agent: {agent!r}. Allowed: {', '.join(ROOM_AGENTS)}")
+        if not self._installed(agent) and agent != "claude":  # Claude can also answer through Claude Desktop
+            raise BridgeError(
+                f"{AGENT_NAMES[agent]} CLI not found. Install it, or set {agent}_path in config.json, and restart Parlens."
+            )
 
     def list_rooms(self) -> list[dict[str, Any]]:
         with self._lock:
@@ -324,7 +344,7 @@ class RoomManager:
         effort = str(self.config.room_effort or "").strip().lower()
         levels = ROOM_AGENTS[agent].backend.effort_levels
         return {
-            "model": str(self.config.room_claude_model or "sonnet") if agent == "claude" else None,
+            "model": getattr(self.config, f"room_{agent}_model", None) or None,
             "effort": effort if effort in levels else "medium",
             "mode": self._default_mode(),
         }
@@ -365,6 +385,11 @@ class RoomManager:
                 "available": self._can_run("claude"),
                 "models": list(getattr(self.config, "room_claude_models", []) or []),
                 "efforts": list(CLAUDE_EFFORT_LEVELS),
+            },
+            "codex": {
+                "available": self._can_run("codex"),
+                "models": self.runner.list_codex_models(refresh=refresh),
+                "efforts": list(CodexBackend.effort_levels),
             },
         }
 
@@ -461,14 +486,14 @@ class RoomManager:
         mode: str | None = None,
         agy_model: str | None = None,
         claude_model: str | None = None,
-        members: Iterable[str] = DEFAULT_MEMBERS,
+        members: Iterable[str] | None = None,
     ) -> dict[str, Any]:
         """Create a room. Its agents start from the room defaults in config; `mode` /
         `agy_model` / `claude_model` override them (each agent can be changed later)."""
         cwd = self.runner.check_folder(folder)
-        chosen = set(members)
-        if unknown := sorted(chosen - set(ROOM_AGENTS)):
-            raise BridgeError(f"Unknown agent: {', '.join(unknown)}. Allowed: {', '.join(ROOM_AGENTS)}")
+        for agent in members or ():
+            self._check_member(agent)
+        chosen = set(DEFAULT_MEMBERS if members is None else members)
         if len(chosen) < 2:
             raise BridgeError("A room needs at least two agents.")
         if mode is not None and mode not in ALLOWED_MODES:
@@ -515,6 +540,45 @@ class RoomManager:
         if note:
             self._append_message(room_id, {"sender": "system", "status": "SETTINGS", "agent": "agy", "text": note})
         return meta
+
+    def set_member(self, room_id: str, agent: str, present: bool) -> dict[str, Any]:
+        """Add an agent to a room, or take it out. Its settings and its conversation are kept,
+        so that it goes on where it was if it comes back."""
+        members = self.get_room(room_id)["members"]  # raises for an unknown room
+        if present:
+            self._check_member(agent)
+        elif agent not in ROOM_AGENTS:
+            raise BridgeError(f"Unknown agent: {agent!r}. Allowed: {', '.join(ROOM_AGENTS)}")
+        if (agent in members) == present:
+            return self.get_room(room_id)
+        # Outside the lock: it may ask agy for its models.
+        settings = self._default_agy_settings()[0] if agent == "agy" else self._default_settings(agent)
+        with self._lock:
+            index = self._load_index()
+            meta = index[room_id]
+            now = set(room_members(meta))
+            if present:
+                now.add(agent)
+                saved = meta.get("agents")
+                meta["agents"] = {agent: settings, **(saved if isinstance(saved, dict) else self._agents_from_meta(meta))}
+            else:
+                now.discard(agent)
+                if len(now) < 2:
+                    raise BridgeError("A room needs at least two agents.")
+                if self._busy.get(room_id, {}).get(agent) or self._queued.get(room_id, {}).get(agent):
+                    raise BridgeError(
+                        f"{AGENT_NAMES[agent]} is still working or has messages waiting. Wait until it is done, or press Stop."
+                    )
+            meta["members"] = [a for a in ROOM_AGENTS if a in now]
+            self._save_index(index)
+        self._append_message(room_id, {
+            "sender": "system",
+            "status": "SETTINGS",  # the other agents see it too
+            "agent": agent,
+            "member": present,
+            "text": f"{AGENT_NAMES[agent]} {'joined' if present else 'left'} the room.",
+        })
+        return self.get_room(room_id)
 
     def get_room(self, room_id: str) -> dict[str, Any]:
         with self._lock:

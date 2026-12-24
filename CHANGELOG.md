@@ -2,7 +2,15 @@
 
 ## Unreleased
 
+### New
+
+- Codex can be in a room, next to agy and Claude or instead of one of them: `@codex`. Read-only unless you choose another mode, as everywhere.
+- A room has members, two or all three of agy, Claude and Codex, chosen when it is created; agents can also join and leave later. Rooms you already have keep agy and Claude.
+- `room_codex_model` sets Codex's model in new rooms (empty: Codex's own default).
+
 ### Changed
+
+- Writing to an agent that is not in the room now says so.
 
 - Rooms run Claude the same way as agy, through the code that also serves MCP clients. Claude's room turns are therefore written to the chat log too, as agy's already were; the live stream still leaves out both.
 - Rooms: when agy is stopped halfway, what it had written so far is kept as its own message, marked "partial", as for Claude.

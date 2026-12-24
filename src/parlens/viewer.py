@@ -67,6 +67,12 @@ def _is_error_event(ev: dict[str, Any]) -> bool:
     return kind == "response" and bool(ev.get("status")) and ev.get("status") != "SUCCESS"
 
 
+def _member_list(value: Any) -> list[str]:
+    if not isinstance(value, list) or not all(isinstance(a, str) for a in value):
+        raise ValueError("`members` must be a list of agent names.")
+    return value
+
+
 def _is_room_item(item: dict[str, Any]) -> bool:
     """True for log events, live runs and jobs that belong to a room turn (tool "room_*").
 
@@ -3348,6 +3354,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     mode=body.get("mode") or None,
                     agy_model=body.get("agy_model") or None,
                     claude_model=body.get("claude_model") or None,
+                    members=_member_list(body["members"]) if body.get("members") is not None else None,
                 )
                 self._send_json(room, status=201)
             except Exception as e:
@@ -3367,6 +3374,20 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                     target=body.get("target"),
                 )
                 self._send_json(rec, status=201)
+            except Exception as e:
+                self._send_json({"error": str(e)}, status=400)
+            return
+        if path.startswith("/api/rooms/") and path.endswith("/members"):
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_json({"error": "Room manager unavailable"}, status=503)
+                return
+            room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/members")])
+            body = self._read_json_body()
+            try:
+                if not isinstance(body.get("member"), bool):
+                    raise ValueError("`member` must be true (join) or false (leave).")
+                self._send_json(rm.set_member(room_id, str(body.get("agent") or ""), body["member"]))
             except Exception as e:
                 self._send_json({"error": str(e)}, status=400)
             return

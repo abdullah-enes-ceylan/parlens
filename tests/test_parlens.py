@@ -26,7 +26,7 @@ if not os.environ.get("PARLENS_TEST_INSTALLED") and str(_SRC) not in sys.path:
 
 from parlens.config import BridgeConfig, load_config  # noqa: E402
 from parlens.npm_tools import extract_local_urls  # noqa: E402
-from parlens.room import ROOM_AGENTS, RoomAgent, RoomManager, SharedMessage, first_blocked_seq, resolve_targets  # noqa: E402
+from parlens.room import RoomManager, SharedMessage, first_blocked_seq, resolve_targets  # noqa: E402
 from parlens.backends import (  # noqa: E402
     AgentCommand,
     AgentOutcome,
@@ -3458,16 +3458,11 @@ def _free_port() -> int:
 
 
 class TestRoomMembers(RoomSettingsCase):
-    """Rooms work from their list of members. Codex joins here with nothing but its entry in
-    ROOM_AGENTS, which is all that a new agent should need."""
+    """Rooms work from their list of members, which is chosen at the start and can change."""
 
     def setUp(self) -> None:
         super().setUp()
         self.runner.backends["codex"] = CodexBackend("codex")
-        codex = RoomAgent(CodexBackend, "codex", re.compile(r"@codex\b", re.I), ("codex_session_id", "codex_last_seq"))
-        patcher = mock.patch.dict(ROOM_AGENTS, {"codex": codex})
-        patcher.start()
-        self.addCleanup(patcher.stop)
 
     def _room(self, *members: str, mode: str | None = None) -> str:
         return self.rm.create_room("r", str(self.root), mode=mode, members=list(members))["room_id"]
@@ -3568,6 +3563,140 @@ class TestRoomMembers(RoomSettingsCase):
             with self.subTest(members=members), self.assertRaises(BridgeError):
                 self.rm.create_room("r", str(self.root), members=members)
         self.assertEqual(self.rm.list_rooms(), [])
+
+    def test_only_installed_agents_can_be_chosen(self) -> None:
+        del self.runner.backends["codex"]
+        with self.assertRaises(BridgeError) as err:
+            self._room("agy", "codex")
+        self.assertIn("Codex", str(err.exception))
+        rid = self._room("agy", "claude")
+        with self.assertRaises(BridgeError):
+            self.rm.set_member(rid, "codex", True)
+        del self.runner.backends["claude"]
+        self._room("agy", "claude")  # Claude can also answer through Claude Desktop
+        installed = {a["id"]: a["installed"] for a in self.rm.capabilities()["agents"]}
+        self.assertEqual(installed, {"agy": True, "claude": False, "codex": False})
+
+    def test_an_agent_joins_later(self) -> None:
+        started = self._starts()
+        rid = self._room("agy", "claude")
+        self.rm.update_agent_settings(rid, "claude", model="opus", mode="auto")
+        self.rm.post_user_message(rid, "the code word is KIWI", target="none")
+        room = self.rm.set_member(rid, "codex", True)
+        self.assertEqual(room["members"], ["agy", "claude", "codex"])
+        self.assertEqual((room["agents"]["claude"]["model"], room["agents"]["claude"]["mode"]), ("opus", "auto"))
+        self.assertEqual(room["agents"]["codex"]["mode"], "plan")
+        note = self.rm.get_messages(rid)[-1]
+        self.assertEqual((note["sender"], note["status"], note["text"]), ("system", "SETTINGS", "Codex joined the room."))
+        self.rm.post_user_message(rid, "@all what is it?")
+        self.assertEqual(sorted(started), ["agy", "claude", "codex"])
+        ctx, _ = self.rm._build_room_context(rid, for_agent="Codex", own_sender="codex")
+        self.assertIn("KIWI", ctx)
+        n = len(self.rm.get_messages(rid))
+        self.rm.set_member(rid, "codex", True)  # already there: nothing happens
+        self.assertEqual(len(self.rm.get_messages(rid)), n)
+
+    def test_an_agent_leaves_and_comes_back(self) -> None:
+        started = self._starts()
+        rid = self._room("agy", "claude", "codex")
+        self.rm.update_agent_settings(rid, "codex", effort="high")
+        self.rm._update_room_meta(rid, codex_session_id="0a12deb8-cf70-48fb-bf55-05698d5bdc8a", codex_last_seq=1)
+        room = self.rm.set_member(rid, "codex", False)
+        self.assertEqual((room["members"], list(room["agents"])), (["agy", "claude"], ["agy", "claude"]))
+        self.assertEqual(self.rm.get_messages(rid)[-1]["text"], "Codex left the room.")
+        self.rm.post_user_message(rid, "@all go on")
+        self.assertEqual(started, ["agy", "claude"])
+        with self.assertRaises(BridgeError) as err:  # two have to stay
+            self.rm.set_member(rid, "claude", False)
+        self.assertIn("two", str(err.exception))
+        room = self.rm.set_member(rid, "codex", True)
+        self.assertEqual(room["agents"]["codex"]["effort"], "high")
+        self.assertEqual(room["codex_session_id"], "0a12deb8-cf70-48fb-bf55-05698d5bdc8a")
+
+    def test_a_busy_or_waiting_agent_can_not_be_removed(self) -> None:
+        self._starts()
+        rid = self._room("agy", "claude", "codex", mode="accept-edits")
+        self.rm.post_user_message(rid, "@all go")  # agy works, the others wait for it
+        for agent in ("agy", "codex"):
+            with self.assertRaises(BridgeError) as err:
+                self.rm.set_member(rid, agent, False)
+            self.assertIn("Stop", str(err.exception))
+        self.rm.cancel_room(rid)
+        self.rm.set_member(rid, "codex", False)  # nothing is waiting for it any more
+        with self.assertRaises(BridgeError):
+            self.rm.set_member(rid, "agy", False)  # still stopping
+        self.rm._finish_turn(rid, "agy")
+        self.assertEqual(self.rm.get_room(rid)["members"], ["agy", "claude"])
+
+    def test_a_missing_codex_thread_starts_a_new_one(self) -> None:
+        rid = self._room("claude", "codex")
+        self.rm._append_message(rid, {"sender": "user", "text": "go", "targets": ["codex"]})
+        self.rm._update_room_meta(rid, codex_session_id="0a12deb8-cf70-48fb-bf55-05698d5bdc8a", codex_last_seq=0)
+
+        def run(cmd, cwd, **kw):
+            if "resume" in cmd:
+                return 1, "", "Error: thread/resume failed: no rollout found for thread id 0a12deb8"
+            return fake_exec_stream(codex_events(session="1b23deb8-cf70-48fb-bf55-05698d5bdc8a"))(cmd, cwd, **kw)
+
+        with mock.patch("parlens.runner.exec_stream", side_effect=run) as ex:
+            self.rm._run_turn(rid, "codex")
+        self.assertEqual(ex.call_count, 2)
+        self.assertEqual(self.rm.get_room(rid)["codex_session_id"], "1b23deb8-cf70-48fb-bf55-05698d5bdc8a")
+
+    def test_the_rooms_codex_is_not_the_codex_that_visits(self) -> None:
+        self._starts()
+        rid = self._room("claude", "codex")
+        self.rm.post_agent_message_from_mcp(rid, "I am at the terminal", sender="guest", name="codex-mcp-client", kind="codex")
+        self.rm._append_message(rid, {"sender": "codex", "text": "I am in the room"})
+        ctx, last = self.rm._build_room_context(rid, for_agent="Codex", own_sender="codex")
+        self.assertIn("[CODEX (MCP client)]: I am at the terminal", ctx)
+        self.assertIn("[CODEX]: I am in the room", ctx)
+        self.rm.post_agent_message_from_mcp(rid, "a visitor's news", sender="guest", name="codex-mcp-client", kind="codex")
+        self.assertTrue(self.rm._has_news_for(rid, "codex", last, last + 1))
+
+    def test_codex_models_come_from_codex(self) -> None:
+        catalog = {"models": [
+            {"slug": "gpt-9-late", "display_name": "GPT-9 Late", "visibility": "list", "priority": 5},
+            {"slug": "gpt-9-first", "display_name": "GPT-9 First", "visibility": "list", "priority": 1},
+            {"slug": "gpt-9-secret", "display_name": "x", "visibility": "hide", "priority": 2},
+        ]}
+        with mock.patch.object(self.runner, "_exec_process", return_value=(0, json.dumps(catalog), "")) as run:
+            options = self.rm.room_options()["codex"]
+            self.rm.room_options()
+        self.assertEqual((options["available"], options["models"]), (True, ["gpt-9-first", "gpt-9-late"]))
+        self.assertIn("medium", options["efforts"])
+        self.assertEqual(run.call_count, 1)  # remembered
+        for answer in ((1, "", "unknown command"), (0, "no json", ""), (0, '{"models": 3}', "")):
+            with mock.patch.object(self.runner, "_exec_process", return_value=answer):
+                options = self.rm.room_options(refresh=True)["codex"]
+            self.assertEqual((options["available"], options["models"]), (True, []))  # its own default still works
+
+    def test_members_over_http(self) -> None:
+        srv = start_viewer_in_background(ViewerStore(self.cfg.log_dir), host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rm)
+        assert srv is not None
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+
+        def post(path, body):
+            req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}{path}", data=json.dumps(body).encode(),
+                                         method="POST", headers={"Content-Type": "application/json"})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status, json.loads(r.read())
+            except urllib.error.HTTPError as e:
+                return e.code, json.loads(e.read())
+
+        status, room = post("/api/rooms", {"name": "r", "folder": str(self.root), "members": ["codex", "claude"]})
+        self.assertEqual((status, room["members"]), (201, ["claude", "codex"]))
+        status, default = post("/api/rooms", {"name": "r", "folder": str(self.root)})
+        self.assertEqual((status, default["members"]), (201, ["agy", "claude"]))
+        for bad in ("claude", ["claude"], [1, 2]):
+            self.assertEqual(post("/api/rooms", {"folder": str(self.root), "members": bad})[0], 400, bad)
+        path = f"/api/rooms/{room['room_id']}/members"
+        status, changed = post(path, {"agent": "agy", "member": True})
+        self.assertEqual((status, changed["members"]), (200, ["agy", "claude", "codex"]))
+        self.assertEqual(post(path, {"agent": "agy", "member": False})[1]["members"], ["claude", "codex"])
+        for bad in ({"agent": "gpt", "member": True}, {"agent": "agy"}, {"agent": "claude", "member": False}):
+            self.assertEqual(post(path, bad)[0], 400, bad)
 
     def test_labels_name_every_agent(self) -> None:
         from parlens.room import speaker_label
@@ -4014,6 +4143,11 @@ class TestService(unittest.TestCase):
         self.assertEqual((msgs[-1]["sender"], msgs[-1]["text"]), ("guest", "from desktop"))
         # since_seq is passed through: only the newer message comes back.
         later = call("room_read", {"room_id": room_id, "since_seq": msgs[0]["_seq"]})
+        self.rooms._update_room_meta(room_id, members=["claude", "codex"])  # a room without agy
+        header = call("room_read", {"room_id": room_id}).splitlines()[0]
+        self.assertIn("Claude: sonnet, plan", header)
+        self.assertIn("Codex: default, plan", header)
+        self.assertNotIn("Antigravity", header)
         self.assertIn("from desktop", later)
         self.assertNotIn("first", later)
 

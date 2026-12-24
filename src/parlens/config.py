@@ -257,14 +257,16 @@ class BridgeConfig:
     # Room defaults for a new room (each agent's settings can then be changed live in the room).
     # Not model ids on purpose: model lists change often. The agy default is a name fragment
     # matched against `agy models` ("helium" -> gemini-helium-*); Claude takes CLI aliases,
-    # which always point to the latest model of that family.
+    # which always point to the latest model of that family; Codex takes a full model id, or
+    # nothing for its own default.
     room_agy_model: str = "helium"
     room_claude_model: str = "sonnet"
+    room_codex_model: str = ""
     room_effort: str = "medium"
     # "haiku" is not here on purpose: claude 2.1.350 silently runs its default model for it.
     room_claude_models: list[str] = field(default_factory=lambda: ["fable", "opus", "sonnet"])
-    # @all to two agents that can both write (accept-edits/auto) runs one after the other:
-    # this one does the work first ("agy" or "claude"), the other then reviews it.
+    # @all to agents that can all write (accept-edits/auto) runs one after the other:
+    # this one ("agy", "claude" or "codex") does the work first, the others then review it.
     room_all_first: str = "agy"
     # Security: when False (default) a prompt starting with "/" gets a short text prefix
     # so agy sends it to the model instead of executing it as an agy slash command.
@@ -417,6 +419,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         ),
         room_agy_model=str(env("ROOM_AGY_MODEL") or raw.get("room_agy_model") or "helium").strip(),
         room_claude_model=str(env("ROOM_CLAUDE_MODEL") or raw.get("room_claude_model") or "sonnet").strip(),
+        room_codex_model=str(env("ROOM_CODEX_MODEL") or raw.get("room_codex_model") or "").strip(),
         room_effort=str(env("ROOM_EFFORT") or raw.get("room_effort") or "medium").strip().lower(),
         room_claude_models=(
             _parse_csv(env("ROOM_CLAUDE_MODELS"))

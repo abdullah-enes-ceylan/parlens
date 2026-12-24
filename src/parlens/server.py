@@ -17,6 +17,7 @@ from mcp.server.mcpserver.resolve import Elicit, Resolve
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .backends import AGENT_NAMES
 from .caller import UNKNOWN_NAME, caller_from_context
 from .config import BridgeConfig, ConfigError, load_config
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
@@ -547,7 +548,7 @@ def create_server(
                 lines.append(f"  - {m}: {info['count']} calls, {info['tokens']:,} tokens, avg {info['avg_s']}s")
         return "\n".join(lines)
 
-    # --- Shared 3-Way Room tools (User + Claude + Antigravity) --------------
+    # --- Room tools ----------------------------------------------------------
     # Not inside an agent we started: one that posts into rooms itself could loop.
     if not runner.nested():
         @mcp.tool()
@@ -568,12 +569,10 @@ def create_server(
             path = f"/api/rooms/{urllib.parse.quote(room_id, safe='')}/messages?since_seq={max(0, int(since_seq))}"
             data = _wrap(service.call, "GET", path) or {}
             meta, msgs = data.get("room") or {}, data.get("messages") or []
-            ag = meta["agents"]
-            header = (
-                f"[room={meta['room_id']} | name={meta['name']} | folder={meta['folder']} | "
-                f"antigravity={ag['agy'].get('model') or 'default'} {ag['agy'].get('mode')} | "
-                f"claude mode={ag['claude'].get('mode')}]"
+            agents = " | ".join(
+                f"{AGENT_NAMES.get(a, a)}: {s.get('model') or 'default'}, {s.get('mode')}" for a, s in meta["agents"].items()
             )
+            header = f"[room={meta['room_id']} | name={meta['name']} | folder={meta['folder']} | {agents}]"
             if not msgs:
                 return f"{header}\n(no new messages)"
             lines = [header, ADDRESSING_RULE]
