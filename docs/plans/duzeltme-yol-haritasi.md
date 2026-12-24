@@ -33,7 +33,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 | 9 | Kurulum deneyimi ve belgeler | Küçük | Bitti (24 Aralık) |
 | 10 | Viewer rahatlığı | Orta | Bitti (24 Aralık) |
 | — | **Sonraki sürüm** | | |
-| 11 | Çok ajanlı Parlens | Büyük | Sürüyor: 1-5 bitti (2.3.0), kalan odalarda Codex; [ayrı plan](cok-ajanli-plan.md) |
+| 11 | Çok ajanlı Parlens | Büyük | Bitti (24 Aralık, 2.2.0-2.4.0); [ayrı plan](cok-ajanli-plan.md) |
 
 ---
 
@@ -173,7 +173,7 @@ Push, canlı kuruluma yükleme ve PyPI sürümü ayrıca onay ister.
 
 ## Bölüm C: Çok ajanlı Parlens (Adım 11)
 
-Başlangıçta yön tekti: her MCP istemcisi yalnızca agy'yi çalıştırabiliyordu. 2.3.0'dan beri Claude, Codex ve agy birbirini çağırabiliyor; kalan iş 5. madde.
+Başlangıçta yön tekti: her MCP istemcisi yalnızca agy'yi çalıştırabiliyordu. 2.3.0'dan beri Claude, Codex ve agy birbirini çağırabiliyor, 2.4.0'dan beri aynı odada çalışabiliyor. Beş maddenin hepsi bitti.
 
 1. Ortak ajan katmanı (agy'ye özel kısımları ayır).
 2. Claude'u hedef yap (çalıştırma kodu odalarda var).

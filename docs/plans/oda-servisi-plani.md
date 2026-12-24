@@ -1,7 +1,7 @@
 # Parlens: Oda modunu Claude Desktop'tan bağımsız yapma planı
 
-_Hazırlanma: 2026-12-17. Durum: **Faz 1'in 4 maddesi yapıldı (357890c, canlıya yüklendi)**, geri kalanı onay bekliyor._
-_Yeni sohbette bu dosyayı okuyarak kaldığımız yerden devam edin._
+_Hazırlanma: 2026-12-17. Durum: **Bitti (19 Aralık 2026); odalar ve viewer kendi servisinde çalışıyor.**_
+_Aşağısı planın o günkü hâlidir, geçmiş olarak duruyor. Güncel bilgi README'de._
 
 ## 1. Bugünkü durum (2026-12-17 itibarıyla)
 

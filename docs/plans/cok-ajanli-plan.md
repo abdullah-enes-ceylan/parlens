@@ -4,7 +4,7 @@ _Hazırlanma: 2026-12-24. Claude hazırladı, Neon high görüş verdi (sohbet `
 
 ## Hedef
 
-Başlangıçta yön tekti: her MCP istemcisi yalnızca Antigravity'yi (agy) çalıştırabiliyordu. Hedefe 2.3.0 ile ulaşıldı; odalar 6. adımda:
+Başlangıçta yön tekti: her MCP istemcisi yalnızca Antigravity'yi (agy) çalıştırabiliyordu. Hedefe 2.3.0 ile ulaşıldı, 2.4.0 ile Codex odalara da girdi; plan bitti:
 
 | Çağıran | Başlangıç | Hedef |
 | --- | --- | --- |
@@ -90,7 +90,7 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 
 ## Adım 6: Codex odalarda
 
-`room.py` ve viewer iki ajan varsayıyordu. Durum:
+`room.py` ve viewer iki ajan varsayıyordu. Yapılan (2.4.0'da yayınlandı):
 
 - `room.py` artık odanın üye listesine göre çalışıyor (6-0, 6a, 6b). Bir ajanın odalara girmesi için `ROOM_AGENTS` tablosuna bir satır yeter: programı, mesajlardaki adı, `@` kısaltması ve sohbet alanları.
 - Eski odalarda üye listesi yok; agy + Claude sayılıyorlar. Ayarı olmayan üye varsayılanı alıyor, diğerlerininki değişmiyor.

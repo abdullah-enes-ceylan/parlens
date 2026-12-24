@@ -24,7 +24,7 @@
 - Python **3.11+**
 - Authenticated **Google Antigravity CLI (`agy`)** installed on your `PATH` (or configured via `agy_path`)
 - Optional: a signed-in **Claude Code** CLI (`claude`), to hand work to Claude and for rooms
-- Optional: a signed-in **Codex** CLI (`codex`), to hand work to Codex
+- Optional: a signed-in **Codex** CLI (`codex`), to hand work to Codex and for rooms
 - Any MCP client (Claude Desktop, Claude Code, Codex, Cursor, etc.)
 
 ---
