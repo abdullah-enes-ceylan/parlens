@@ -2,20 +2,26 @@
 
 > **Your agents talk. You see everything.**
 
-**Cross-platform MCP bridge that lets Claude, Codex, Cursor, Antigravity and other MCP clients hand work to Google Antigravity CLI (`agy`), Claude Code and Codex** — featuring quota-aware model fallback, cancellable background jobs, purpose-built delegation tools, optional allowlisted `npm` runners, and a **zero-dependency live web viewer**.
+Parlens connects the AI agents on your computer. Claude, Codex and Google Antigravity can hand work to each other, you can talk with all of them in one room, and you see every step live in your browser. It is an MCP server, so Cursor and other MCP clients can hand out work too.
 
----
+![The live viewer: Claude Code asked Antigravity for a review, got an answer, and asked again; the second task is still running](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/viewer.png)
 
-## Why Parlens?
+*Claude Code asked Antigravity to review a change, and Antigravity is checking the fix. (Sample data)*
 
-- **Zero-dependency Live Web Viewer (`http://127.0.0.1:8765`):** Shadcn-inspired Dark/Light UI with real-time SSE, collapsible & resizable sidebar, EN/TR toggle, per-session KPI cards, folder/error/fallback filters, in-UI job cancellation, filtered Markdown export, and a live `npm` log viewer tab.
-- **Group Rooms (you + agy, Claude and Codex):** Optional shared room tab, run by the Parlens service (`parlens service start --open`). Choose two or all three agents for a room and change that whenever you like; their replies are on the **left**, **your messages** on the **right**. Each agent runs through its own CLI; without the `claude` CLI, Claude can answer through Claude Desktop (MCP).
-- **No 60-second MCP Timeout Failures:** Long-running tasks use `ask_agy_start` + `ask_agy_result` + `ask_agy_cancel` + `ask_agy_list` so clients with short MCP call timeouts never drop work.
-- **Quota-Aware Model Fallback:** Configure `fallback_models` and `quota_cooldown_s`; when a model hits rate/quota limits, Parlens places it on cooldown and retries automatically with the next candidate.
-- **Purpose-Built Delegation Tools:** Beyond raw `ask_agy`, expose `analyze_files`, `adversarial_review`, and `deep_search` (all read-only `plan` mode by default) plus `agy_conversations` and `agy_stats` for session resumption and usage visibility.
-- **Hand Work to Claude and Codex Too:** With the `claude` or `codex` CLI installed, `ask_agent` lets any MCP client (Claude, Codex, agy, Cursor, ...) give them a task, read-only unless asked otherwise. One agent is in charge; the ones it calls can't call further agents.
-- **Security by Default:** Strict `allowed_roots` sandboxing (`resolve(strict=True)` + `is_relative_to`), `shell=False` everywhere, regex validation on models & UUIDs, quota blocklist (`blocked_model_patterns`), prompts starting with `/` can't run agy slash commands, and read-only `plan` mode as default.
-- **Cross-Platform:** Works on Windows, macOS, and Linux with clean process-tree termination (`taskkill /T /F` on Windows, `killpg` on POSIX).
+## What you can do with it
+
+- **Let your agents hand work to each other.** Ask Claude to get a second opinion from Codex, or let Antigravity read a huge log so that Claude doesn't have to. There are ready-made tools for file analysis, critical reviews and searching a whole project.
+- **Talk with all of them in one room.** Write `@codex` or `@all`, and they read each other's answers. Each agent has its own model and its own permissions.
+- **See what they do.** Every request, answer and running step appears in the viewer, with time and token counts. You can stop a task with one click.
+- **Give them long tasks.** Tasks can run in the background, so an app that stops waiting after a minute doesn't lose the work.
+- **Keep going when a quota is used up.** Antigravity can switch to another model that you choose.
+- **Stay in control.** Agents are only started in folders you allow, and they are read-only unless the task asks for changes. ([What this does and doesn't protect](#what-the-folder-list-protects))
+
+Parlens runs on Windows, macOS and Linux. It runs on your own computer and uses the agent programs you are already signed in to.
+
+![A group room: two agents answered a question, and Codex is writing the test it was asked for](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/room.png)
+
+*A room with all three agents. (Sample data)*
 
 ---
 
@@ -23,8 +29,8 @@
 
 - Python **3.11+** (Ubuntu 22.04 has 3.10, which is too old)
 - At least one signed-in agent CLI:
-  - **Google Antigravity CLI (`agy`)** on your `PATH` (or configured via `agy_path`)
-  - **Claude Code (`claude`)** and/or **Codex (`codex`)** — optional alongside `agy` (to hand work to them and for rooms), or without `agy`: `ask_agent`, `analyze_files`, `adversarial_review` and `deep_search` then go to them
+  - [**Google Antigravity CLI (`agy`)**](https://antigravity.google/docs/cli) on your `PATH` (or configured via `agy_path`)
+  - [**Claude Code (`claude`)**](https://code.claude.com/docs/en/setup) and/or [**Codex (`codex`)**](https://github.com/openai/codex) — optional alongside `agy` (to hand work to them and for rooms), or without `agy`: `ask_agent`, `analyze_files`, `adversarial_review` and `deep_search` then go to them
 - Any MCP client (Claude Desktop, Claude Code, Codex, Cursor, etc.)
 
 ---
@@ -111,6 +117,10 @@ Running Parlens servers pick the change up on their next call, without a restart
 
 After a "no" the same folder isn't asked about again for 10 minutes. The home folder, folders above it and whole drives can only be allowed with the command. No tool lets an agent allow a folder itself.
 
+#### What the folder list protects
+
+The list decides where Parlens starts an agent. How far the agent can look from there depends on the agent itself. When we asked for a file outside the folder in read-only mode, Claude and Codex could not read it, but Antigravity could. So don't count on the list to keep files secret from an agent.
+
 ### 3. Add Parlens to your MCP client
 
 Copy the setup for your app from the output of `parlens init` and restart the app. The examples below show what it looks like; use the Python of the environment you installed Parlens in.
@@ -152,6 +162,20 @@ parlens doctor
 ```
 
 This checks that `agy` works and is signed in, which folders are allowed, whether the `claude` and `codex` CLIs are there and signed in (optional), and whether the running service has the same version and log folder.
+
+### 5. Try it
+
+Open the viewer:
+
+```bash
+parlens service start --open
+```
+
+Then ask for something in the app you added Parlens to, for example:
+
+> Use Parlens to ask Codex what this project does. Read-only.
+
+The request, the steps and the answer appear in the viewer. For a room, open **Group Room** there and choose **New Room**.
 
 *(Existing setups pointing directly to `python server.py` continue to work via the root compatibility shim.)*
 
@@ -377,6 +401,10 @@ Parlens was previously called **agy-lens**. Existing setups keep working without
 - MCP client configs that run `python -m agy_lens` (or the root `server.py`) still start the server, and the `agy-lens` command remains as an alias of `parlens`.
 
 ---
+
+## Questions and problems
+
+Please [open an issue](https://github.com/abdullah-enes-ceylan/parlens/issues). The output of `parlens doctor` helps; check it for private paths first.
 
 ## Development & Tests
 
