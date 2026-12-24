@@ -181,7 +181,7 @@ Bugün yön tek: her MCP istemcisi yalnızca agy'yi çalıştırabiliyor. Hedef 
 4. Döngü koruması (derinlik sınırı).
 5. Odalara başka ajan ekleme.
 
-Bölüm B bitince ayrı bir plan yazılacak. Adım 3'teki çağıran kaydı ve Adım 6'daki stdin çalışması bunun ilk parçaları.
+Ayrı plan: [cok-ajanli-plan.md](cok-ajanli-plan.md) (24 Aralık). Adım 3'teki çağıran kaydı ve Adım 6'daki stdin çalışması bunun ilk parçaları.
 
 ## Kapsam dışı
 

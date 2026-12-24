@@ -1,0 +1,86 @@
+# Çok ajanlı Parlens planı
+
+_Hazırlanma: 2026-12-24. Claude hazırladı, Neon high görüş verdi (sohbet `b68d6056`). Henüz kod yok._
+
+## Hedef
+
+Bugün yön tek: her MCP istemcisi yalnızca Antigravity'yi (agy) çalıştırabiliyor. Hedef:
+
+| Çağıran | Bugün | Hedef |
+| --- | --- | --- |
+| Claude | agy | agy, Codex |
+| Codex | agy | agy, Claude |
+| agy (Antigravity) | - | Claude, Codex |
+| Cursor ve diğerleri | agy | agy, Claude, Codex |
+
+Bir projede konuştuğun ajan ana ajandır; işin parçalarını diğer ikisine, istersen aynı anda, verir ve sonuçları toplar.
+
+Hepsi aynı viewer'da görünür; aynı klasör izni, durdurma, takılma koruması ve kayıt geçerli olur.
+
+## Kurallar
+
+1. **Varsayılan salt okunur.** Çağrılan ajan ancak açıkça `accept-edits` istenirse dosya değiştirir. Bu, her ajanda hem yeni hem sürdürülen sohbette gerçek denemeyle doğrulanır (agy'deki plan modu açığının dersi).
+2. **Tek kat.** Çağrılan ajan Parlens üzerinden başka ajan çağıramaz. Sonsuz döngü ve kota yakma riski böyle biter.
+3. **`ask_agy` araçları aynı kalır.** Mevcut kurulumlar bozulmaz.
+4. **Yalnızca kurulu ajanlar görünür.** Ayardan kapatılabilir (`disabled_agents`).
+5. Küçük adımlar: her adım ayrı dal, önce test, sonra gerçek deneme, sonra onay.
+
+## Bildiklerimiz
+
+| Konu | Durum |
+| --- | --- |
+| Claude plan modu yeni, sürdürülen ve önce düzenleme modunda açılmış sohbette dosya yazmıyor | Denendi (24 Aralık, 3/3) |
+| Claude'u çalıştırma, çıktısını okuma, durdurma kodu | Odalarda var ve çalışıyor |
+| Claude `--strict-mcp-config` ile kullanıcının MCP sunucularını yüklemiyor | Denendi |
+| Codex: `codex exec --json -` istemi stdin'den alıyor, olayları satır satır yazıyor, varsayılanı salt okunur | Resmî belge, denenmedi |
+| Codex sürdürmede eski sohbetin yazma iznini kullanıyor; izin her seferinde açıkça verilmeli | Resmî belge, denenmedi |
+| Codex, MCP sunucularına ortam değişkenlerinin çoğunu geçirmiyor; yalnızca ortam işaretiyle döngü koruması yetmez | Kaynak kodu |
+| agy MCP sunucusu ekleyebiliyor (`agy mcp add`), yani Parlens'i çağırabilir | Komut var, denenmedi |
+| Bu bilgisayarda Codex CLI 0.180.0 kurulu ve ChatGPT hesabıyla giriş yapılmış | Bakıldı (24 Aralık) |
+| `codex mcp-server` kaldırıldı, `app-server` deneysel; yol `codex exec` | Resmî belge |
+
+## Tasarım
+
+**Araçlar.** İki yeni araç: `ask_agent(agent, ...)` ve `ask_agent_start(agent, ...)`. Sonuç alma, durdurma ve listeleme için mevcut `ask_agy_result / cancel / list` bütün işlerde çalışır. `analyze_files`, `adversarial_review` ve `deep_search` isteğe bağlı `agent` alır (varsayılan agy). Ajan başına ayrı araç eklemiyoruz: araç listesi her sohbette token harcıyor.
+
+**Kod.** Yeni `backends.py`: her ajan için küçük bir parça (programı bul, komutu kur, çıktıyı oku, sonucu yorumla). İş takibi, canlı durum, kilit ve kayıt `AgyRunner`'da ortak kalır; model yedekleme ve `agy_compact` agy'ye özel kalır. Her kayda `agent` alanı eklenir; alanı olmayan eski kayıtlar agy sayılır.
+
+**Döngü koruması, iki katman:**
+1. Çağrılan ajan Parlens'i hiç yüklemez. Claude: `--strict-mcp-config`. Codex: `-c mcp_servers.<ad>.enabled=false`. agy: karşılığı aranacak.
+2. Yine de bir Parlens açılırsa, üst süreçlerinden birinin Parlens'in başlattığı bir ajan olup olmadığına bakar (`live/` klasöründeki süreç numaraları) ve ajan çağırmayı reddeder. Ortam değişkeni kaybolsa da çalışır.
+
+Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'ye de eklediyse Claude → agy → Parlens → agy.
+
+**Aynı klasöre iki ajanın yazması.** MCP'den gelen ikinci yazma işi beklemez, hemen reddedilir ve mesajda hangi işin yazdığı söylenir. Salt okunur işler hiç engellenmez. Odaların bugünkü sıralama kuralı değişmez.
+
+**Ücret.** Ortamda `OPENAI_API_KEY` ya da `ANTHROPIC_API_KEY` varsa ajan abonelik yerine API hesabından harcayabilir. `parlens doctor` bunu söyler.
+
+## Adımlar
+
+| # | Adım | Boy | Sürüm |
+| --- | --- | --- | --- |
+| 1 | Döngü koruması (agy için bugün de gerekli) | Küçük | 2.2.0 |
+| 2 | `backends.py` ve kayıtlara `agent` alanı; davranış değişmez | Orta | 2.2.0 |
+| 3 | **Claude'u hedef yap:** `ask_agent`, yazma kilidi, viewer'da ad ve logo, `doctor`; agy'nin çağıran olması (`parlens init` çıktısına `agy mcp add`, çağıran adı ve logosu) | Orta | 2.2.0 |
+| 4 | Codex denemesi: gerçek çıktı, salt okunur (yeni ve sürdürülen), MCP kapatma, Windows sandbox'ı | Küçük | - |
+| 5 | **Codex'i hedef yap** | Orta | 2.3.0 |
+| 6 | Codex'i odalara üçüncü üye olarak ekle (`@codex`) | Büyük | 2.4.0 |
+
+**Neden önce Claude?** Çalıştırma kodu hazır. 2.2.0 çıkınca Codex kullanan biri Claude'u çağırabilir; istenen iki yönden biri biter.
+
+**Neon'dan ayrıldığımız yer:** Neon odaların Claude kodunu da 2. adımda ortak yola taşımayı önerdi. Çalışan bir şeyi bozma riski yüzünden 6. adıma bırakıldı; ayrıştırıcı ve komut kurma kodu 2. adımda ortaklaşır.
+
+## Kararlar
+
+| # | Karar | Öneri |
+| --- | --- | --- |
+| 1 | Codex nerede denenecek? | Karar verildi: bu bilgisayarda (Enes kurdu) |
+| 2 | Kurulu ajanlar kendiliğinden açık mı olsun? | Evet; varsayılan salt okunur, ayardan kapatılabilir |
+| 3 | Aynı klasöre ikinci yazma işi | Reddet, bekletme |
+
+
+## Kapsam dışı
+
+- Ajanların birbirini zincirleme çağırması (tek kattan derin).
+- Ayrı git worktree'de çalıştırma.
+- Ajanın işi hangi ajana vereceğine Parlens'in karar vermesi; çağıran seçer.
