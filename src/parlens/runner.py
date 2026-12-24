@@ -19,6 +19,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from .backends import (
+    AgentCommand,
+    AgentOutcome,
+    AgentRequest,
+    AgyStream,
+    Backend,
+    BridgeError,
+    FolderNotAllowed,
+    QuotaError,
+    WatchdogError,
+    is_quota_error,
+    truncate,
+)
 from .config import IS_WINDOWS, BridgeConfig, env
 from .live import HEARTBEAT_S, LiveBoard
 from .permissions import FolderPermissions
@@ -31,11 +44,6 @@ MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 CONVERSATION_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
-QUOTA_ERROR_RE = re.compile(
-    r"(quota|rate[\s_-]*limit|resource[\s_-]*exhausted|too many requests|\b429\b|capacity|overloaded)",
-    re.I,
-)
-
 MAX_RESULT_WAIT_S = 45
 
 # agy reasoning effort levels (`agy --effort`). Many agy model ids already end in a level
@@ -50,30 +58,6 @@ MAX_PROMPT_BYTES = 180_000
 PLAN_MODE_SETTINGS = json.dumps({"permissions": {"deny": ["write_file(*)"]}})
 # A finished job's result can be fetched for this long, counted from its end.
 JOB_RETENTION_S = 3600
-
-
-class BridgeError(Exception):
-    """Domain error mapped to MCP ToolError by the server layer."""
-
-
-class FolderNotAllowed(BridgeError):
-    """A folder outside allowed_roots that the user hasn't allowed for this session either."""
-
-    def __init__(self, path: Path, message: str) -> None:
-        super().__init__(message)
-        self.path = path
-
-
-class QuotaError(BridgeError):
-    """agy failed because of a quota / rate-limit condition (eligible for model fallback).
-
-    Classified from agy's own output only, never from the prompt, so a prompt that merely
-    mentions "rate limit" or "429" cannot trigger a spurious fallback + cooldown.
-    """
-
-
-class WatchdogError(BridgeError):
-    """agy produced no output (no "life signal") for watchdog_idle_s and was stopped."""
 
 
 def exec_stream(
@@ -196,35 +180,6 @@ def exec_stream(
     return proc.returncode if proc.returncode is not None else -1, "".join(out_parts), "".join(err_parts)
 
 
-def _short(value: Any, limit: int = 120) -> str:
-    text = " ".join(str(value or "").split())
-    return text if len(text) <= limit else text[: limit - 1] + "…"
-
-
-def describe_step(step: dict[str, Any]) -> str:
-    """Human-readable one-liner for an agy step_update (used by the live viewer)."""
-    stype = str(step.get("step_type") or "step")
-    if stype == "tool":
-        info = step.get("tool_info") if isinstance(step.get("tool_info"), dict) else {}
-        name = step.get("tool_name") or info.get("name") or "tool"
-        params = info.get("parameters") if isinstance(info.get("parameters"), dict) else {}
-        target = next(
-            (params[k] for k in ("Path", "path", "AbsolutePath", "CommandLine", "command", "Query", "query", "Url", "url")
-             if params.get(k)),
-            None,
-        )
-        if isinstance(target, str) and ("\\" in target or "/" in target) and len(target) > 60:
-            target = re.split(r"[\\/]", target.rstrip("\\/"))[-1] or target  # file paths: show just the file name
-        return f"{name}: {_short(target, 80)}" if target else str(name)
-    if stype == "agent_response":
-        return "writing response"
-    if stype == "user_input":
-        return "reading request"
-    if stype == "checkpoint":
-        return "compacting context"
-    return stype
-
-
 def allow_command(folder: Path, config: BridgeConfig) -> str:
     """The terminal command that adds `folder` to the config this process uses."""
     args = [_console_python(), "-m", "parlens", "allow", str(folder)]
@@ -311,16 +266,6 @@ def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
         log.warning("process tree did not exit cleanly pid=%s: %s", proc.pid, e)
 
 
-def truncate(text: str, limit: int, tail: bool = False) -> str:
-    if len(text) <= limit:
-        return text
-    return ("...[truncated]\n" + text[-limit:]) if tail else (text[:limit] + "\n...[truncated]")
-
-
-def is_quota_error(text: str) -> bool:
-    return bool(QUOTA_ERROR_RE.search(text or ""))
-
-
 @dataclass
 class JobRecord:
     job_id: str
@@ -336,6 +281,7 @@ class JobRecord:
     proc: subprocess.Popen[str] | None = None
     cancelled: bool = False
     status: str = "RUNNING"  # RUNNING | DONE | ERROR | CANCELLED
+    agent: str = "agy"
     tool: str = "ask_agy_start"  # tool_name of the call; "room_*" = a room turn
     lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -343,57 +289,85 @@ class JobRecord:
 EventCallback = Callable[[dict[str, Any]], None]
 
 
-class _StreamState:
-    """Incremental parser for `agy --output-format stream-json` (one JSON event per line)."""
+class AgyBackend(Backend):
+    """agy. Its checks and helpers are methods of the runner, which also uses them elsewhere."""
 
-    def __init__(self) -> None:
-        self.result: dict[str, Any] | None = None
-        self.steps = 0
-        self.step_types: set[str] = set()
-        self.last_error: str | None = None  # error text of the most recent failed step
-        self._text: list[str] = []
+    id = "agy"
+    cli = "agy"
 
-    def feed(self, raw: str) -> tuple[str | None, bool]:
-        """Consume one line; return (label for the live view or None, whether a step finished)."""
-        line = raw.strip()
-        if not line:
-            return None, False
-        try:
-            obj = json.loads(line)
-        except ValueError:
-            return None, False
-        if not isinstance(obj, dict):
-            return None, False
-        kind = obj.get("event")
-        if kind == "result" and isinstance(obj.get("result"), dict):
-            self.result = obj["result"]
-            return "finishing", False
-        if kind is None and "status" in obj:  # plain json mode: the whole result on one line
-            self.result = obj
-            return "finishing", False
-        if kind == "step_update" and isinstance(obj.get("step_update"), dict):
-            step = obj["step_update"]
-            self.step_types.add(str(step.get("step_type") or ""))
-            if isinstance(step.get("error"), str) and step["error"].strip():
-                self.last_error = step["error"].strip()
-            elif str(step.get("state") or "").upper() in ("ERROR", "FAILED"):
-                self.last_error = f"{describe_step(step)} failed"
-            if step.get("step_type") == "agent_response" and isinstance(step.get("text_delta"), str):
-                self._text.append(step["text_delta"])
-            done = step.get("state") == "DONE"
-            if done:
-                self.steps += 1
-            return describe_step(step), done
-        if kind == "init":
-            return "agy started", False
-        return None, False
+    def __init__(self, runner: AgyRunner) -> None:
+        self.runner = runner
 
-    def partial_text(self) -> str:
-        return "".join(self._text).strip()
+    def command(self, req: AgentRequest) -> AgentCommand:
+        path = self.runner.config.agy_path
+        assert path is not None
+        cmd = [
+            path,
+            "--mode",
+            req.mode,
+            "--print-timeout",
+            f"{req.timeout_s}s",  # 0s = no limit (agy waits until the turn completes)
+            "--output-format",
+            "stream-json",  # one JSON event per line: life signals for the watchdog
+        ]
+        if req.model:
+            cmd += ["--model", req.model]
+        if req.effort:
+            cmd += ["--effort", req.effort]
+        if req.session:
+            cmd += ["--conversation", req.session]
+        sent = req.prompt if req.raw_command else self.runner._literal_prompt(req.prompt)
+        if self.runner._agy_is_current():
+            if req.mode == "plan":
+                cmd += ["--settings", PLAN_MODE_SETTINGS]
+            # Through stdin: a command line is limited to ~32K characters on Windows and
+            # visible to every user in the process list on Linux and macOS.
+            return AgentCommand(cmd, sent, agent_env())
+        if req.mode == "plan" and req.session and not req.raw_command:
+            raise BridgeError(
+                "This version of agy can edit files when it continues a conversation, even in plan mode. "
+                "Update it with `agy update`, or start a new conversation."
+            )
+        return AgentCommand([*cmd, "--print", sent], None, agent_env())
+
+    def new_stream(self) -> AgyStream:
+        return AgyStream()
+
+    def outcome(self, stream: AgyStream, returncode: int, stdout: str, req: AgentRequest) -> AgentOutcome | None:
+        if returncode != 0:
+            return None
+        data = stream.result
+        if data is None:
+            try:  # plain `--output-format json` output (also used by test doubles)
+                legacy = json.loads(stdout)
+                data = legacy if isinstance(legacy, dict) else None
+            except ValueError:
+                data = None
+        if data is None:
+            return None
+        status = str(data.get("status") or "UNKNOWN")
+        conv = data.get("conversation_id")
+        response = str(data.get("response") or "").strip()
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
+        if not response:
+            # agy ended its turn without writing a reply, typically because a step failed
+            # (e.g. a shell command was denied in plan mode). Say why instead of "(empty output)".
+            reason = stream.last_error or self.runner._transcript_last_error(conv or req.session)
+            response = (
+                "[bridge] agy ended its turn without a reply."
+                + (f" Last step error: {truncate(reason, 600)}" if reason else "")
+            )
+        note = ""
+        if req.raw_command and req.prompt == "/compact" and status == "SUCCESS" and "checkpoint" not in stream.step_types:
+            note = "Warning: agy did not report a context checkpoint; the conversation may not be compacted."
+        return AgentOutcome(
+            status=status, text=response, session=conv, tokens=usage.get("total_tokens"),
+            cache_tokens=usage.get("cache_read_tokens"), error=str(data.get("error") or ""), note=note,
+        )
 
 
 class AgyRunner:
-    """Executes `agy` commands safely with validation, job tracking, cancellation, and fallback."""
+    """Runs agents safely, with validation, job tracking, cancellation and (for agy) model fallback."""
 
     def __init__(self, config: BridgeConfig, on_event: EventCallback | None = None) -> None:
         self.config = config
@@ -407,6 +381,7 @@ class AgyRunner:
         self._models_cache: tuple[float, str] | None = None
         self._models_cache_ttl_s = 300.0
         self._agy_help: str | None = None  # `agy --help`, read once
+        self.agy = AgyBackend(self)
         # turn_id -> live progress of a running agy call (for the viewer)
         self._live: dict[str, dict[str, Any]] = {}
         # turn_id -> the MCP client behind a running call (see caller.py)
@@ -438,6 +413,7 @@ class AgyRunner:
                 "turn_id": turn_id,
                 "job_id": job.job_id if job else None,
                 "folder": folder,
+                "agent": job.agent if job else "agy",
                 "tool": tool,
                 "started": now,
                 "last_signal": now,
@@ -796,8 +772,10 @@ class AgyRunner:
         idle_s: int | None = None,
         on_line: Callable[[str], None] | None = None,
         stdin_text: str | None = None,
+        env: dict[str, str] | None = None,
+        label: str = "agy",
     ) -> tuple[int, str, str]:
-        """Run agy through exec_stream(); a job's cancel kills the process it registered."""
+        """Run an agent through exec_stream(); a job's cancel kills the process it registered."""
 
         started: list[int] = []
 
@@ -814,8 +792,8 @@ class AgyRunner:
 
         try:
             result = exec_stream(
-                cmd, cwd, label="agy", idle_s=idle_s, timeout_s=timeout_s,
-                on_line=on_line, on_start=_register, stdin_text=stdin_text, env=agent_env(),
+                cmd, cwd, label=label, idle_s=idle_s, timeout_s=timeout_s,
+                on_line=on_line, on_start=_register, stdin_text=stdin_text, env=env or agent_env(),
             )
         finally:
             for pid in started:
@@ -901,8 +879,10 @@ class AgyRunner:
         effort: str | None = None,
         raw_command: bool = False,
     ) -> str:
+        backend = self.agy
         self._emit({
             "event": "request",
+            "agent": backend.id,
             "turn_id": turn_id,
             "job_id": job.job_id if job else None,
             "tool": tool_name,
@@ -921,6 +901,7 @@ class AgyRunner:
             if idx > 0:
                 self._emit({
                     "event": "fallback",
+                    "agent": backend.id,
                     "turn_id": turn_id,
                     "job_id": job.job_id if job else None,
                     "sender": "bridge",
@@ -933,17 +914,15 @@ class AgyRunner:
 
             try:
                 return self._run_single_attempt(
-                    prompt=prompt,
+                    backend=backend,
+                    req=AgentRequest(
+                        prompt=prompt, mode=eff_mode, model=candidate, effort=effort_flag,
+                        session=conversation_id, timeout_s=eff_timeout, raw_command=raw_command,
+                    ),
                     cwd=cwd,
-                    model=candidate,
-                    mode=eff_mode,
-                    timeout_s=eff_timeout,
-                    conversation_id=conversation_id,
                     turn_id=turn_id,
                     job=job,
                     tool_name=tool_name,
-                    effort_flag=effort_flag,
-                    raw_command=raw_command,
                 )
             except BridgeError as err:
                 last_error = err
@@ -961,78 +940,63 @@ class AgyRunner:
     def _run_single_attempt(
         self,
         *,
-        prompt: str,
+        backend: Backend,
+        req: AgentRequest,
         cwd: Path,
-        model: str | None,
-        mode: str,
-        timeout_s: int,
-        conversation_id: str | None,
         turn_id: str,
         job: JobRecord | None,
         tool_name: str,
-        effort_flag: str | None = None,
-        raw_command: bool = False,
     ) -> str:
-        assert self.config.agy_path is not None
-        cmd = [
-            self.config.agy_path,
-            "--mode",
-            mode,
-            "--print-timeout",
-            f"{timeout_s}s",  # 0s = no limit (agy waits until the turn completes)
-            "--output-format",
-            "stream-json",  # one JSON event per line: life signals for the watchdog
-        ]
-        if model:
-            cmd += ["--model", model]
-        if effort_flag:
-            cmd += ["--effort", effort_flag]
-        if conversation_id:
-            cmd += ["--conversation", conversation_id]
-        sent = prompt if raw_command else self._literal_prompt(prompt)
-        stdin_text: str | None = None
-        if self._agy_is_current():
-            if mode == "plan":
-                cmd += ["--settings", PLAN_MODE_SETTINGS]
-            # Through stdin: a command line is limited to ~32K characters on Windows and
-            # visible to every user in the process list on Linux and macOS.
-            stdin_text = sent
-        elif mode == "plan" and conversation_id and not raw_command:
-            raise BridgeError(
-                "This version of agy can edit files when it continues a conversation, even in plan mode. "
-                "Update it with `agy update`, or start a new conversation."
-            )
-        else:
-            cmd += ["--print", sent]
-
+        """Run one agent CLI once, record how it ended and return the caller's answer."""
+        call = backend.command(req)
         log.info(
             "%s folder=%s mode=%s model=%s conv=%s timeout=%s watchdog=%ss",
-            tool_name, cwd, mode, model, conversation_id, timeout_s or "none", self.config.watchdog_idle_s,
+            tool_name, cwd, req.mode, req.model, req.session, req.timeout_s or "none", self.config.watchdog_idle_s,
         )
 
-        stream = _StreamState()
+        stream = backend.new_stream()
 
         def _on_line(raw: str) -> None:
             label, step_done = stream.feed(raw)
             self._live_signal(turn_id, label, step_done)
 
         started = time.monotonic()
+
+        def _record(event: str, status: str, text: str, **more: Any) -> None:
+            self._emit({
+                "event": event,
+                "agent": backend.id,
+                "turn_id": turn_id,
+                "job_id": job.job_id if job else None,
+                "tool": tool_name,
+                "sender": "antigravity" if backend.id == "agy" else backend.id,
+                "folder": str(cwd),
+                "model": req.model or "default",
+                "mode": req.mode,
+                "conversation_id": req.session,
+                "status": status,
+                "elapsed_s": round(time.monotonic() - started, 2),
+                "text": text,
+                **more,
+            })
+
         try:
             returncode, stdout, stderr = self._exec_stream(
-                cmd,
+                call.cmd,
                 cwd,
-                timeout_s + 30 if timeout_s else None,
+                req.timeout_s + 30 if req.timeout_s else None,
                 job=job,
                 idle_s=self.config.watchdog_idle_s or None,
                 on_line=_on_line,
-                stdin_text=stdin_text,
+                stdin_text=call.stdin,
+                env=call.env,
+                label=backend.cli,
             )
         except BridgeError as e:
-            elapsed = time.monotonic() - started
-            if stream.partial_text():
+            if stream.partial_text:
                 e = type(e)(
                     f"{e}\n--- partial response before stop ---\n"
-                    f"{truncate(stream.partial_text(), self.config.max_err_chars, tail=True)}"
+                    f"{truncate(stream.partial_text, self.config.max_err_chars, tail=True)}"
                 )
             status = (
                 "CANCELLED" if (job and job.cancelled)
@@ -1040,127 +1004,58 @@ class AgyRunner:
                 else "TIMEOUT" if "Timeout" in str(e)
                 else "ERROR"
             )
-            self._emit({
-                "event": "cancelled" if status == "CANCELLED" else "error",
-                "turn_id": turn_id,
-                "job_id": job.job_id if job else None,
-                "tool": tool_name,
-                "sender": "antigravity",
-                "folder": str(cwd),
-                "model": model or "default",
-                "mode": mode,
-                "conversation_id": conversation_id,
-                "status": status,
-                "elapsed_s": round(elapsed, 2),
-                "text": str(e),
-            })
+            _record("cancelled" if status == "CANCELLED" else "error", status, str(e))
             raise e from None
 
         elapsed = time.monotonic() - started
-        shown_stdout = stream.partial_text() or stdout
-        if returncode != 0:
-            err_text = (
-                f"agy exited with code {returncode} ({elapsed:.0f}s)\n"
-                f"--- stderr ---\n{truncate(stderr.strip(), self.config.max_err_chars, tail=True)}\n"
-                f"--- stdout ---\n{truncate(shown_stdout.strip(), self.config.max_err_chars, tail=True)}"
-            )
-            self._emit({
-                "event": "error",
-                "turn_id": turn_id,
-                "job_id": job.job_id if job else None,
-                "tool": tool_name,
-                "sender": "antigravity",
-                "folder": str(cwd),
-                "model": model or "default",
-                "mode": mode,
-                "conversation_id": conversation_id,
-                "status": f"EXIT_{returncode}",
-                "elapsed_s": round(elapsed, 2),
-                "text": err_text,
-            })
+        end = backend.outcome(stream, returncode, stdout, req)
+        if end is None:
+            shown_out = truncate((stream.partial_text or stdout).strip(), self.config.max_err_chars, tail=True)
+            shown_err = truncate(stderr.strip(), self.config.max_err_chars, tail=True)
+            if returncode != 0:
+                status = f"EXIT_{returncode}"
+                err_text = (
+                    f"{backend.cli} exited with code {returncode} ({elapsed:.0f}s)\n"
+                    f"--- stderr ---\n{shown_err}\n--- stdout ---\n{shown_out}"
+                )
+            else:
+                status = "INVALID_JSON"
+                err_text = (
+                    f"{backend.cli} finished without a result event.\n"
+                    f"--- stdout ---\n{shown_out}\n--- stderr ---\n{shown_err}"
+                )
+            _record("error", status, err_text)
             exc_cls = QuotaError if is_quota_error(f"{stderr}\n{stdout}") else BridgeError
             raise exc_cls(err_text)
 
-        data = stream.result
-        if data is None:
-            try:  # plain `--output-format json` output (also used by test doubles)
-                legacy = json.loads(stdout)
-                data = legacy if isinstance(legacy, dict) else None
-            except ValueError:
-                data = None
-        if data is None:
-            err_text = (
-                "agy finished without a result event.\n"
-                f"--- stdout ---\n{truncate(shown_stdout.strip(), self.config.max_err_chars, tail=True)}\n"
-                f"--- stderr ---\n{truncate(stderr.strip(), self.config.max_err_chars, tail=True)}"
-            )
-            self._emit({
-                "event": "error",
-                "turn_id": turn_id,
-                "job_id": job.job_id if job else None,
-                "tool": tool_name,
-                "sender": "antigravity",
-                "folder": str(cwd),
-                "model": model or "default",
-                "mode": mode,
-                "conversation_id": conversation_id,
-                "status": "INVALID_JSON",
-                "elapsed_s": round(elapsed, 2),
-                "text": err_text,
-            })
-            exc_cls = QuotaError if is_quota_error(f"{stderr}\n{stdout}") else BridgeError
-            raise exc_cls(err_text)
+        _record(
+            "response", end.status, end.text or "(empty output)",
+            conversation_id=end.session or req.session,
+            tokens=end.tokens,
+            cache_tokens=end.cache_tokens,
+            steps=stream.steps or None,
+            **({"model": end.model} if end.model else {}),
+        )
 
-        status = str(data.get("status") or "UNKNOWN")
-        conv = data.get("conversation_id")
-        response = str(data.get("response") or "").strip()
-        usage = data.get("usage") if isinstance(data.get("usage"), dict) else {}
-        if not response:
-            # agy ended its turn without writing a reply, typically because a step failed
-            # (e.g. a shell command was denied in plan mode). Say why instead of "(empty output)".
-            reason = stream.last_error or self._transcript_last_error(conv or conversation_id)
-            response = (
-                "[bridge] agy ended its turn without a reply."
-                + (f" Last step error: {truncate(reason, 600)}" if reason else "")
-            )
-
-        self._emit({
-            "event": "response",
-            "turn_id": turn_id,
-            "job_id": job.job_id if job else None,
-            "tool": tool_name,
-            "sender": "antigravity",
-            "folder": str(cwd),
-            "model": model or "default",
-            "mode": mode,
-            "conversation_id": conv or conversation_id,
-            "status": status,
-            "elapsed_s": round(elapsed, 2),
-            "tokens": usage.get("total_tokens"),
-            "cache_tokens": usage.get("cache_read_tokens"),
-            "steps": stream.steps or None,
-            "text": response or "(empty output)",
-        })
+        def _count(n: int | None) -> Any:
+            return "?" if n is None else n
 
         header = (
-            f"[conversation_id={conv} | status={status} | model={model or 'default'} | "
-            f"mode={mode} | folder={cwd} | {elapsed:.0f}s | "
-            f"tokens={usage.get('total_tokens', '?')} (cache={usage.get('cache_read_tokens', '?')})]"
+            f"[conversation_id={end.session} | status={end.status} | model={end.model or req.model or 'default'} | "
+            f"mode={req.mode} | folder={cwd} | {elapsed:.0f}s | "
+            f"tokens={_count(end.tokens)} (cache={_count(end.cache_tokens)})]"
         )
         # The prompt is deliberately NOT echoed back: the caller already has it in its own
         # context, and echoing it cost ~750 tokens per call that stayed in context for good.
         # (The full prompt is still recorded in the viewer log.)
-        body = (
-            f"<<< Antigravity response:\n{truncate(response, self.config.max_output_chars) or '(empty output)'}"
-        )
+        body = f"<<< {backend.name} response:\n{truncate(end.text, self.config.max_output_chars) or '(empty output)'}"
+        if end.note:
+            body += f"\n\n[bridge] {end.note}"
 
-        if raw_command and prompt == "/compact" and status == "SUCCESS" and "checkpoint" not in stream.step_types:
-            body += "\n\n[bridge] Warning: agy did not report a context checkpoint; the conversation may not be compacted."
-
-        if status != "SUCCESS":
-            # Classify on agy's status/error/response only; `body` also contains the prompt.
-            agy_side = f"{status}\n{data.get('error') or ''}\n{response}"
-            exc_cls = QuotaError if is_quota_error(agy_side) else BridgeError
+        if end.status != "SUCCESS":
+            # Classify on what the agent reported only; `body` could quote the prompt.
+            reported = f"{end.status}\n{end.error}\n{end.text}"
+            exc_cls = QuotaError if is_quota_error(reported) else BridgeError
             raise exc_cls(f"{header}\n{body}")
 
         return f"{header}\n{body}"
@@ -1382,6 +1277,7 @@ class AgyRunner:
                 "elapsed_s": round((job.finished_monotonic or now) - job.started_monotonic, 1),
                 "preview": job.prompt_preview,
                 "tool": job.tool,
+                "agent": job.agent,
             })
         return result
 

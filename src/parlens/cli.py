@@ -215,7 +215,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     if others_can_open(cfg.log_dir):
         print(f"                Other users of this computer can open it. To prevent that: chmod 700 {shlex.quote(str(cfg.log_dir))}")
 
-    from .room import discover_claude_path
+    from .backends import discover_claude_path
 
     ok = _check_agy(cfg)
     claude = discover_claude_path(cfg.claude_path)

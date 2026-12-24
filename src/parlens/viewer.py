@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from . import __version__
+from .backends import agent_name
 from .caller import caller_name
 from .config import IS_WINDOWS, ConfigError, add_allowed_root
 from .filelock import file_lock
@@ -126,7 +127,7 @@ class _ConvIndex:
         return {
             "key": key, "conversation_id": None, "folder": "", "first_ts": "", "last_ts": "",
             "first_seq": 0, "last_seq": 0, "count": 0, "preview": "", "errors": 0,
-            "fallbacks": 0, "tokens": 0, "cache_tokens": 0, "room": False, "spans": [],
+            "fallbacks": 0, "tokens": 0, "cache_tokens": 0, "room": False, "agent": "agy", "spans": [],
         }
 
     def _merge(self, src_key: str, dst_key: str) -> None:
@@ -164,6 +165,7 @@ class _ConvIndex:
             g = self.groups[key] = self._new_group(key)
             g["first_seq"] = seq
             g["first_ts"] = str(ev.get("ts") or "")
+            g["agent"] = str(ev.get("agent") or "agy")  # a conversation belongs to one agent
         kind = ev.get("event")
         folder = str(ev.get("folder") or "")
         if conv:
@@ -426,7 +428,7 @@ class ViewerStore:
     @staticmethod
     def _format_markdown(rec: dict[str, Any]) -> str:
         kind = rec.get("event", "message")
-        who = caller_name(rec)
+        who, agent = caller_name(rec), agent_name(rec)
         ts = _now_hms()
         folder = Path(str(rec.get("folder", ""))).name or str(rec.get("folder", ""))
         model = rec.get("model") or "default"
@@ -438,7 +440,7 @@ class ViewerStore:
         if kind == "request":
             return (
                 f"\n---\n"
-                f"### [{ts}] {who} -> Antigravity  "
+                f"### [{ts}] {who} -> {agent}  "
                 f"`tool={tool}` | `mode={mode}` | `model={model}` | `folder={folder}` | `conv={conv}`\n\n"
                 f"{text}\n"
             )
@@ -448,7 +450,7 @@ class ViewerStore:
             elapsed_str = f"{elapsed:.1f}s" if isinstance(elapsed, (int, float)) else "?"
             tokens = rec.get("tokens", "?")
             return (
-                f"\n### [{ts}] Antigravity -> {who}  "
+                f"\n### [{ts}] {agent} -> {who}  "
                 f"`status={status}` | `{elapsed_str}` | `tokens={tokens}` | `conv={conv}`\n\n"
                 f"{text}\n"
             )
@@ -533,6 +535,7 @@ class ViewerStore:
         return [
             {
                 "conversation_id": g["conversation_id"],
+                "agent": g["agent"],
                 "folder": g["folder"],
                 "count": g["count"],
                 "last_ts": g["last_ts"],
@@ -1332,7 +1335,6 @@ const I18N = {
     roomServiceDown: "The Parlens room service is not running. Start it with `parlens service start --open` (or Parlens-Service.bat on Windows); rooms open here once it runs. (The live stream keeps working.)",
     roomHint: "Left: Antigravity & Claude · Right: You",
     roomInputPh: "Write a message... (Enter sends, Shift+Enter newline)",
-    claudeWorking: "Claude is working...",
     searchPh: "Search messages...",
     filter: "Filter",
     folder: "Folder",
@@ -1351,7 +1353,7 @@ const I18N = {
     messages: "msgs",
     emptyTitle: "No conversation events yet",
     emptyBody: "When your MCP client (Claude, Codex, ...) calls <code>ask_agy</code>, <code>analyze_files</code>, or <code>adversarial_review</code>, turns stream here live.",
-    working: "Antigravity is working...",
+    working: "{a} is working...",
     waiting: "Waiting for response...",
     cancelJob: "Cancel",
     cancelling: "Cancelling...",
@@ -1389,9 +1391,9 @@ const I18N = {
     roomNotSent: "The message was not sent; it is back in the text box.",
     permDeny: "Deny",
     target: "Target",
-    targetTip: "The Antigravity model asked to do this",
-    agyError: "Antigravity · Error",
-    agyCancelled: "Antigravity · Cancelled",
+    targetTip: "The agent and model asked to do this",
+    agentError: "{a} · Error",
+    agentCancelled: "{a} · Cancelled",
     bridgeFallback: "Bridge · Model Fallback",
   },
   tr: {
@@ -1422,7 +1424,6 @@ const I18N = {
     roomServiceDown: "Parlens oda servisi çalışmıyor. `parlens service start --open` (veya Windows'ta Parlens-Service.bat) ile başlat; servis açılınca odalar burada açılır. (Canlı akış çalışmaya devam eder.)",
     roomHint: "Sol: Antigravity & Claude · Sağ: Sen",
     roomInputPh: "Mesaj yaz... (Enter gönderir, Shift+Enter yeni satır)",
-    claudeWorking: "Claude çalışıyor...",
     searchPh: "Mesajlarda ara...",
     filter: "Filtre",
     folder: "Klasör",
@@ -1441,7 +1442,7 @@ const I18N = {
     messages: "mesaj",
     emptyTitle: "Henüz konuşma kaydı yok",
     emptyBody: "MCP istemcin (Claude, Codex, ...) <code>ask_agy</code>, <code>analyze_files</code> veya <code>adversarial_review</code> çağırdığında akış burada canlı görünür.",
-    working: "Antigravity çalışıyor...",
+    working: "{a} çalışıyor...",
     waiting: "Yanıt bekleniyor...",
     cancelJob: "İptal Et",
     cancelling: "İptal ediliyor...",
@@ -1479,9 +1480,9 @@ const I18N = {
     roomNotSent: "Mesaj gönderilemedi, yazdığın metin kutuya geri kondu.",
     permDeny: "Reddet",
     target: "Hedef",
-    targetTip: "Bu işi yapması istenen Antigravity modeli",
-    agyError: "Antigravity · Hata",
-    agyCancelled: "Antigravity · İptal",
+    targetTip: "Bu işi yapması istenen ajan ve model",
+    agentError: "{a} · Hata",
+    agentCancelled: "{a} · İptal",
     bridgeFallback: "Köprü · Model Fallback",
   },
 };
@@ -1802,9 +1803,17 @@ function callerKind(ev) {
 // The mark next to a name: the app's logo, or a dot where there is none (the user, unknown
 // clients) or where the colour says something else (errors, fallbacks).
 function roleMark(cls, kind) {
-  const logo = cls === "antigravity" ? "antigravity" : (cls === "caller" && kind !== "other" ? kind : "");
+  const logo = cls === "antigravity" ? "antigravity" : ((cls === "caller" || cls === "agent") && kind !== "other" ? kind : "");
   return logo ? `<span class="role-icon ${logo}" aria-hidden="true"></span>` : `<span class="role-dot ${cls}"></span>`;
 }
+
+// The agent an event was sent to or came from. Older events have no `agent`: all agy's.
+const AGENTS = { agy: { name: "Antigravity", logo: "antigravity" }, claude: { name: "Claude", logo: "claude" } };
+function agentOf(ev) {
+  const id = ev.agent || "agy";
+  return AGENTS[id] || { name: String(id), logo: "other" };
+}
+function ta(key, name) { return t(key).replace("{a}", name); }  // text with an agent's name
 
 function callerTip(ev) {
   const c = ev.caller;
@@ -2027,20 +2036,19 @@ function render() {
     const isFallback = ev.event === "fallback";
     const isCancel = ev.event === "cancelled";
     const isErr = ev.event === "error" || (ev.event === "response" && ev.status && ev.status !== "SUCCESS");
-    const cls = isReq ? "caller" : (isFallback ? "fallback" : ((isErr || isCancel) ? "error" : "antigravity"));
+    const agent = agentOf(ev);
+    const cls = isReq ? "caller" : (isFallback ? "fallback" : ((isErr || isCancel) ? "error" : "agent"));
     const senderLabel = isReq ? escHtml(callerName(ev))
       : isFallback ? t("bridgeFallback")
-      : isCancel ? t("agyCancelled")
-      : isErr ? t("agyError")
-      : "Antigravity";
+      : escHtml(isCancel ? ta("agentCancelled", agent.name) : isErr ? ta("agentError", agent.name) : agent.name);
 
     const badges = [];
     if (ev.tool) badges.push(`<span class="badge">${escHtml(ev.tool)}</span>`);
     if (isReq) {
       if (ev.caller_model) badges.push(`<span class="badge">${escHtml(ev.caller_model)}</span>`);
-      if (ev.model && ev.model !== "default" && ev.model !== "varsayılan") {
-        badges.push(`<span class="badge" title="${escHtml(t("targetTip"))}">${t("target")}: ${escHtml(ev.model)}</span>`);
-      }
+      const model = ev.model && ev.model !== "default" && ev.model !== "varsayılan" ? ev.model : "";
+      const target = ev.agent && ev.agent !== "agy" ? [agent.name, model].filter(Boolean).join(" · ") : model;
+      if (target) badges.push(`<span class="badge" title="${escHtml(t("targetTip"))}">${t("target")}: ${escHtml(target)}</span>`);
       if (ev.effort) badges.push(`<span class="badge" title="Reasoning effort">effort: ${escHtml(ev.effort)}</span>`);
     } else if (ev.model) {
       badges.push(`<span class="badge">${escHtml(ev.model)}</span>`);
@@ -2065,7 +2073,7 @@ function render() {
     parts.push(`
       <article class="card ${alignCls}">
         <div class="card-head" translate="no">
-          <span class="role"${isReq ? ` title="${escHtml(callerTip(ev))}"` : ""}>${roleMark(cls, callerKind(ev))}${senderLabel}</span>
+          <span class="role"${isReq ? ` title="${escHtml(callerTip(ev))}"` : ""}>${roleMark(cls, isReq ? callerKind(ev) : agent.logo)}${senderLabel}</span>
           ${badges.join("")}
           <span class="card-actions">
             ${collapseBtn}
@@ -2094,7 +2102,7 @@ function render() {
         <article class="card pending" data-pending-ts="${escHtml(ev.ts)}" data-turn="${escHtml(ev.turn_id)}">
           <div class="card-head" translate="no">
             <span class="spinner"></span>
-            <span class="role">${t("working")}</span>
+            <span class="role">${escHtml(ta("working", agent.name))}</span>
             <span class="badge pending-elapsed">0s</span>
             <span class="badge pending-signal" style="display:none"></span>
             <span class="card-actions">${cancelBtn}</span>
@@ -2573,10 +2581,10 @@ function renderRoomFeedDom() {
   const liveLine = (agent) =>
     `<div class="card-body room-live" translate="no" data-agent="${agent}" style="padding:6px 12px;font-size:12px;color:var(--muted)"></div>`;
   if (state.roomBusy.agy) {
-    parts.push(`<article class="card pending msg-agy"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${t("working")}</span></div>${liveLine("agy")}</article>`);
+    parts.push(`<article class="card pending msg-agy"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${ta("working", "Antigravity")}</span></div>${liveLine("agy")}</article>`);
   }
   if (state.roomBusy.claude) {
-    parts.push(`<article class="card pending msg-caller from-claude"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${t("claudeWorking")}</span></div>${liveLine("claude")}</article>`);
+    parts.push(`<article class="card pending msg-caller from-claude"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${ta("working", "Claude")}</span></div>${liveLine("claude")}</article>`);
   }
   patchList(els.roomFeed, parts);
   updateRoomLive();
@@ -2815,7 +2823,7 @@ els.themeBtn.onclick = () => {
 els.exportBtn.onclick = () => {
   const visible = getFilteredEvents();
   const lines = visible.map(ev => {
-    const who = ev.event === "request" ? `${callerName(ev)} -> Antigravity` : `Antigravity -> ${callerName(ev)} (${ev.event})`;
+    const who = ev.event === "request" ? `${callerName(ev)} -> ${agentOf(ev).name}` : `${agentOf(ev).name} -> ${callerName(ev)} (${ev.event})`;
     return `### [${ev.ts || ""}] ${who} (${ev.tool || "ask_agy"} | ${ev.mode || ""} | ${ev.model || "default"})\n\n${ev.text || ""}\n`;
   });
   const blob = new Blob([lines.join("\n---\n\n")], { type: "text/markdown;charset=utf-8" });

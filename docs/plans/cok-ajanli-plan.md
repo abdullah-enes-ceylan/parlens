@@ -62,7 +62,7 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 | # | Adım | Boy | Sürüm |
 | --- | --- | --- | --- |
 | 1 | Döngü koruması (agy için bugün de gerekli). _Bitti (24 Aralık)_ | Küçük | 2.2.0 |
-| 2 | `backends.py` ve kayıtlara `agent` alanı; davranış değişmez | Orta | 2.2.0 |
+| 2 | `backends.py` ve kayıtlara `agent` alanı; davranış değişmez. _Bitti (24 Aralık)_ | Orta | 2.2.0 |
 | 3 | **Claude'u hedef yap:** `ask_agent`, yazma kilidi, viewer'da ad ve logo, `doctor`; agy'nin çağıran olması (`parlens init` çıktısına `agy mcp add`, çağıran adı ve logosu) | Orta | 2.2.0 |
 | 4 | Codex denemesi: gerçek çıktı, salt okunur (yeni ve sürdürülen), MCP kapatma, Windows sandbox'ı | Küçük | - |
 | 5 | **Codex'i hedef yap** | Orta | 2.3.0 |

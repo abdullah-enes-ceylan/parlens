@@ -26,7 +26,8 @@ if not os.environ.get("PARLENS_TEST_INSTALLED") and str(_SRC) not in sys.path:
 from parlens.config import BridgeConfig, load_config  # noqa: E402
 from parlens.npm_tools import extract_local_urls  # noqa: E402
 from parlens.room import RoomManager, resolve_targets  # noqa: E402
-from parlens.runner import AgyRunner, BridgeError, WatchdogError, describe_step, is_quota_error  # noqa: E402
+from parlens.backends import describe_step  # noqa: E402
+from parlens.runner import AgyRunner, BridgeError, WatchdogError, is_quota_error  # noqa: E402
 from parlens.viewer import ViewerStore, start_viewer_in_background  # noqa: E402
 
 
@@ -442,6 +443,69 @@ class TestProcesses(unittest.TestCase):
             cfg_file.chmod(0o600)  # and saving the config keeps the permissions it had
             write_config_file(cfg_file, {})
             self.assertEqual(mode(cfg_file), 0o600)
+
+
+class TestAgentBackends(unittest.TestCase):
+    """What differs between the agent CLIs: the command, the output and what it means."""
+
+    def test_claude_command(self) -> None:
+        from parlens.backends import AgentRequest, ClaudeBackend
+
+        claude = ClaudeBackend("claude")
+        call = claude.command(AgentRequest("--help me", mode="plan", session="s1"))
+        cmd = call.cmd
+        self.assertEqual((call.stdin, cmd[cmd.index("--resume") + 1]), ("--help me", "s1"))
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "plan")  # also when resuming
+        self.assertIn("--strict-mcp-config", cmd)
+        self.assertNotIn("--help me", cmd)
+        self.assertEqual(call.env["PARLENS_NESTED"], "1")
+        cmd = claude.command(AgentRequest("x", mode="accept-edits", model="opus", effort="high")).cmd
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "acceptEdits")
+        self.assertEqual((cmd[cmd.index("--model") + 1], cmd[cmd.index("--effort") + 1]), ("opus", "high"))
+        cmd = claude.command(AgentRequest("x", mode="something-new")).cmd
+        self.assertEqual(cmd[cmd.index("--permission-mode") + 1], "plan")  # never more than asked for
+
+    def _claude(self, events: list[dict], rc: int = 0, **req):
+        from parlens.backends import AgentRequest, ClaudeBackend
+
+        claude = ClaudeBackend("claude")
+        stream = claude.new_stream()
+        for ev in events:
+            stream.feed(json.dumps(ev))
+        return claude.outcome(stream, rc, "", AgentRequest("x", **req))
+
+    def test_claude_outcome(self) -> None:
+        events = claude_events("hello", session="s9", model="claude-sonnet-5-5")
+        events[-1]["usage"] = {"input_tokens": 10, "cache_creation_input_tokens": 5, "output_tokens": 3, "cache_read_input_tokens": 900}
+        end = self._claude(events, model="sonnet")
+        self.assertEqual((end.status, end.text, end.session, end.model), ("SUCCESS", "hello", "s9", "claude-sonnet-5-5"))
+        self.assertEqual((end.tokens, end.cache_tokens, end.note), (18, 900, ""))
+        self.assertIn("ran claude-sonnet-5-5", self._claude(events, model="haiku").note)
+        # A failure is explained by the result event, whatever the exit code.
+        end = self._claude(claude_events("You've hit your usage limit", is_error=True), rc=1)
+        self.assertNotEqual(end.status, "SUCCESS")
+        self.assertIn("usage limit", end.text)
+        self.assertEqual(self._claude(claude_events("", subtype="error_max_turns", is_error=True)).status, "error_max_turns")
+        self.assertIsNone(self._claude(claude_events("x")[:1], rc=1))  # no result at all
+
+    def test_events_say_which_agent_ran(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            cfg = BridgeConfig(agy_path=sys.executable, allowed_roots=[root], log_dir=root / "logs")
+            store = ViewerStore(cfg.log_dir)
+            runner = AgyRunner(cfg, on_event=store.append_event)
+            reply = json.dumps({"status": "SUCCESS", "response": "ok", "conversation_id": "c1", "usage": {}})
+            with mock.patch.object(runner, "_exec_stream", return_value=(0, reply, "")):
+                runner.ask_sync("hi", str(root), mode="plan")
+            runner.cleanup_all()
+            self.assertEqual([e["agent"] for e in store.read_all_events()], ["agy", "agy"])
+            store.append_event({"event": "request", "conversation_id": "old", "text": "before agents were recorded"})
+            store.append_event({"event": "response", "agent": "claude", "conversation_id": "c2", "text": "hi"})
+            agents = {c["conversation_id"]: c["agent"] for c in store.list_conversations()}
+            self.assertEqual(agents, {"c1": "agy", "old": "agy", "c2": "claude"})
+            md = store.chat_md.read_text(encoding="utf-8")
+            self.assertIn("-> Antigravity", md)
+            self.assertIn("Claude ->", md)
 
 
 class TestNestedAgents(unittest.TestCase):

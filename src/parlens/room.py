@@ -7,7 +7,6 @@ import json
 import logging
 import os
 import re
-import shutil
 import threading
 import time
 import uuid
@@ -15,10 +14,19 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
+from .backends import (
+    AGENT_NAMES,
+    ClaudeStream,
+    claude_command,
+    claude_model_mismatch,
+    claude_session_missing,
+    claude_turn_env,
+    discover_claude_path,
+    main_model_from_usage,
+)
 from .caller import UNKNOWN_NAME, describe_client
-from .config import IS_WINDOWS, BridgeConfig
+from .config import BridgeConfig
 from .live import _replace_with_retry
-from .processes import agent_env
 from .runner import (
     ALLOWED_MODES,
     EFFORT_LEVELS,
@@ -26,7 +34,6 @@ from .runner import (
     MODEL_RE,
     AgyRunner,
     BridgeError,
-    WatchdogError,
     exec_stream,
     truncate,
 )
@@ -44,13 +51,9 @@ MAX_MESSAGE_BYTES = 120_000  # one posted message
 CONTEXT_BYTES = 150_000  # all messages in one prompt; agy takes 180,000 bytes in total
 
 
-# Room mode -> `claude --permission-mode`. Without it a Claude turn ignored the room's mode,
-# so a read-only (plan) room could still let Claude edit files.
-CLAUDE_PERMISSION_MODES = {"plan": "plan", "accept-edits": "acceptEdits", "auto": "auto"}
 # Levels `claude --effort` accepts.
 CLAUDE_EFFORT_LEVELS = ("low", "medium", "high", "xhigh", "max")
 ROOM_AGENTS = ("agy", "claude")
-AGENT_NAMES = {"agy": "Antigravity", "claude": "Claude"}
 MODE_ORDER = ("plan", "accept-edits", "auto")
 # Modes that let an agent change files or run commands.
 WRITE_MODES = ("accept-edits", "auto")
@@ -91,83 +94,6 @@ def speaker_label(msg: dict[str, Any]) -> str:
 CONTEXT_NOTE_STATUSES = ("ERROR", "SETTINGS", "WARNING")
 
 
-def claude_turn_env() -> dict[str, str]:
-    """Environment for a `claude -p` room turn.
-
-    CLAUDECODE is set inside Claude Code sessions; if the bridge was started from one,
-    a child `claude` would refuse to run ("cannot be launched inside another session").
-    """
-    env = agent_env()
-    env.pop("CLAUDECODE", None)
-    return env
-
-
-def describe_claude_tool(name: str, args: Any) -> str:
-    """Short live-step text for a Claude tool call: "Read: src/app.py"."""
-    if isinstance(args, dict):
-        for key in ("file_path", "path", "pattern", "command", "url", "query", "description", "prompt"):
-            val = args.get(key)
-            if val:
-                return f"{name}: {truncate(' '.join(str(val).split()), 80)}"
-    return str(name or "tool")
-
-
-class ClaudeStream:
-    """Incremental parser for `claude -p --output-format stream-json --verbose`.
-
-    Events (one JSON object per line, field `type`): system/init (session_id, model),
-    assistant (message.model, message.content[]: thinking / tool_use / text), user
-    (tool results), result (result, is_error, subtype, session_id, modelUsage) and other
-    system notices. Keeps the live step for the viewer and the text written so far, so a
-    turn stopped by the watchdog or the user still leaves its partial reply.
-    """
-
-    def __init__(self) -> None:
-        self.session_id: str | None = None
-        self.model: str | None = None
-        self.texts: list[str] = []
-        self.steps = 0
-        self.current = "starting claude"
-        self.result: dict[str, Any] | None = None
-
-    def feed(self, line: str) -> None:
-        try:
-            ev = json.loads(line)
-        except ValueError:
-            return
-        if not isinstance(ev, dict):
-            return
-        kind = ev.get("type")
-        if kind == "system" and ev.get("subtype") == "init":
-            self.session_id = ev.get("session_id") or self.session_id
-            self.current = "thinking"
-        elif kind == "assistant":
-            msg = ev.get("message") or {}
-            if msg.get("model"):
-                self.model = str(msg["model"])  # the model that actually wrote this
-            for block in msg.get("content") or []:
-                if not isinstance(block, dict):
-                    continue
-                btype = block.get("type")
-                if btype == "thinking":
-                    self.current = "thinking"
-                elif btype == "tool_use":
-                    self.steps += 1
-                    self.current = describe_claude_tool(str(block.get("name") or "tool"), block.get("input"))
-                elif btype == "text" and block.get("text"):
-                    self.texts.append(str(block["text"]))
-                    self.current = "writing the reply"
-        elif kind == "user":
-            self.current = "reading the tool result"
-        elif kind == "result":
-            self.result = ev
-            self.session_id = ev.get("session_id") or self.session_id
-
-    @property
-    def partial_text(self) -> str:
-        return "\n\n".join(t.strip() for t in self.texts if t.strip())
-
-
 # agy's message, on stderr and (JSON-escaped) in its result: conversation "<id>" not found
 _AGY_CONVERSATION_MISSING_RE = re.compile(r'\bconversation\s+(?:\\?"[^"\n]{1,80}\\?"\s+)?not found', re.I)
 
@@ -175,93 +101,6 @@ _AGY_CONVERSATION_MISSING_RE = re.compile(r'\bconversation\s+(?:\\?"[^"\n]{1,80}
 def agy_conversation_missing(error_text: str) -> bool:
     """agy could not find the conversation to resume: `conversation "<id>" not found`."""
     return bool(_AGY_CONVERSATION_MISSING_RE.search(error_text or ""))
-
-
-def claude_session_missing(error_text: str) -> bool:
-    """The resumed session does not exist (any more): only then start a fresh one."""
-    return "no conversation found" in (error_text or "").lower()
-
-
-def main_model_from_usage(usage: Any) -> str | None:
-    """The model that ran the turn, from `claude -p` JSON `modelUsage`.
-
-    Several models can appear (Claude Code makes small helper calls with a cheaper
-    model). The main model is the one that read the whole system prompt and room
-    context, so it has by far the most input tokens (including cache reads/writes);
-    output tokens are no guide, a helper call can write more than a short reply.
-    """
-    if not isinstance(usage, dict):
-        return None
-
-    def total_in(v: Any) -> int:
-        if not isinstance(v, dict):
-            return 0
-        return sum(int(v.get(k) or 0) for k in ("inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"))
-
-    entries = [(k, v) for k, v in usage.items() if k]
-    if not entries:
-        return None
-    key, val = max(entries, key=lambda kv: total_in(kv[1]))
-    return str((val or {}).get("canonicalModel") or key) if isinstance(val, dict) else str(key)
-
-
-def claude_model_mismatch(requested: str | None, used: str | None) -> str | None:
-    """A note when the CLI ran another model than the room asked for.
-
-    The CLI does not fail on an alias it can't resolve: it falls back to its default
-    model without a word (seen with "haiku" in claude 2.1.350).
-    """
-    if not requested or not used:
-        return None
-    req = requested.strip().lower()
-    req_base = re.sub(r"\[.*\]$", "", req)  # claude-x[1m] -> claude-x
-    got = used.strip().lower()
-    if req_base.startswith("claude-"):
-        if got == req_base or got.startswith(req_base):
-            return None
-    elif req_base in got:
-        return None
-    return (
-        f"Claude was asked to use '{requested}' but the Claude CLI ran {used}. "
-        "The CLI may not know that name; pick a full model id (e.g. claude-haiku-5-5) or another model."
-    )
-
-
-def discover_claude_path(configured: str | None = None) -> str | None:
-    """Locate Claude Code CLI (`claude`) if installed."""
-    if configured:
-        p = Path(configured).expanduser()
-        if p.is_file():
-            return str(p)
-        found = shutil.which(configured)
-        if found:
-            return found
-
-    found = shutil.which("claude")
-    if found:
-        return found
-
-    candidates: list[Path] = []
-    if IS_WINDOWS:
-        appdata = Path(os.environ.get("APPDATA", str(Path.home() / "AppData" / "Roaming")))
-        localapp = Path(os.environ.get("LOCALAPPDATA", str(Path.home() / "AppData" / "Local")))
-        candidates.extend([
-            appdata / "npm" / "claude.cmd",
-            localapp / "Programs" / "claude" / "claude.exe",
-            Path.home() / ".claude" / "local" / "claude.exe",
-            Path.home() / ".local" / "bin" / "claude.exe",
-        ])
-    else:
-        candidates.extend([
-            Path.home() / ".local" / "bin" / "claude",
-            Path.home() / ".claude" / "local" / "claude",
-            Path("/usr/local/bin/claude"),
-            Path("/opt/homebrew/bin/claude"),
-        ])
-    for cand in candidates:
-        if cand.is_file():
-            return str(cand)
-    return None
 
 
 def _now_iso() -> str:
@@ -1093,19 +932,10 @@ class RoomManager:
             prompt, included_seq = self._build_room_context(
                 room_id, for_agent="Claude", own_sender="claude", since_seq=since_seq
             )
-            # The prompt goes through stdin: the room context can exceed the Windows
-            # command-line limit (~32 KB; 8 KB through a .cmd shim, which also expands % & | ^).
-            cmd = [self.claude_path, "-p", "--output-format", "stream-json", "--verbose"]
-            cmd += ["--permission-mode", CLAUDE_PERMISSION_MODES.get(str(claude.get("mode") or "plan"), "plan")]
-            if claude.get("model"):
-                cmd += ["--model", str(claude["model"])]
-            if claude.get("effort"):
-                cmd += ["--effort", str(claude["effort"])]
-            if session:
-                cmd += ["--resume", str(session)]
-            if getattr(self.config, "room_claude_strict_mcp", False):
-                # Skip loading the user's MCP servers for room turns (faster, fewer tokens).
-                cmd += ["--strict-mcp-config"]
+            cmd = claude_command(
+                self.claude_path, str(claude.get("mode") or "plan"), claude.get("model"), claude.get("effort"),
+                session, strict_mcp=getattr(self.config, "room_claude_strict_mcp", False),
+            )
             st = ClaudeStream()
             streams.append(st)
             now = time.time()
