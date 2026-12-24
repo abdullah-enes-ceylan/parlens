@@ -12,12 +12,17 @@ from .config import env, find_config_file
 ICON = Path(__file__).resolve().parent / "icons" / "parlens.svg"
 
 
+def user_folder(variable: str, default: str) -> Path:
+    """One of the user's XDG folders; `default` is inside the home folder."""
+    folder = os.environ.get(variable) or ""
+    # A terminal inside a snap (VS Code) has its own folders there, where the desktop doesn't look.
+    if not os.path.isabs(folder) or "/snap/" in folder:
+        return Path.home() / default
+    return Path(folder)
+
+
 def _entry_path() -> Path:
-    data = os.environ.get("XDG_DATA_HOME") or ""
-    # A terminal inside a snap (VS Code) has its own data folder there, where no menu looks.
-    if not os.path.isabs(data) or "/snap/" in data:
-        data = str(Path.home() / ".local" / "share")
-    return Path(data) / "applications" / "parlens.desktop"
+    return user_folder("XDG_DATA_HOME", ".local/share") / "applications" / "parlens.desktop"
 
 
 def _value(text: str) -> str:
@@ -30,19 +35,19 @@ def _argument(text: str) -> str:
     return '"' + re.sub(r'(["`$\\])', r"\\\1", text).replace("%", "%%") + '"'
 
 
-def _entry() -> str:
-    # The menu doesn't read .bashrc, where tools like nvm add the folder of `codex` or `claude`,
+def desktop_entry(comment: str, *service_args: str) -> str:
+    # The desktop doesn't read .bashrc, where tools like nvm add the folder of `codex` or `claude`,
     # so the shortcut keeps the PATH of the terminal it was made in.
     command = ["env", f"PATH={os.environ.get('PATH') or os.defpath}"]
     config = find_config_file() if env("CONFIG") else None
     if config:
         command.append(f"PARLENS_CONFIG={config.resolve()}")
-    command += [sys.executable, "-m", "parlens", "service", "start", "--open"]
+    command += [sys.executable, "-m", "parlens", "service", *service_args]
     return "\n".join([
         "[Desktop Entry]",
         "Type=Application",
         "Name=Parlens",
-        "Comment=Start the Parlens service and open the viewer",
+        f"Comment={comment}",
         "Exec=" + _value(" ".join(_argument(a) for a in command)),
         "Icon=" + _value(str(ICON)),
         "Terminal=false",
@@ -63,7 +68,7 @@ def shortcut_command(remove: bool = False) -> int:
         else:
             print(f"There is no Parlens shortcut at {path}")
         return 0
-    text = _entry()
+    text = desktop_entry("Start the Parlens service and open the viewer", "start", "--open", "--notify")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text, encoding="utf-8", newline="\n")
     print("Parlens is now in your application menu: it starts the service and opens the viewer.")

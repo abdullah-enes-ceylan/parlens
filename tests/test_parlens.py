@@ -658,7 +658,7 @@ class TestShortcut(unittest.TestCase):
         self.assertIn(str(self.entry), out)
         self.assertEqual(self._command(), [
             "env", "PATH=/home/u/.nvm/bin:/usr/bin",  # the menu doesn't read .bashrc, where nvm adds codex
-            "/opt/venv/bin/python", "-m", "parlens", "service", "start", "--open"])
+            "/opt/venv/bin/python", "-m", "parlens", "service", "start", "--open", "--notify"])
         entry = self._entry()
         self.assertEqual((entry["Type"], entry["Name"], entry["Terminal"]), ("Application", "Parlens", "false"))
         self.assertTrue(Path(entry["Icon"]).is_file())
@@ -695,6 +695,146 @@ class TestShortcut(unittest.TestCase):
                 self.assertEqual(rc, 1)
                 self.assertIn("only on Linux", out)
                 self.assertFalse(self.entry.exists())
+
+
+class TestAutostart(unittest.TestCase):
+    """`parlens autostart`: the service starts when the user logs in."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.cfg = self.root / "my config.json"
+        self.cfg.write_text("{}", encoding="utf-8")
+
+    def _run(self, *args: str, platform: str) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        from parlens.cli import main
+
+        out = io.StringIO()
+        env = {k: v for k, v in os.environ.items() if not k.endswith("_CONFIG") and k != "XDG_CONFIG_HOME"}
+        env.update({"PATH": "/home/u/.nvm/bin:/usr/bin", "PARLENS_CONFIG": str(self.cfg)})
+        with mock.patch.dict(os.environ, env, clear=True), mock.patch("sys.platform", platform), \
+                mock.patch("parlens.shortcut.Path.home", return_value=self.root), contextlib.redirect_stdout(out):
+            return main(["autostart", *args]), out.getvalue()
+
+    def test_linux(self) -> None:
+        rc, out = self._run(platform="linux")
+        entry = self.root / ".config" / "autostart" / "parlens.desktop"
+        self.assertEqual(rc, 0)
+        self.assertIn(str(self.cfg), out)
+        text = entry.read_text(encoding="utf-8")
+        self.assertIn('"service" "start" "--notify"', text)  # no browser window at every login
+        self.assertIn("PARLENS_CONFIG=", text)
+        self.assertIn("PATH=/home/u/.nvm/bin:/usr/bin", text)
+        self.assertEqual(self._run("--remove", platform="linux")[0], 0)
+        self.assertFalse(entry.exists())
+        self.assertIn("was not on", self._run("--remove", platform="linux")[1])
+
+    def test_macos(self) -> None:
+        import plistlib
+
+        self.assertEqual(self._run(platform="darwin")[0], 0)
+        entry = self.root / "Library" / "LaunchAgents" / "io.parlens.service.plist"
+        data = plistlib.loads(entry.read_bytes())
+        self.assertEqual(data["Label"], "io.parlens.service")
+        self.assertEqual(data["ProgramArguments"], [sys.executable, "-m", "parlens", "service", "run", "--quiet"])
+        self.assertEqual(data["EnvironmentVariables"], {"PATH": "/home/u/.nvm/bin:/usr/bin", "PARLENS_CONFIG": str(self.cfg)})
+        self.assertIs(data["RunAtLoad"], True)
+        self.assertNotIn("KeepAlive", data)  # `parlens service stop` has to be able to stop it
+        if shutil.which("plutil"):
+            subprocess.run(["plutil", "-lint", str(entry)], check=True, capture_output=True)
+        self.assertEqual(self._run("--remove", platform="darwin")[0], 0)
+        self.assertFalse(entry.exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "needs the Windows registry")
+    def test_windows(self) -> None:
+        import winreg
+
+        from parlens import autostart
+
+        key = rf"Software\ParlensTest{os.getpid()}"
+        self.addCleanup(winreg.DeleteKey, winreg.HKEY_CURRENT_USER, key)
+        with mock.patch.object(autostart, "RUN_KEY", key):
+            self.assertEqual(self._run(platform="win32")[0], 0)
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                command = winreg.QueryValueEx(k, "Parlens")[0]
+            self.assertIn("pythonw.exe", command)  # no console window
+            self.assertTrue(command.endswith(f'-m parlens service start --notify --config "{self.cfg}"'), command)
+            self.assertEqual(self._run("--remove", platform="win32")[0], 0)
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
+                self.assertRaises(FileNotFoundError, winreg.QueryValueEx, k, "Parlens")
+            self.assertIn("was not on", self._run("--remove", platform="win32")[1])
+            # Windows ignores a longer command without a word.
+            with mock.patch.object(autostart, "_pythonw", return_value="C:\\" + "x" * 260):
+                rc, out = self._run(platform="win32")
+            self.assertEqual(rc, 1)
+            self.assertIn("260", out)
+
+    def test_the_service_uses_the_config_it_is_given(self) -> None:
+        from parlens.cli import main
+
+        with mock.patch.dict(os.environ), mock.patch("parlens.service.service_command", return_value=0) as command:
+            os.environ.pop("PARLENS_CONFIG", None)
+            self.assertEqual(main(["service", "start", "--config", str(self.cfg)]), 0)
+            self.assertEqual(os.environ["PARLENS_CONFIG"], str(self.cfg))
+        command.assert_called_once()
+
+
+class TestStartNotice(unittest.TestCase):
+    """Started from a menu or at login nobody sees a terminal, so a failure is shown on the desktop."""
+
+    def _main(self, result: object, *args: str) -> tuple[int, list]:
+        import contextlib
+        import io
+
+        from parlens.cli import main
+
+        def command(*_a: object, **_kw: object) -> int:
+            if isinstance(result, Exception):
+                raise result
+            print("Port 8765 is in use")
+            return int(str(result))
+
+        with mock.patch("parlens.service.service_command", side_effect=command), \
+                mock.patch("parlens.notice.show_notice") as notice, \
+                contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+            return main(["service", "start", *args]), notice.call_args_list
+
+    def test_a_failed_start_is_shown(self) -> None:
+        from parlens.config import ConfigError
+
+        rc, calls = self._main(1, "--notify")
+        self.assertEqual(rc, 1)
+        self.assertIn("Port 8765 is in use", calls[0].args[1])
+        rc, calls = self._main(ConfigError("config.json is broken"), "--notify")
+        self.assertEqual(rc, 2)
+        self.assertIn("config.json is broken", calls[0].args[1])
+        rc, calls = self._main(OSError("disk full"), "--notify")
+        self.assertEqual(rc, 1)
+        self.assertIn("disk full", calls[0].args[1])
+
+    def test_nothing_is_shown_otherwise(self) -> None:
+        self.assertEqual(self._main(0, "--notify"), (0, []))
+        self.assertEqual(self._main(1), (1, []))
+
+    def test_linux_takes_the_first_program_that_works(self) -> None:
+        from parlens import notice
+
+        ran: list[list[str]] = []
+
+        def run(cmd: list[str], **_kw: object) -> object:
+            ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, 1 if cmd[0].endswith("notify-send") else 0)
+
+        with mock.patch("sys.platform", "linux"), mock.patch.object(notice.subprocess, "run", side_effect=run), \
+                mock.patch.object(notice.shutil, "which", side_effect=lambda n: None if n == "zenity" else f"/usr/bin/{n}"):
+            notice.show_notice("Parlens", "a < b & c")
+        self.assertEqual([c[0] for c in ran], ["/usr/bin/notify-send", "/usr/bin/kdialog"])
+        self.assertEqual(ran[0][-1], "a &lt; b &amp; c")  # notifications read it as markup
+        self.assertEqual(ran[1][-1], "a < b & c")
 
 
 class TestStoppingCalls(unittest.TestCase):

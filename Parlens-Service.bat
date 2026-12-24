@@ -3,6 +3,7 @@ rem Parlens service: the live viewer and the shared rooms, independent of Claude
 rem Double-click: starts the service in the background and opens the viewer; if it is
 rem already running, offers to open, restart or stop it.
 rem From a console: Parlens-Service.bat start ^| stop ^| restart ^| status
+rem To start it at every login: Parlens-Service.bat autostart (and autostart --remove)
 setlocal
 set "DIR=%~dp0"
 set "PY=%DIR%.venv\Scripts\python.exe"
@@ -18,7 +19,9 @@ if not exist "%PY%" (
 if not defined PARLENS_CONFIG if exist "%DIR%config.json" set "PARLENS_CONFIG=%DIR%config.json"
 
 if "%~1"=="" goto menu
-"%PY%" -m parlens service %*
+set "SUB=service"
+if /i "%~1"=="autostart" set "SUB="
+"%PY%" -m parlens %SUB% %*
 exit /b %errorlevel%
 
 :menu
