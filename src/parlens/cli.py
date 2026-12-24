@@ -360,7 +360,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="parlens",
-        description="Transparent, cross-platform MCP bridge for Google Antigravity CLI (agy) with live web viewer.",
+        description="Lets Claude, Codex and Antigravity hand work to each other, and shows every step in a live viewer.",
     )
     parser.add_argument("--version", action="version", version=f"parlens {__version__}")
     sub = parser.add_subparsers(dest="command")

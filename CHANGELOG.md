@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The PyPI page describes all of Parlens and links to the repository, the issues and this changelog.
+- Source checkout: the old `canli_izle.bat` is gone; `Parlens-Service.bat` does the same and more.
+
 ## 2.7.0
 
 ### New
