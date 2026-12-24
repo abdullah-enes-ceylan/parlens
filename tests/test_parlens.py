@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import re
 import shutil
 import subprocess
@@ -25,7 +26,7 @@ if not os.environ.get("PARLENS_TEST_INSTALLED") and str(_SRC) not in sys.path:
 
 from parlens.config import BridgeConfig, load_config  # noqa: E402
 from parlens.npm_tools import extract_local_urls  # noqa: E402
-from parlens.room import RoomManager, resolve_targets  # noqa: E402
+from parlens.room import RoomManager, SharedMessage, first_blocked_seq, resolve_targets  # noqa: E402
 from parlens.backends import describe_step  # noqa: E402
 from parlens.runner import AgyRunner, BridgeError, WatchdogError, is_quota_error  # noqa: E402
 from parlens.viewer import ViewerStore, start_viewer_in_background  # noqa: E402
@@ -2879,8 +2880,8 @@ AGY_MODELS_RAW = (
 )
 
 
-class TestRoomAgentSettings(unittest.TestCase):
-    """Per-agent model / effort / mode in rooms, defaults from config, live changes."""
+class RoomSettingsCase(unittest.TestCase):
+    """A RoomManager with stub agents."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -2899,6 +2900,10 @@ class TestRoomAgentSettings(unittest.TestCase):
         self.rm.cleanup_all()
         self.runner.cleanup_all()
         self.tmp.cleanup()
+
+
+class TestRoomAgentSettings(RoomSettingsCase):
+    """Per-agent model / effort / mode in rooms, defaults from config, live changes."""
 
     def test_model_families_group_levels(self) -> None:
         fams = {f["base"]: f for f in self.rm.agy_model_families()}
@@ -3307,15 +3312,59 @@ class TestRoomAgentSettings(unittest.TestCase):
         self.assertIn(ADDRESSING_RULE, delta)
         self.assertIn("[USER → Claude]: next", delta)
 
+    def test_settings_http_api(self) -> None:
+        store = ViewerStore(self.cfg.log_dir)
+        srv = start_viewer_in_background(store, host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rm)
+        assert srv is not None
+        base = f"http://127.0.0.1:{srv.server_address[1]}"
+        try:
+            with urllib.request.urlopen(base + "/api/room-options", timeout=5) as r:
+                opts = json.loads(r.read())
+            self.assertEqual(opts["modes"], ["plan", "accept-edits", "auto"])
+            self.assertIn("gemini-helium", [f["base"] for f in opts["agy"]["families"]])
+            self.assertTrue(opts["claude"]["available"])
+            self.assertIn("sonnet", opts["claude"]["models"])
+
+            rid = self.rm.create_room("r", str(self.root))["room_id"]
+
+            def post(body):
+                req = urllib.request.Request(base + f"/api/rooms/{rid}/settings", data=json.dumps(body).encode(),
+                                             method="POST", headers={"Content-Type": "application/json"})
+                try:
+                    with urllib.request.urlopen(req, timeout=5) as r:
+                        return r.status, json.loads(r.read())
+                except urllib.error.HTTPError as e:
+                    return e.code, json.loads(e.read())
+
+            status, res = post({"agent": "claude", "model": "fable", "effort": "max"})
+            self.assertEqual(status, 200)
+            self.assertEqual(res["settings"]["model"], "fable")
+            status, res = post({"agent": "agy", "mode": "nope"})
+            self.assertEqual(status, 400)
+            self.assertIn("Invalid mode", res["error"])
+            with urllib.request.urlopen(base + f"/api/rooms/{rid}/messages", timeout=5) as r:
+                room = json.loads(r.read())["room"]
+            self.assertEqual(room["agents"]["claude"]["effort"], "max")
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def _free_port() -> int:
+    import socket
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return sock.getsockname()[1]
+
+
+
+class TestRoomTurnOrder(RoomSettingsCase):
+    """Who starts when: messages to busy agents, @all to agents that write, Stop."""
+
     def _record_starts(self) -> list[str]:
-        """Patch turn submission: note the turn like the real one does, but don't run it."""
+        """Patch turn submission: note which turns start, but don't run them."""
         started: list[str] = []
-
-        def fake_submit(room_id, agent):
-            self.rm._note_running(room_id, agent)
-            started.append(agent)
-
-        patcher = mock.patch.object(self.rm, "_submit_turn", side_effect=fake_submit)
+        patcher = mock.patch.object(self.rm, "_submit_turn", side_effect=lambda r, a: started.append(a))
         patcher.start()
         self.addCleanup(patcher.stop)
         return started
@@ -3369,19 +3418,176 @@ class TestRoomAgentSettings(unittest.TestCase):
         self.rm.post_user_message(rid, "@all go")
         self.assertEqual(started, ["claude"])
 
-        # The preferred agent is busy and the other is free: the free one starts now.
+        # The order never changes, not even when the first agent is busy and the other is free:
+        # @all messages that disagree on the order can end up waiting for each other.
         self.cfg.room_all_first = "agy"
         rid2 = self._writers_room()
-        self.rm._busy[rid2] = {"agy": True, "claude": False}
+        started.clear()
+        self.rm.post_user_message(rid2, "something else", target="agy")
         self.rm.post_user_message(rid2, "@all go")
-        self.assertEqual(started, ["claude", "claude"])
-        # Antigravity's unrelated turn ends: it still waits for Claude on that message...
+        self.assertEqual(started, ["agy"])
+        self.rm._finish_turn(rid2, "agy")  # the unrelated turn
+        self.assertEqual(started, ["agy", "agy"])
         self.rm._finish_turn(rid2, "agy")
-        self.assertEqual(started, ["claude", "claude"])
-        self.assertFalse(self.rm.get_room(rid2)["busy"]["agy"])
-        # ...and starts once Claude is done.
-        self.rm._finish_turn(rid2, "claude")
-        self.assertEqual(started, ["claude", "claude", "agy"])
+        self.assertEqual(started, ["agy", "agy", "claude"])
+
+    def test_two_alls_never_wait_for_each_other(self) -> None:
+        rid = self._writers_room()
+        started = self._record_starts()
+        self.rm.post_user_message(rid, "task A", target="agy")
+        self.rm.post_user_message(rid, "task B", target="claude")
+        self.rm.post_user_message(rid, "@all first")
+        self.rm._finish_turn(rid, "claude")
+        self.rm.post_user_message(rid, "@all second")
+        self.rm._finish_turn(rid, "agy")
+        self.assertEqual(started, ["agy", "claude", "agy"])  # one turn for both @all messages
+        self.rm._finish_turn(rid, "agy")
+        self.assertEqual(started, ["agy", "claude", "agy", "claude"])
+        self.rm._finish_turn(rid, "claude")
+        room = self.rm.get_room(rid)
+        self.assertEqual(room["busy"], {"agy": False, "claude": False})
+        self.assertEqual(room["queued"], {"agy": [], "claude": []})
+
+    def test_random_messages_never_leave_a_room_stuck(self) -> None:
+        for seed in range(10):
+            rnd = random.Random(seed)
+            rid = self._writers_room()
+            with mock.patch.object(self.rm, "_submit_turn"):
+                for _ in range(20):
+                    busy = [a for a, b in self.rm.get_room(rid)["busy"].items() if b]
+                    step = rnd.random()
+                    if step < 0.35:
+                        self.rm.post_user_message(rid, "@all go")
+                    elif step < 0.55:
+                        self.rm.post_user_message(rid, "x", target=rnd.choice(["agy", "claude"]))
+                    elif step < 0.65:
+                        self.rm.update_agent_settings(
+                            rid, rnd.choice(["agy", "claude"]), mode=rnd.choice(["plan", "accept-edits"])
+                        )
+                    elif busy:
+                        self.rm._finish_turn(rid, rnd.choice(busy))
+                for _ in range(50):
+                    busy = [a for a, b in self.rm.get_room(rid)["busy"].items() if b]
+                    if not busy:
+                        break
+                    self.rm._finish_turn(rid, rnd.choice(busy))
+                room = self.rm.get_room(rid)
+                self.assertEqual((seed, room["busy"]), (seed, {"agy": False, "claude": False}))
+                self.assertEqual((seed, room["queued"]), (seed, {"agy": [], "claude": []}))
+
+    def _run_claude_turn(self, rid: str) -> str:
+        """Run Claude's turn for real, without a CLI; returns the prompt it was given."""
+        prompts: list[str] = []
+
+        def fake_exec(cmd, cwd, **kw):
+            prompts.append(kw["stdin_text"])
+            for obj in (
+                {"type": "system", "subtype": "init", "session_id": "s-1", "model": "claude-sonnet"},
+                {"type": "result", "subtype": "success", "is_error": False, "result": "done", "session_id": "s-1"},
+            ):
+                kw["on_line"](json.dumps(obj))
+            return 0, "", ""
+
+        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec):
+            self.rm._run_claude_cli_turn(rid)
+        return prompts[0] if prompts else ""
+
+    def test_a_turn_does_not_read_an_all_it_has_to_wait_for(self) -> None:
+        rid = self._writers_room()
+        started = self._record_starts()
+        self.rm.post_user_message(rid, "review the parser", target="claude")
+        self.rm.post_user_message(rid, "@all fix the login bug")  # before Claude's turn has read the room
+        prompt = self._run_claude_turn(rid)
+        self.assertIn("review the parser", prompt)
+        self.assertNotIn("[USER → all]", prompt)  # only the status line says what Antigravity does
+        self.assertEqual(started, ["claude", "agy"])  # it still waits for Antigravity
+        self.rm._append_message(rid, {"sender": "antigravity", "text": "fixed in auth.py"})
+        self.rm._finish_turn(rid, "agy")
+        self.assertEqual(started, ["claude", "agy", "claude"])
+        prompt = self._run_claude_turn(rid)
+        self.assertIn("fix the login bug", prompt)
+        self.assertIn("fixed in auth.py", prompt)
+
+    def test_an_agent_switched_to_write_mode_waits_like_any_writer(self) -> None:
+        # Claude only reads when the @all arrives, but may write by the time it gets to it.
+        rid = self._writers_room()
+        started = self._record_starts()
+        self.rm.update_agent_settings(rid, "claude", mode="plan")
+        self.rm.post_user_message(rid, "read something", target="claude")
+        self.rm.post_user_message(rid, "@all go")
+        self.assertEqual(started, ["claude", "agy"])
+        self.rm.update_agent_settings(rid, "claude", mode="auto")
+        self.rm._finish_turn(rid, "claude")
+        self.assertEqual(started, ["claude", "agy"])
+        self.rm._finish_turn(rid, "agy")
+        self.assertEqual(started, ["claude", "agy", "claude"])
+
+        # The same for the agent that would go first, when the other one is already writing.
+        rid = self._writers_room()
+        started.clear()
+        self.rm.update_agent_settings(rid, "agy", mode="plan")
+        self.rm.post_user_message(rid, "read something", target="agy")
+        self.rm.post_user_message(rid, "@all go")
+        self.assertEqual(started, ["agy", "claude"])
+        self.rm.update_agent_settings(rid, "agy", mode="auto")
+        self.rm._finish_turn(rid, "agy")
+        self.assertEqual(started, ["agy", "claude"])
+        self.rm._finish_turn(rid, "claude")
+        self.assertEqual(started, ["agy", "claude", "agy"])
+
+    def test_a_waiting_agent_switched_to_read_only_starts_at_once(self) -> None:
+        rid = self._writers_room()
+        started = self._record_starts()
+        self.rm.post_user_message(rid, "@all go")
+        self.assertEqual(started, ["agy"])
+        self.rm.update_agent_settings(rid, "claude", mode="plan")
+        self.assertEqual(started, ["agy", "claude"])
+
+    def test_stop_at_the_very_end_of_a_turn_spares_the_next_message(self) -> None:
+        real_finish = self.rm._finish_turn
+        for agent in ("agy", "claude"):
+            with self.subTest(agent=agent):
+                rid = self.rm.create_room("r", str(self.root))["room_id"]
+                stops = [True]
+
+                def finish(room_id, *args, **kw):
+                    if stops:
+                        stops.pop()
+                        self.rm.cancel_room(room_id)
+                    real_finish(room_id, *args, **kw)
+
+                ran: list[str] = []
+
+                def fake_job(**kw):
+                    ran.append("agy")
+                    raise BridgeError("no agent in this test")
+
+                def fake_exec(*a, **kw):
+                    ran.append("claude")
+                    raise BridgeError("no agent in this test")
+
+                with mock.patch.object(self.rm, "_finish_turn", side_effect=finish), \
+                        mock.patch.object(self.runner, "start_job", side_effect=fake_job), \
+                        mock.patch("parlens.room.exec_stream", side_effect=fake_exec):
+                    for text in ("first", "second"):
+                        self.rm.post_user_message(rid, text, target=agent)
+                        deadline = time.monotonic() + 10
+                        while self.rm.get_room(rid)["busy"][agent] and time.monotonic() < deadline:
+                            time.sleep(0.01)
+                self.assertEqual(ran, [agent, agent])
+
+    def test_the_next_agent_is_told_when_the_first_one_failed(self) -> None:
+        rid = self._writers_room()
+        started: list[str] = []
+        with mock.patch.object(self.rm, "_submit_turn", side_effect=lambda r, a: started.append(a)), \
+                mock.patch.object(self.runner, "start_job", side_effect=BridgeError("quota is used up")):
+            self.rm.post_user_message(rid, "@all fix the login bug")
+            self.rm._run_agy_turn(rid)
+            self.assertEqual(started, ["agy", "claude"])
+            prompt = self._run_claude_turn(rid)
+        self.assertIn("Antigravity went first", prompt)
+        self.assertIn("did not finish", prompt)
+        self.assertNotIn("Do not redo that work", prompt)
 
     def test_status_line_says_what_the_other_agent_is_doing(self) -> None:
         rid = self.rm.create_room("r", str(self.root))["room_id"]
@@ -3404,50 +3610,53 @@ class TestRoomAgentSettings(unittest.TestCase):
         self.assertEqual(started, ["agy"])
         self.assertEqual(self.rm.get_room(rid)["busy"], {"agy": False, "claude": False})
 
-    def test_settings_http_api(self) -> None:
-        store = ViewerStore(self.cfg.log_dir)
-        srv = start_viewer_in_background(store, host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rm)
-        assert srv is not None
-        base = f"http://127.0.0.1:{srv.server_address[1]}"
-        try:
-            with urllib.request.urlopen(base + "/api/room-options", timeout=5) as r:
-                opts = json.loads(r.read())
-            self.assertEqual(opts["modes"], ["plan", "accept-edits", "auto"])
-            self.assertIn("gemini-helium", [f["base"] for f in opts["agy"]["families"]])
-            self.assertTrue(opts["claude"]["available"])
-            self.assertIn("sonnet", opts["claude"]["models"])
+    def test_three_agents_never_wait_for_each_other(self) -> None:
+        """The rule itself with three agents, in a small model of a room: random messages, turns
+        and mode changes. Nobody may be left waiting, and one message never has two writers."""
+        agents = ["agy", "claude", "codex"]
+        for seed in range(1500):
+            rnd = random.Random(seed)
+            modes = {a: rnd.choice(["plan", "accept-edits", "auto"]) for a in agents}
+            shared: list[SharedMessage] = []
+            waiting: set[str] = set()
+            running: dict = {}
+            seq = 0
 
-            rid = self.rm.create_room("r", str(self.root))["room_id"]
+            def start() -> None:
+                for a in agents:
+                    if a in waiting and a not in running and \
+                            first_blocked_seq(a, modes[a], shared, modes, running) is None:
+                        waiting.discard(a)
+                        running[a] = {"upto": seq, "settings": {"mode": modes[a]}}
+                for msg in shared:
+                    writers = [a for a in msg.pending if a in running and running[a]["upto"] >= msg.seq
+                               and running[a]["settings"]["mode"] != "plan"]
+                    self.assertLessEqual(len(writers), 1, f"seed {seed}: {writers} write at once")
 
-            def post(body):
-                req = urllib.request.Request(base + f"/api/rooms/{rid}/settings", data=json.dumps(body).encode(),
-                                             method="POST", headers={"Content-Type": "application/json"})
-                try:
-                    with urllib.request.urlopen(req, timeout=5) as r:
-                        return r.status, json.loads(r.read())
-                except urllib.error.HTTPError as e:
-                    return e.code, json.loads(e.read())
+            def finish(a: str) -> None:
+                upto = running.pop(a)["upto"]
+                for msg in shared:
+                    if msg.seq <= upto and a in msg.pending:
+                        msg.pending.remove(a)
+                start()
 
-            status, res = post({"agent": "claude", "model": "fable", "effort": "max"})
-            self.assertEqual(status, 200)
-            self.assertEqual(res["settings"]["model"], "fable")
-            status, res = post({"agent": "agy", "mode": "nope"})
-            self.assertEqual(status, 400)
-            self.assertIn("Invalid mode", res["error"])
-            with urllib.request.urlopen(base + f"/api/rooms/{rid}/messages", timeout=5) as r:
-                room = json.loads(r.read())["room"]
-            self.assertEqual(room["agents"]["claude"]["effort"], "max")
-        finally:
-            srv.shutdown()
-            srv.server_close()
-
-
-def _free_port() -> int:
-    import socket
-    with socket.socket() as sock:
-        sock.bind(("127.0.0.1", 0))
-        return sock.getsockname()[1]
-
+            for _ in range(30):
+                step = rnd.random()
+                if step < 0.3:
+                    seq += 1
+                    shared.append(SharedMessage(seq, list(agents)))
+                    waiting.update(agents)
+                elif step < 0.5:
+                    seq += 1
+                    waiting.add(rnd.choice(agents))
+                elif step < 0.6:
+                    modes[rnd.choice(agents)] = rnd.choice(["plan", "accept-edits"])
+                elif running:
+                    finish(rnd.choice(sorted(running)))
+                start()
+            while running:
+                finish(rnd.choice(sorted(running)))
+            self.assertEqual((seed, waiting), (seed, set()))
 
 class TestService(unittest.TestCase):
     """The Parlens service owns the rooms; bridges keep a fallback viewer and talk to it over HTTP."""

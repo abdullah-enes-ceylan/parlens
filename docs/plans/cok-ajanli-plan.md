@@ -88,32 +88,34 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 | 2 | Kurulu ajanlar kendiliğinden açık mı olsun? | Evet; varsayılan salt okunur, ayardan kapatılabilir |
 | 3 | Aynı klasöre ikinci yazma işi | Reddet, bekletme |
 
-## Adım 6: Codex odalarda (öneri, karar bekliyor)
+## Adım 6: Codex odalarda
 
 `room.py` ve viewer iki ajan varsayıyor. Bulunan yerler:
 
 - `ROOM_AGENTS`, `SENDER_OF`, `resolve_targets` (`@agy`, `@claude`, `@all`) ve `{"agy": ..., "claude": ...}` diye elle yazılmış sözlükler.
-- "Diğer ajan" tek kişi sayılıyor: `_turn_order`, `_finish_turn`, `_coordination_notes`.
+- "Diğer ajan" tek kişi sayılıyordu (sıra ve durum notları); 6-0 ile düzeldi.
 - `_run_claude_cli_turn` Claude'a özel; oturum bilgisi `claude_session_id` / `claude_last_seq` alanlarında.
 - `_agents_from_meta` eski odalarda Codex ayarı bulamaz; ayarları varsayılana döndürmeden eklemeli.
 - Viewer'da ayar çubuğu, `@` düğmeleri, meşgul durumu ve canlı satır iki ajan için yazılmış.
 - Codex bugün MCP istemcisi olarak odaya "konuk" diye yazıyor; odanın kendi Codex'iyle karışmamalı.
 
-Önerilen alt adımlar (her biri ayrı dal):
+Alt adımlar (her biri ayrı dal):
 
 | # | İş | Davranış değişir mi? |
 | --- | --- | --- |
+| 6-0 | Odadaki sıra ve Durdur hatalarını düzelt; sıra mantığını ikiden fazla ajana uygun yaz (`SharedMessage`, `first_blocked_seq`). _Bitti (24 Aralık)_ | Evet |
 | 6a | Odadaki Claude çalıştırmasını ortak yola (`Backend`) taşı | Hayır |
-| 6b | "Diğer ajan" mantığını ikiden fazla ajana genelleştir | Hayır |
-| 6c | Codex'i ekle: `@codex`, ayarlar, eski odalar | Evet |
-| 6d | Viewer: ayar çubuğu, düğme, renk, canlı satır | Evet |
+| 6b | Kalan "iki ajan" varsayımlarını "odanın üyeleri"ne çevir | Hayır |
+| 6c | Codex'i ekle: `@codex`, ayarlar, oda kurarken üye seçimi, sonradan ekleme ve çıkarma | Evet |
+| 6d | Viewer: üye seçimi, ayar çubuğu, düğme, renk, canlı satır | Evet |
 
-Enes'in vereceği kararlar:
+Kararlar (24 Aralık; sıra konusunda Neon high görüş verdi, sohbet `ed42e8c3`):
 
-1. `@all` Codex'i kendiliğinden kapsasın mı, yoksa Codex odaya ayrıca mı eklensin?
-2. Üçü de yazabiliyorsa `@all` sırası ne olsun? (Bugün `room_all_first` önce, diğeri sonra.)
-3. Eski odalara Codex eklensin mi, yoksa yalnızca yeni odalarda mı olsun?
+1. **Üyeler oda kurulurken seçilir:** agy, Claude ve Codex'ten en az ikisi; yalnızca kurulu ve açık olanlar. `@all` odanın üyelerine gider. Odada olmayan birine yazılırsa oda bunu söyler.
+2. **Üyeler sonradan değişebilir.** Ajan yalnızca boştayken ve sırada mesajı yokken çıkarılır; en az iki üye kalır; sohbeti ve ayarları saklanır; değişiklik odaya not düşer. Eski odalar agy + Claude olarak kalır, Codex aynı yolla eklenir.
+3. **`@all` sırası hiç değişmez:** önce `room_all_first`, sonra agy, Claude, Codex. Yazabilenler tek tek çalışır ve her biri önündekilerin hepsini bekler; salt okunur olan hemen başlar. Biri hata verirse sıradaki devam eder ve bunu bilir; Durdur bütün zinciri bitirir. (Sıra, ajan meşgul diye değişirse ajanlar birbirini sonsuza kadar bekleyebiliyor; denendi.)
 
+6c'de bakılacak: üç ajanlı iki oda, `RoomManager`'ın dört iş parçacığını doldurur. Servis yeniden başlarsa bekleyen turlar kaybolur (bugün de öyle).
 
 ## Kapsam dışı
 

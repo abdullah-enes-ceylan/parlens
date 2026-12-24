@@ -11,6 +11,7 @@ import threading
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -123,6 +124,51 @@ def resolve_targets(text: str, explicit_target: str | None = None) -> set[str]:
     return targets
 
 
+@dataclass
+class SharedMessage:
+    """A message to several agents (@all) that not all of them have dealt with yet."""
+
+    seq: int
+    pending: list[str]  # agents that still have to, in the order in which writers take turns
+    done: list[tuple[str, bool]] = field(default_factory=list)  # (agent, whether its turn failed)
+
+
+def first_blocked_seq(
+    agent: str,
+    mode: str | None,
+    shared: list[SharedMessage],
+    modes: dict[str, str | None],
+    running: dict[str, dict[str, Any]],
+    after: int = 0,
+) -> int | None:
+    """The first shared message (past `after`) that `agent` may not start on yet, or None.
+
+    Agents that may change files take a message to several of them one at a time, in the
+    message's order; an agent that only reads never waits and is never waited for. `modes` are
+    the room's settings, `running` the turns under way, which keep the mode they started with.
+
+    The order must be the same for every message: agents that wait only for those ahead of
+    them in one common order can never end up waiting for each other.
+    """
+    if mode not in WRITE_MODES:
+        return None
+    for msg in shared:
+        if msg.seq <= after or agent not in msg.pending:
+            continue
+        place = msg.pending.index(agent)
+        for i, other in enumerate(msg.pending):
+            if other == agent:
+                continue
+            run = running.get(other)
+            if run and run["upto"] >= msg.seq:  # working on it right now
+                blocks = run["settings"].get("mode") in WRITE_MODES
+            else:
+                blocks = i < place and modes.get(other) in WRITE_MODES
+            if blocks:
+                return msg.seq
+    return None
+
+
 class RoomManager:
     """Manages shared 3-way rooms stored as JSONL files under <log_dir>/rooms/."""
 
@@ -142,15 +188,13 @@ class RoomManager:
         # room_id -> agent -> ids of messages that arrived while that agent was busy.
         # They are not lost: the agent's next turn reads every message since its last one.
         self._queued: dict[str, dict[str, list[str]]] = {}
-        # @all to two agents that can both write runs one after the other:
-        # room_id -> agent -> seqs of messages it must wait on until the other agent has done them.
-        self._holds: dict[str, dict[str, set[int]]] = {}
-        # room_id -> agent -> [(seq, agent that went first)]: told in its next context.
-        self._handoffs: dict[str, dict[str, list[tuple[int, str]]]] = {}
-        # room_id -> agent -> the running turn: start time, last seq it covers, what it's on.
+        # room_id -> messages to several agents that some of them still have to deal with
+        self._shared: dict[str, list[SharedMessage]] = {}
+        # room_id -> agent -> the running turn: start time, settings, last seq it covers, what it's on.
         self._running: dict[str, dict[str, dict[str, Any]]] = {}
-        # (room_id, agent) -> cancel signal of its current turn. Made when the turn is handed to
-        # the executor, so Stop also reaches a turn that is waiting or just starting.
+        # (room_id, agent) -> cancel signal of its current turn. Made when the agent is marked
+        # busy, so Stop also reaches a turn that is waiting or just starting, and dropped when it
+        # is marked free, so a late Stop never reaches the next turn.
         self._turn_cancel: dict[tuple[str, str], threading.Event] = {}
         # room_id -> live progress of the running Claude turn (agy's comes from the runner)
         self._claude_live: dict[str, dict[str, Any]] = {}
@@ -395,6 +439,7 @@ class RoomManager:
                 "agent": agent,
                 "text": f"{AGENT_NAMES[agent]} settings: {', '.join(changes)}. Applies from its next turn.",
             })
+            self._start_ready(room_id)  # an agent that now only reads has nobody to wait for
         return {"room_id": room_id, "agent": agent, "settings": new, "changed": bool(changes)}
 
     def create_room(
@@ -484,21 +529,25 @@ class RoomManager:
         return msgs
 
     def _append_message(self, room_id: str, msg: dict[str, Any]) -> dict[str, Any]:
+        with self._lock:
+            rec = self._append_locked(room_id, msg)
+        self._notify()
+        return rec
+
+    def _append_locked(self, room_id: str, msg: dict[str, Any]) -> dict[str, Any]:
         path = self._room_file(room_id)
         rec = dict(msg)
         rec.setdefault("ts", _now_iso())
         rec.setdefault("id", uuid.uuid4().hex[:10])
-        with self._lock:
-            with path.open("a", encoding="utf-8") as f:
-                f.write(json.dumps(rec, ensure_ascii=False) + "\n")
-                f.flush()
-            index = self._load_index()
-            if room_id in index:
-                index[room_id]["updated_at"] = rec["ts"]
-                index[room_id]["message_count"] = int(index[room_id].get("message_count", 0)) + 1
-                self._save_index(index)
-                rec["_seq"] = index[room_id]["message_count"]  # line number in the room file
-        self._notify()
+        with path.open("a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False) + "\n")
+            f.flush()
+        index = self._load_index()
+        if room_id in index:
+            index[room_id]["updated_at"] = rec["ts"]
+            index[room_id]["message_count"] = int(index[room_id].get("message_count", 0)) + 1
+            self._save_index(index)
+            rec["_seq"] = index[room_id]["message_count"]  # line number in the room file
         return rec
 
     def _update_room_meta(self, room_id: str, **updates: Any) -> None:
@@ -515,131 +564,132 @@ class RoomManager:
             q = self._queued.get(room_id, {})
             return {a: [m for m in q.get(a, []) if m] for a in ROOM_AGENTS}
 
-    def _turn_fn(self, agent: str) -> Any:
-        return self._run_agy_turn if agent == "agy" else self._run_claude_cli_turn
-
     def _request_turn(self, room_id: str, agent: str, msg_id: str | None = None) -> bool:
-        """Start a turn for `agent`, or queue it if that agent is already working in this room.
-
-        Returns True if a turn started now. The busy flag is claimed here, before the turn
-        runs, so two quick messages can never both start a turn. Agents don't wait for each
-        other: a busy Claude never holds back Antigravity.
-        """
+        """Start a turn for `agent`, or queue it if that agent is already working in this room
+        or has to wait for another one. Returns True if its turn started now."""
         with self._lock:
-            slot = self._busy.setdefault(room_id, {"agy": False, "claude": False})
-            held = bool(self._holds.get(room_id, {}).get(agent))
-            if slot[agent] or held:
-                self._queued.setdefault(room_id, {}).setdefault(agent, []).append(msg_id or "")
-                start = False
-            else:
-                slot[agent] = True
-                start = True
+            self._queued.setdefault(room_id, {}).setdefault(agent, []).append(msg_id or "")
+        return agent in self._start_ready(room_id)
+
+    def _start_ready(self, room_id: str) -> list[str]:
+        """Start a turn for every agent that has messages waiting, is free and has nobody to
+        wait for (see `first_blocked_seq`)."""
+        with self._lock:
+            ready = self._claim_ready(room_id)
         self._notify()
-        if start:
+        for agent in ready:
             self._submit_turn(room_id, agent)
-        return start
+        return ready
 
-    def _submit_turn(self, room_id: str, agent: str) -> None:
-        self._note_running(room_id, agent)
-        with self._lock:
-            # Kept if Stop has already set it; it is removed when the turn ends.
-            self._turn_cancel.setdefault((room_id, agent), threading.Event())
-        try:
-            self._executor.submit(self._turn_fn(agent), room_id)
-        except RuntimeError:  # executor shut down (bridge exiting)
-            with self._lock:
-                self._turn_cancel.pop((room_id, agent), None)
-            self._set_busy(room_id, agent, False)
+    def _claim_ready(self, room_id: str) -> list[str]:
+        """Mark the agents that can start as busy and return them; the lock must be held.
 
-    def _note_running(self, room_id: str, agent: str) -> None:
-        """Remember what a starting turn covers (every message so far) and what it is about,
-        for the other agent's status line and for releasing a sequential @all."""
+        Claiming happens here, before the turns run, so two quick messages can never both start
+        a turn. The turn keeps the settings the agent has now: whether it had to wait depends
+        on its mode."""
+        queues = self._queued.get(room_id, {})
+        if not any(queues.values()):
+            return []
+        agents = self._agents_from_meta(self._load_index().get(room_id) or {})
+        slot = self._busy.setdefault(room_id, {"agy": False, "claude": False})
+        ready: list[str] = []
+        for agent in ROOM_AGENTS:
+            if not queues.get(agent) or slot.get(agent) or self._blocked_seq(room_id, agent, agents) is not None:
+                continue
+            queues.pop(agent)
+            slot[agent] = True
+            self._turn_cancel[(room_id, agent)] = threading.Event()
+            self._running.setdefault(room_id, {})[agent] = self._describe_turn(room_id, agent, agents[agent])
+            ready.append(agent)
+        return ready
+
+    def _blocked_seq(
+        self, room_id: str, agent: str, agents: dict[str, dict[str, Any]],
+        mode: str | None = None, after: int = 0,
+    ) -> int | None:
+        modes = {a: s.get("mode") for a, s in agents.items()}
+        return first_blocked_seq(
+            agent, mode or modes.get(agent), self._shared.get(room_id, []), modes,
+            self._running.get(room_id, {}), after,
+        )
+
+    def _describe_turn(self, room_id: str, agent: str, settings: dict[str, Any]) -> dict[str, Any]:
+        """What a starting turn covers (every message so far) and what it is about, for the
+        other agents' status line and for whoever waits for it."""
         msgs = self.get_messages(room_id)
-        upto = msgs[-1]["_seq"] if msgs else 0
         on = next(
             (m for m in reversed(msgs)
              if m.get("sender") == "user" and (not isinstance(m.get("targets"), list) or agent in m["targets"])),
             None,
         )
-        with self._lock:
-            self._running.setdefault(room_id, {})[agent] = {
-                "started": time.time(),
-                "upto": upto,
-                "on": truncate(" ".join(str(on.get("text") or "").split()), 140) if on else "",
-            }
+        return {
+            "started": time.time(),
+            "settings": dict(settings),
+            "upto": msgs[-1]["_seq"] if msgs else 0,
+            "on": truncate(" ".join(str(on.get("text") or "").split()), 140) if on else "",
+        }
 
-    def _turn_order(self, room_id: str) -> tuple[str, str]:
-        """Who goes first on a sequential @all: config.room_all_first, unless that agent is
-        busy and the other one is free (then the free one starts right away)."""
-        first = str(getattr(self.config, "room_all_first", "agy") or "agy")
-        if first not in ROOM_AGENTS:
-            first = "agy"
-        second = "claude" if first == "agy" else "agy"
-        with self._lock:
-            busy = self._busy.get(room_id, {})
-            if busy.get(first) and not busy.get(second):
-                first, second = second, first
-        return first, second
+    def _submit_turn(self, room_id: str, agent: str) -> None:
+        run = self._run_agy_turn if agent == "agy" else self._run_claude_cli_turn
+        try:
+            self._executor.submit(run, room_id)
+        except RuntimeError:  # executor shut down (bridge exiting)
+            with self._lock:
+                self._running.get(room_id, {}).pop(agent, None)
+                self._turn_cancel.pop((room_id, agent), None)
+                self._busy.setdefault(room_id, {})[agent] = False
+            self._notify()
 
-    def _has_news_for(self, room_id: str, own_sender: str, since_seq: int) -> bool:
-        """Whether others wrote anything an agent resuming at `since_seq` hasn't seen."""
+    def _begin_turn(self, room_id: str, agent: str) -> tuple[dict[str, Any], int, threading.Event]:
+        """Called by a turn as it starts: its settings, the last message it may read and its
+        cancel signal.
+
+        It reads what arrived since it was claimed too, but stops before a shared message on
+        which it has to wait for another agent: having read it, it would act on it."""
+        with self._lock:
+            agents = self._agents_from_meta(self._load_index().get(room_id) or {})
+            self._busy.setdefault(room_id, {"agy": False, "claude": False})[agent] = True
+            runs = self._running.setdefault(room_id, {})
+            if agent not in runs:  # run directly, not through _claim_ready
+                runs[agent] = self._describe_turn(room_id, agent, agents[agent])
+            run = runs[agent]
+            msgs = self.get_messages(room_id)
+            blocked = self._blocked_seq(room_id, agent, agents, run["settings"].get("mode"), after=run["upto"])
+            run["upto"] = blocked - 1 if blocked is not None else (msgs[-1]["_seq"] if msgs else 0)
+            cancel = self._turn_cancel.setdefault((room_id, agent), threading.Event())
+            result = dict(run["settings"]), int(run["upto"]), cancel
+        self._notify()
+        return result
+
+    def _has_news_for(self, room_id: str, own_sender: str, since_seq: int, upto_seq: int) -> bool:
+        """Whether others wrote anything up to `upto_seq` that an agent resuming at `since_seq`
+        hasn't seen."""
         return any(
             m.get("sender") not in ("system", own_sender) or m.get("status") in CONTEXT_NOTE_STATUSES
             for m in self.get_messages(room_id, since_seq=since_seq)
-            if m.get("sender") != own_sender
+            if m.get("sender") != own_sender and m["_seq"] <= upto_seq
         )
 
-    def _finish_turn(self, room_id: str, agent: str) -> None:
-        """End of a turn: run one more turn if messages queued up meanwhile (all of them go
-        in that turn), otherwise mark the agent free. Also releases the other agent if it was
-        waiting for this one on a sequential @all (whether this turn succeeded or failed)."""
-        other = "claude" if agent == "agy" else "agy"
-        info = None
+    def _finish_turn(self, room_id: str, agent: str, failed: bool = False) -> None:
+        """End of a turn, whether it succeeded or not: mark the agent free, take it off the
+        shared messages the turn covered, and start whoever can go now. That can be the same
+        agent again: messages that queued up meanwhile all go in its next turn."""
         with self._lock:
-            info = self._running.get(room_id, {}).pop(agent, None)
-        if info is None:  # turn run without _submit_turn (direct call): it covered everything
-            msgs = self.get_messages(room_id)
-            upto = msgs[-1]["_seq"] if msgs else 0
-        else:
-            upto = int(info["upto"])
-        start_self = start_other = False
-        with self._lock:
-            slot = self._busy.setdefault(room_id, {"agy": False, "claude": False})
-            queues = self._queued.setdefault(room_id, {})
-            holds = self._holds.setdefault(room_id, {})
-            # Handoff notes this turn has delivered.
-            hand = self._handoffs.get(room_id, {})
-            if hand.get(agent):
-                hand[agent] = [(seq, f) for seq, f in hand[agent] if seq > upto]
-            # The other agent may go now on @all messages this turn has covered.
-            other_holds = holds.get(other)
-            released = bool(other_holds) and any(seq <= upto for seq in other_holds)
-            if other_holds:
-                holds[other] = {seq for seq in other_holds if seq > upto}
-            # This agent: another turn if messages queued up (and it isn't waiting itself).
-            if queues.get(agent) and not holds.get(agent):
-                queues.pop(agent)
-                start_self = True
-            slot[agent] = start_self
-            if released and not slot.get(other) and queues.get(other) and not holds.get(other):
-                queues.pop(other)
-                slot[other] = True
-                start_other = True
-        self._notify()
-        if start_self:
-            self._submit_turn(room_id, agent)
-        if start_other:
-            self._submit_turn(room_id, other)
-
-    def _cancel_signal(self, room_id: str, agent: str) -> threading.Event:
-        with self._lock:
-            return self._turn_cancel.setdefault((room_id, agent), threading.Event())
-
-    def _set_busy(self, room_id: str, agent: str, value: bool) -> None:
-        with self._lock:
-            slot = self._busy.setdefault(room_id, {"agy": False, "claude": False})
-            slot[agent] = value
-        self._notify()
+            run = self._running.get(room_id, {}).pop(agent, None)
+            if run is None:  # not a claimed turn: it covered everything
+                msgs = self.get_messages(room_id)
+                upto = msgs[-1]["_seq"] if msgs else 0
+            else:
+                upto = int(run["upto"])
+            self._turn_cancel.pop((room_id, agent), None)
+            self._busy.setdefault(room_id, {"agy": False, "claude": False})[agent] = False
+            shared = self._shared.get(room_id, [])
+            for msg in shared:
+                if msg.seq <= upto and agent in msg.pending:
+                    msg.pending.remove(agent)
+                    msg.done.append((agent, failed))
+            self._shared[room_id] = [msg for msg in shared if msg.pending]
+        self._start_ready(room_id)
 
     def _build_room_context(
         self,
@@ -648,15 +698,18 @@ class RoomManager:
         own_sender: str,
         since_seq: int = 0,
         limit: int = 14,
+        upto_seq: int | None = None,
     ) -> tuple[str, int]:
         """Build the prompt for an agent turn and return (prompt, last_seq_included).
+
+        Messages after `upto_seq` are left out: the agent's next turn gets them.
 
         When since_seq > 0 the agent is resuming its own session and already remembers
         everything up to its previous turn, so only newer messages from the *other*
         participants are sent (delta mode). This avoids re-sending the whole transcript
         on every turn, which is a significant token cost with long agent sessions.
         """
-        all_msgs = self.get_messages(room_id)
+        all_msgs = [m for m in self.get_messages(room_id) if upto_seq is None or m["_seq"] <= upto_seq]
         last_seq = all_msgs[-1]["_seq"] if all_msgs else 0
         # Plain system notices carry no conversational value; error notices are kept (shortened)
         # so an agent still knows that a previous turn failed.
@@ -709,33 +762,47 @@ class RoomManager:
         self, room_id: str, own_sender: str, all_msgs: list[dict[str, Any]], last_seq: int
     ) -> list[str]:
         """Lines the bridge adds on its own (the user never writes them):
-        - what the other agent is working on right now, so the two don't collide;
-        - on a sequential @all, that the other agent already did the work."""
+        - what the other agents are working on right now, so they don't collide;
+        - on a message agents take in turns, who already worked on it."""
         agent = AGENT_OF_SENDER.get(own_sender)
         if agent is None:
             return []
-        other = "claude" if agent == "agy" else "agy"
         with self._lock:
-            other_busy = bool(self._busy.get(room_id, {}).get(other))
-            run = dict(self._running.get(room_id, {}).get(other) or {})
-            hand = list(self._handoffs.get(room_id, {}).get(agent, []))
+            busy = self._busy.get(room_id, {})
+            runs = {
+                a: dict(run) for a, run in self._running.get(room_id, {}).items() if a != agent and busy.get(a)
+            }
+            before = [
+                (msg.seq, len(msg.done) + len(msg.pending), list(msg.done))
+                for msg in self._shared.get(room_id, [])
+                if msg.done and msg.seq <= last_seq and agent in msg.pending
+            ]
         notes: list[str] = []
-        if other_busy and run:
-            mins = int((time.time() - float(run.get("started") or time.time())) // 60)
+        for other, run in runs.items():
+            mins = int((time.time() - float(run["started"])) // 60)
             about = f' on: "{run["on"]}"' if run.get("on") else ""
             notes.append(
                 f"(Status: {AGENT_NAMES[other]} is working right now ({mins} min so far){about}. "
                 "Avoid changing the same files at the same time.)"
             )
         by_seq = {m["_seq"]: m for m in all_msgs}
-        for seq, first in hand:
-            if seq > last_seq or first == agent:
-                continue
+        for seq, count, done in before:
             msg_text = truncate(" ".join(str((by_seq.get(seq) or {}).get("text") or "").split()), 140)
-            notes.append(
-                f'(The message "{msg_text}" was sent to both of you and {AGENT_NAMES[first]} went first; '
-                "its reply is above. Do not redo that work: check it and add only what is missing or wrong.)"
-            )
+            to = "both of you" if count == 2 else "all of you"
+            worked = [AGENT_NAMES[a] for a, failed in done if not failed]
+            failures = [AGENT_NAMES[a] for a, failed in done if failed]
+            parts = [f'The message "{msg_text}" was sent to {to}.']
+            if worked:
+                parts.append(
+                    f"{' and '.join(worked)} went first; the reply is above. "
+                    "Do not redo that work: check it and add only what is missing or wrong."
+                )
+            if failures:
+                parts.append(
+                    f"{' and '.join(failures)} went first but did not finish (see the error above); "
+                    "some of the work may already be done, so look at the current state before you start."
+                )
+            notes.append(f"({' '.join(parts)})")
         return [""] + notes if notes else []
 
     @staticmethod
@@ -756,27 +823,25 @@ class RoomManager:
         target: str | None = None,
     ) -> dict[str, Any]:
         self._check_message(text)
-        meta = self.get_room(room_id)  # raises for an unknown room
+        self.get_room(room_id)  # raises for an unknown room
         targets = resolve_targets(text, explicit_target=target)
-        rec = self._append_message(room_id, {
-            "sender": "user",
-            "text": text.strip(),
-            "targets": sorted(targets),
-        })
-
-        runnable = [a for a in ROOM_AGENTS if a in targets and (a == "agy" or self.claude_path)]
-        agents = self._agents_from_meta(meta)
-        if len(runnable) == 2 and all(agents[a].get("mode") in WRITE_MODES for a in runnable) and rec.get("_seq"):
-            # Both may change files: the first does the work, the second then reviews it.
-            first, second = self._turn_order(room_id)
-            with self._lock:
-                self._holds.setdefault(room_id, {}).setdefault(second, set()).add(int(rec["_seq"]))
-                self._handoffs.setdefault(room_id, {}).setdefault(second, []).append((int(rec["_seq"]), first))
-            self._request_turn(room_id, first, rec["id"])
-            self._request_turn(room_id, second, rec["id"])
-        else:
+        first = self.config.room_all_first
+        runnable = sorted(
+            (a for a in ROOM_AGENTS if a in targets and (a == "agy" or self.claude_path)),
+            key=lambda a: (a != first, ROOM_AGENTS.index(a)),
+        )
+        with self._lock:
+            # In one go: no turn may read the message before it is known who has to wait on it.
+            rec = self._append_locked(room_id, {
+                "sender": "user",
+                "text": text.strip(),
+                "targets": sorted(targets),
+            })
+            if len(runnable) > 1 and rec.get("_seq"):
+                self._shared.setdefault(room_id, []).append(SharedMessage(int(rec["_seq"]), runnable))
             for a in runnable:
-                self._request_turn(room_id, a, rec["id"])
+                self._queued.setdefault(room_id, {}).setdefault(a, []).append(rec["id"])
+        self._start_ready(room_id)
         if "claude" in targets and not self.claude_path:
             # Claude through Claude Desktop (MCP): it has to be asked there.
             self._append_message(room_id, {
@@ -816,21 +881,19 @@ class RoomManager:
         return rec
 
     def _run_agy_turn(self, room_id: str, meta: dict[str, Any] | None = None) -> None:
-        self._set_busy(room_id, "agy", True)  # already claimed by _request_turn; direct calls too
+        agy, upto, cancel_ev = self._begin_turn(room_id, "agy")
         # Re-read meta: a previous turn may have stored a new conversation_id / last_seq.
         meta = self.get_room(room_id)
-        agy = meta["agents"]["agy"]
         conv_id = meta.get("agy_conversation_id")
         since = int(meta.get("agy_last_seq") or 0) if conv_id else 0
         started = time.monotonic()
-
-        cancel_ev = self._cancel_signal(room_id, "agy")
+        failed = False
 
         def _attempt(conv: str | None, since_seq: int) -> tuple[str, int]:
             if cancel_ev.is_set():
                 raise BridgeError("status=CANCELLED: stopped by the user before it started.")
             prompt, included_seq = self._build_room_context(
-                room_id, for_agent="Antigravity", own_sender="antigravity", since_seq=since_seq
+                room_id, for_agent="Antigravity", own_sender="antigravity", since_seq=since_seq, upto_seq=upto
             )
             job_id = self.runner.start_job(
                 prompt=prompt,
@@ -858,7 +921,7 @@ class RoomManager:
                         ids.remove(job_id)
 
         try:
-            if conv_id and not self._has_news_for(room_id, "antigravity", since):
+            if conv_id and not self._has_news_for(room_id, "antigravity", since, upto):
                 return  # a queued message was already read by the turn that just ended
             try:
                 output, last_seq = _attempt(conv_id, since)
@@ -887,6 +950,7 @@ class RoomManager:
                 "text": clean,
             })
         except Exception as e:
+            failed = True
             elapsed = round(time.monotonic() - started, 1)
             self._append_message(room_id, {
                 "sender": "system",
@@ -895,9 +959,7 @@ class RoomManager:
                 "text": f"Antigravity error: {e}",
             })
         finally:
-            with self._lock:
-                self._turn_cancel.pop((room_id, "agy"), None)
-            self._finish_turn(room_id, "agy")
+            self._finish_turn(room_id, "agy", failed)
 
     def _run_claude_cli_turn(self, room_id: str, meta: dict[str, Any] | None = None) -> None:
         """One Claude turn via `claude -p` with streaming output.
@@ -906,13 +968,12 @@ class RoomManager:
         silence (no event at all) or by the user; either way the text written so far is kept.
         """
         assert self.claude_path is not None
-        self._set_busy(room_id, "claude", True)
+        claude, upto, cancel_ev = self._begin_turn(room_id, "claude")
         meta = self.get_room(room_id)
-        claude = meta["agents"]["claude"]
         session_id = meta.get("claude_session_id")
         since = int(meta.get("claude_last_seq") or 0) if session_id else 0
         started = time.monotonic()
-        cancel_ev = self._cancel_signal(room_id, "claude")
+        failed = False
         streams: list[ClaudeStream] = []
         # Rooms are never held back by it; it keeps an MCP client's agent out of these files.
         write_key = f"room:{room_id}:claude"
@@ -929,7 +990,7 @@ class RoomManager:
             if cancel_ev.is_set():
                 raise BridgeError("status=CANCELLED: stopped by the user before it started.")
             prompt, included_seq = self._build_room_context(
-                room_id, for_agent="Claude", own_sender="claude", since_seq=since_seq
+                room_id, for_agent="Claude", own_sender="claude", since_seq=since_seq, upto_seq=upto
             )
             cmd = claude_command(
                 self.claude_path, str(claude.get("mode") or "plan"), claude.get("model"), claude.get("effort"),
@@ -970,7 +1031,7 @@ class RoomManager:
             return st, included_seq
 
         try:
-            if session_id and not self._has_news_for(room_id, "claude", since):
+            if session_id and not self._has_news_for(room_id, "claude", since, upto):
                 return  # a queued message was already read by the turn that just ended
             self.runner.claim_writes(write_key, Path(meta["folder"]), "claude", str(claude.get("mode") or "plan"))
             try:
@@ -1001,6 +1062,7 @@ class RoomManager:
             if mismatch:
                 self._append_message(room_id, {"sender": "system", "status": "WARNING", "text": mismatch})
         except Exception as e:
+            failed = True
             elapsed = round(time.monotonic() - started, 1)
             st = streams[-1] if streams else None
             partial = st.partial_text if st else ""
@@ -1022,16 +1084,14 @@ class RoomManager:
         finally:
             with self._lock:
                 self._claude_live.pop(room_id, None)
-                self._turn_cancel.pop((room_id, "claude"), None)
             self.runner.release_writes(write_key)
-            self._finish_turn(room_id, "claude")
+            self._finish_turn(room_id, "claude", failed)
 
     def cancel_room(self, room_id: str) -> None:
         """Stop the room's running turns and drop queued ones (Stop means stop)."""
         with self._lock:
             self._queued.pop(room_id, None)
-            self._holds.pop(room_id, None)
-            self._handoffs.pop(room_id, None)
+            self._shared.pop(room_id, None)
             agy_ids = list(self._agy_jobs.pop(room_id, []))
             for agent in ROOM_AGENTS:
                 if self._busy.get(room_id, {}).get(agent):

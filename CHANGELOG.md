@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Rooms: on an `@all` message to agents that can both write, `room_all_first` always goes first, also when it is busy and the other one is free.
+- Rooms: if the agent that went first on such a message failed, the next one is told so instead of being told to only check its work.
+
+### Fixed
+
+- Rooms: two `@all` messages sent while the agents were busy with separate tasks could leave both waiting for each other until Stop was pressed.
+- Rooms: pressing Stop just as a turn ended cancelled the next message to that agent.
+- Rooms: an agent that was just starting could read, and act on, an `@all` message it had to wait for.
+- Rooms: an agent switched from read-only to a write mode while an `@all` message was waiting for it could change files at the same time as the other agent.
+
 ## 2.3.0
 
 ### New
