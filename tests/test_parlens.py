@@ -2313,9 +2313,46 @@ class TestConfigAndValidation(unittest.TestCase):
         # agy itself drops plan mode when it continues a conversation, so the ban is explicit.
         for ask in ({}, {"conversation_id": conv}):
             cmd = self._capture_agy_cmd(self.cfg, "hi", **ask)
-            self.assertEqual(json.loads(cmd[cmd.index("--settings") + 1]), {"permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)"]}})
-        for mode in ("accept-edits", "auto"):
-            self.assertNotIn("--settings", self._capture_agy_cmd(self.cfg, "hi", mode=mode, conversation_id=conv))
+            deny = json.loads(cmd[cmd.index("--settings") + 1])["permissions"]["deny"]
+            self.assertEqual(deny[:3], ["write_file(*)", "command(*)", "mcp(*)"])
+
+    def test_agy_is_kept_to_the_folder_except_in_auto_mode(self) -> None:
+        # agy counts the system's temp folder as part of every workspace, and a user setting can
+        # open everything else.
+        temp = self.root / "systemp"
+        temp.mkdir()
+        rules = {f"{tool}({temp.as_posix()})" for tool in ("read_file", "write_file")}
+
+        def settings(mode: str, folder: Path) -> dict:
+            self.proj = folder
+            with mock.patch("parlens.runner.temp_folders", return_value=[temp]):
+                cmd = self._capture_agy_cmd(self.cfg, "hi", mode=mode)
+            return json.loads(cmd[cmd.index("--settings") + 1]) if "--settings" in cmd else {}
+
+        project, inside = self.proj, temp / "work"
+        inside.mkdir()
+        for mode in ("plan", "accept-edits"):
+            with self.subTest(mode=mode):
+                got = settings(mode, project)
+                self.assertIs(got["allowNonWorkspaceAccess"], False)
+                self.assertLessEqual(rules, set(got["permissions"]["deny"]))
+                self.assertEqual("write_file(*)" in got["permissions"]["deny"], mode == "plan")
+                # A deny rule wins over everything, so it must never cover the folder itself,
+                # nor a part of it.
+                for folder in (inside, temp, self.root):
+                    got = settings(mode, folder)
+                    self.assertIs(got["allowNonWorkspaceAccess"], False)
+                    self.assertFalse(rules & set(got.get("permissions", {}).get("deny", [])), folder)
+        self.assertEqual(settings("auto", project), {})  # may do what the user may do
+
+    def test_the_temp_folders_are_named_as_agy_sees_them(self) -> None:
+        from parlens.runner import temp_folders
+
+        found = temp_folders()
+        self.assertIn(Path(tempfile.gettempdir()).resolve(), found)
+        self.assertEqual(len(found), len(set(found)))
+        if os.name != "nt":
+            self.assertIn(Path("/tmp").resolve(), found)  # also when TMPDIR names another one
 
     def test_an_older_agy_still_works_but_never_drops_plan_mode(self) -> None:
         conv, old = "12345678-1234-1234-1234-123456789abc", "  --print  Run a single prompt"
@@ -2920,6 +2957,7 @@ class TestCaller(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)  # runs last, when no runner writes into it any more
         self.root = Path(self.tmp.name).resolve()
         agy = self.root / "agy.exe"
         agy.write_text("stub", encoding="utf-8")
@@ -2928,9 +2966,6 @@ class TestCaller(unittest.TestCase):
             chat_md=True,
         )
         self.cfg.log_dir.mkdir()
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
 
     def _call(self, tool: str, args: dict, client: tuple | None, mode: str = "legacy") -> str:
         """One tool call over a real (in-memory) MCP connection that introduces itself as `client`."""
@@ -3132,6 +3167,7 @@ class TestFolderPermission(unittest.TestCase):
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)  # runs last, when no runner writes into it any more
         self.root = Path(self.tmp.name).resolve()
         self.ok, self.new = self.root / "ok", self.root / "new"
         for d in (self.ok, self.new / "sub", self.root / "home"):
@@ -3155,9 +3191,6 @@ class TestFolderPermission(unittest.TestCase):
         self.mcp, self.runner, *_ = create_server(self.cfg)
         self.addCleanup(self.runner.cleanup_all)
         self.runner._exec_stream = lambda *a, **k: (0, json.dumps({"status": "SUCCESS", "response": "did it"}), "")
-
-    def tearDown(self) -> None:
-        self.tmp.cleanup()
 
     def _call(self, folder: Path, answer=None, mode: str = "legacy", tool: str = "ask_agy") -> tuple[bool, str]:
         """answer: what the user does in the client's dialog; None = a client without dialogs."""

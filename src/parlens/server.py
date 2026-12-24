@@ -153,7 +153,8 @@ def create_server(
             "Use ask_agy (or ask_agy_start + ask_agy_result for long tasks) to delegate work, "
             "analyze_files / deep_search to offload heavy context, and adversarial_review for "
             "independent second opinions. With other agent CLIs installed (Claude, Codex), ask_agent hands work "
-            "to them too. All operations are restricted to allowed_roots."
+            "to them too. Every task needs a folder inside allowed_roots; how far an agent can reach "
+            "from there depends on the agent and its mode, and in `auto` mode agy and Claude are not limited to it."
         ),
     )
 

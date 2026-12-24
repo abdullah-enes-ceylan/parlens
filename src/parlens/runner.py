@@ -11,6 +11,7 @@ import shlex
 import signal
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 import uuid
@@ -90,9 +91,42 @@ _DENIED_COMMAND_RE = re.compile(r"denied permission to run command:\s*(.+?)\s*(?
 # conversation. These rules are enforced by agy itself and win over the user's own allow rules,
 # with which a shell command or an MCP tool wrote files in plan mode. Being told of the rule,
 # agy also goes on without the command instead of ending its turn there.
-PLAN_MODE_SETTINGS = json.dumps({"permissions": {"deny": ["write_file(*)", "command(*)", "mcp(*)"]}})
+PLAN_MODE_DENY = ("write_file(*)", "command(*)", "mcp(*)")
 # A finished job's result can be fetched for this long, counted from its end.
 JOB_RETENTION_S = 3600
+
+
+def temp_folders() -> list[Path]:
+    """The system's temp folders, which agy counts as part of every workspace."""
+    names = [tempfile.gettempdir(), *(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP"))]
+    if not IS_WINDOWS:
+        names.append("/tmp")
+    found: list[Path] = []
+    for name in filter(None, names):
+        try:
+            path = Path(name).resolve()
+        except (OSError, RuntimeError):
+            continue
+        if path not in found:
+            found.append(path)
+    return found
+
+
+def agy_settings(mode: str, folder: Path | None) -> dict[str, Any]:
+    """Settings for one run of agy; they win over the user's own.
+
+    Except in `auto`, which may do what the user may do, agy is kept to its folder: files
+    elsewhere need a permission that nobody can give in print mode. The temp folders need a rule
+    of their own. A deny rule can have no exceptions, so there is none for a temp folder that
+    contains the folder or lies in it.
+    """
+    if mode == "auto":
+        return {}
+    deny = list(PLAN_MODE_DENY) if mode == "plan" else []
+    for temp in temp_folders() if folder is not None else ():
+        if not (folder.is_relative_to(temp) or temp.is_relative_to(folder)):
+            deny += [f"read_file({temp.as_posix()})", f"write_file({temp.as_posix()})"]
+    return {"allowNonWorkspaceAccess": False, **({"permissions": {"deny": deny}} if deny else {})}
 
 
 def exec_stream(
@@ -383,8 +417,8 @@ class AgyBackend(Backend):
             cmd += ["--conversation", req.session]
         sent = req.prompt if req.raw_command else self.runner._literal_prompt(req.prompt)
         if self.runner._agy_is_current():
-            if req.mode == "plan":
-                cmd += ["--settings", PLAN_MODE_SETTINGS]
+            if settings := agy_settings(req.mode, req.folder):
+                cmd += ["--settings", json.dumps(settings)]
             # Through stdin: a command line is limited to ~32K characters on Windows and
             # visible to every user in the process list on Linux and macOS.
             return AgentCommand(cmd, sent, agent_env())
@@ -1154,7 +1188,7 @@ class AgyRunner:
                     req=AgentRequest(
                         prompt=prompt, mode=eff_mode, model=candidate, effort=effort_flag,
                         session=conversation_id, timeout_s=eff_timeout, raw_command=raw_command,
-                        room=tool_name.startswith("room_"),
+                        room=tool_name.startswith("room_"), folder=cwd,
                     ),
                     cwd=cwd,
                     turn_id=turn_id,

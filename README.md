@@ -119,7 +119,21 @@ After a "no" the same folder isn't asked about again for 10 minutes. The home fo
 
 #### What the folder list protects
 
-The list decides where Parlens starts an agent. How far the agent can look from there depends on the agent itself. When we asked for a file outside the folder in read-only mode, Claude and Codex could not read it, but Antigravity could. So don't count on the list to keep files secret from an agent.
+The list decides where Parlens starts an agent. How far the agent gets from there depends on the agent and its mode. This is what it can reach outside the folder:
+
+| Mode | Claude | Antigravity | Codex |
+|---|---|---|---|
+| `plan` (read-only) | nothing | nothing | **reads any file you can read** |
+| `accept-edits` | nothing | nothing | **reads any file you can read**, writes to the system's temp folder |
+| `auto` | **reads and writes like you** | **reads and writes like you** | as in `accept-edits` |
+
+Tried on Windows with plain requests to read or write a file next to the folder. Exceptions:
+
+- If your own Antigravity settings allow reading everywhere (`read_file(*)`), that still applies.
+- If the folder itself is inside the system's temp folder, Antigravity can reach the rest of that temp folder too.
+- An older Antigravity without the `--settings` option is not limited; `agy update` helps.
+
+So don't count on the list to keep files secret from an agent, and use `auto` only for tasks you would trust with your whole account.
 
 ### 3. Add Parlens to your MCP client
 

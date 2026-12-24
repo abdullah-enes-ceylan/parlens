@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Security
+
+- Antigravity stays in its folder in `plan` and `accept-edits` mode. Before, it could also read files in the system's temp folder, and change them in `accept-edits`; and it could reach everything if your own Antigravity settings had access outside the workspace turned on.
+- README: corrected what each agent can reach outside the allowed folder. Codex can read any file you can read, in every mode, and `auto` lets Claude and Antigravity read and write everywhere.
+
 ### Changed
 
 - The PyPI page describes all of Parlens and links to the repository, the issues and this changelog.

@@ -120,6 +120,7 @@ class AgentRequest:
     timeout_s: int = 0  # 0 = no limit
     raw_command: bool = False  # an own command of the CLI, such as "/compact"
     room: bool = False  # a turn in a room
+    folder: Path | None = None  # where it runs
 
 
 @dataclass(frozen=True)
