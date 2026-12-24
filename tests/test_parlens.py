@@ -1248,13 +1248,14 @@ class TestEmptyReply(unittest.TestCase):
         "Get-ChildItem -Name x\nDo not attempt to circumvent this denial by rephrasing the command."
     )
 
-    def _ask(self, *runs: list[str], mode: str = "plan", current: bool = True, **kw) -> str:
+    def _ask(self, *runs: list[str], mode: str = "plan", current: bool = True, takes_s: float = 0, **kw) -> str:
         """One call; each run of agy prints the next list of lines (the last one repeats)."""
         self.runs: list[tuple[list[str], str | None]] = []
 
         def fake(cmd, cwd, timeout_s, job=None, idle_s=None, on_line=None, stdin_text=None, **_):
             lines = runs[min(len(self.runs), len(runs) - 1)]
             self.runs.append((cmd, stdin_text))
+            time.sleep(takes_s)
             for line in lines:
                 on_line(line)
             return 0, "".join(lines), ""
@@ -1318,7 +1319,8 @@ class TestEmptyReply(unittest.TestCase):
         self.assertEqual(len(self.runs), 1)
         self._no_reply(denied, current=False)  # this agy could write files in a continued conversation
         self.assertEqual(len(self.runs), 1)
-        self._no_reply(denied, timeout_s=self.runner.config.min_timeout_s)  # no time left for it
+        # No time left for it. (The run has to take longer than a tick of Windows' clock, 16 ms.)
+        self._no_reply(denied, timeout_s=self.runner.config.min_timeout_s, takes_s=0.05)
         self.assertEqual(len(self.runs), 1)
         self.assertNotIn("or use `auto`", self._no_reply(denied, mode="auto"))
 
