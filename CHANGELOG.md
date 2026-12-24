@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Rooms run Claude the same way as agy, through the code that also serves MCP clients. Claude's room turns are therefore written to the chat log too, as agy's already were; the live stream still leaves out both.
+- Rooms: when agy is stopped halfway, what it had written so far is kept as its own message, marked "partial", as for Claude.
+- Rooms: a long reply from agy is no longer cut off, and after a switch to a fallback model the message shows the model that really ran.
+- Rooms: shorter error messages, without job ids and raw output.
+
 ## 2.3.2
 
 ### Changed

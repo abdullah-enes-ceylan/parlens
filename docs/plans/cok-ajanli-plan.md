@@ -94,7 +94,7 @@ Bu, bugün de mümkün olan bir döngüyü kapatır: kullanıcı Parlens'i agy'y
 
 - `ROOM_AGENTS`, `SENDER_OF`, `resolve_targets` (`@agy`, `@claude`, `@all`) ve `{"agy": ..., "claude": ...}` diye elle yazılmış sözlükler.
 - "Diğer ajan" tek kişi sayılıyordu (sıra ve durum notları); 6-0 ile düzeldi.
-- `_run_claude_cli_turn` Claude'a özel; oturum bilgisi `claude_session_id` / `claude_last_seq` alanlarında.
+- `_run_claude_cli_turn` Claude'a özeldi; 6a ile kalktı. Oturum alanlarının adları `SESSION_FIELDS`'te, yeni ajan oraya eklenir.
 - `_agents_from_meta` eski odalarda Codex ayarı bulamaz; ayarları varsayılana döndürmeden eklemeli.
 - Viewer'da ayar çubuğu, `@` düğmeleri, meşgul durumu ve canlı satır iki ajan için yazılmış.
 - Codex bugün MCP istemcisi olarak odaya "konuk" diye yazıyor; odanın kendi Codex'iyle karışmamalı.
@@ -104,7 +104,7 @@ Alt adımlar (her biri ayrı dal):
 | # | İş | Davranış değişir mi? |
 | --- | --- | --- |
 | 6-0 | Odadaki sıra ve Durdur hatalarını düzelt; sıra mantığını ikiden fazla ajana uygun yaz (`SharedMessage`, `first_blocked_seq`). _Bitti (24 Aralık)_ | Evet |
-| 6a | Odadaki Claude çalıştırmasını ortak yola (`Backend`) taşı | Hayır |
+| 6a | Odadaki Claude çalıştırmasını ortak yola (`Backend`) taşı: tek `_run_turn`, agy'nin ve Claude'un turu aynı kod. _Bitti (24 Aralık)_ | Çok az |
 | 6b | Kalan "iki ajan" varsayımlarını "odanın üyeleri"ne çevir | Hayır |
 | 6c | Codex'i ekle: `@codex`, ayarlar, oda kurarken üye seçimi, sonradan ekleme ve çıkarma | Evet |
 | 6d | Viewer: üye seçimi, ayar çubuğu, düğme, renk, canlı satır | Evet |

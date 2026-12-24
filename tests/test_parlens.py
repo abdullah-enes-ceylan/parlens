@@ -27,7 +27,7 @@ if not os.environ.get("PARLENS_TEST_INSTALLED") and str(_SRC) not in sys.path:
 from parlens.config import BridgeConfig, load_config  # noqa: E402
 from parlens.npm_tools import extract_local_urls  # noqa: E402
 from parlens.room import RoomManager, SharedMessage, first_blocked_seq, resolve_targets  # noqa: E402
-from parlens.backends import NoReplyError, describe_step  # noqa: E402
+from parlens.backends import AgentCommand, AgentOutcome, ClaudeBackend, NoReplyError, describe_step  # noqa: E402
 from parlens.runner import AgyRunner, BridgeError, WatchdogError, is_quota_error  # noqa: E402
 from parlens.viewer import ViewerStore, start_viewer_in_background  # noqa: E402
 
@@ -187,7 +187,7 @@ def codex_events(text="ok", session="s1", usage=None, error=None, extra=()):
 
 
 def fake_exec_stream(events, seen=None, rc=0, err="", raise_exc=None):
-    """Stand-in for parlens.room.exec_stream: feeds `events` to on_line, records the call."""
+    """Stand-in for parlens.runner.exec_stream: feeds `events` to on_line, records the call."""
     def _run(cmd, cwd, **kw):
         if seen is not None:
             seen["cmd"], seen["kw"] = list(cmd), kw
@@ -1356,8 +1356,9 @@ class TestRoomClaudeTurn(unittest.TestCase):
         fake = self.root / "agy.exe"
         fake.write_text("stub", encoding="utf-8")
         self.cfg = BridgeConfig(agy_path=str(fake), allowed_roots=[self.root], log_dir=self.root / "logs")
-        self.rm = RoomManager(self.cfg, AgyRunner(self.cfg))
-        self.rm.claude_path = str(fake)
+        self.runner = AgyRunner(self.cfg)
+        self.runner.backends["claude"] = ClaudeBackend(str(fake))
+        self.rm = RoomManager(self.cfg, self.runner)
 
     def tearDown(self) -> None:
         self.rm.cleanup_all()
@@ -1368,8 +1369,8 @@ class TestRoomClaudeTurn(unittest.TestCase):
         room = self.rm.create_room("t", str(self.root), mode=mode)
         self.rm._append_message(room["room_id"], {"sender": "user", "text": "secret task text"})
         with mock.patch.dict("os.environ", {"CLAUDECODE": "1"}), \
-                mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(claude_events(), seen)):
-            self.rm._run_claude_cli_turn(room["room_id"], self.rm.get_room(room["room_id"]))
+                mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(claude_events(), seen)):
+            self.rm._run_turn(room["room_id"], "claude")
         seen["last"] = self.rm.get_messages(room["room_id"])[-1]
         return seen
 
@@ -1392,6 +1393,8 @@ class TestRoomClaudeTurn(unittest.TestCase):
         self.assertIn("--strict-mcp-config", seen["cmd"])  # on by default
         self.assertEqual(seen["kw"]["env"]["PARLENS_NESTED"], "1")
         self.cfg.room_claude_strict_mcp = False
+        with mock.patch("parlens.runner.discover_claude_path", return_value="claude"):
+            self.runner.backends["claude"] = AgyRunner(self.cfg).backends["claude"]
         self.assertNotIn("--strict-mcp-config", self._turn("plan")["cmd"])
 
     def test_bridge_started_inside_a_room_turn_has_no_room_tools(self) -> None:
@@ -1468,12 +1471,15 @@ class TestWatchdog(unittest.TestCase):
         with self.assertRaises(WatchdogError):  # a process that never reads must not block the watchdog
             exec_stream(self._py("import time; time.sleep(20)"), self.root, label="agy", stdin_text="x" * 500_000, idle_s=1)
 
-        cancel = threading.Event()
-        threading.Timer(0.5, cancel.set).start()
+        sleeps = AgentCommand(self._py("import time; time.sleep(60)"), None, dict(os.environ))
+        with mock.patch.object(self.runner.agy, "command", return_value=sleeps):
+            job = self.runner.start_job(prompt="q", folder=str(self.root), tool_name="room_agy")
+            self.assertTrue(_wait_for(lambda: self.runner._jobs[job].proc))
+        threading.Timer(0.5, self.runner.cancel_job, [job]).start()
         started = time.monotonic()
         with self.assertRaises(BridgeError) as ctx:
-            exec_stream(self._py("import time; time.sleep(60)"), self.root, label="claude", cancel=cancel, idle_s=30)
-        self.assertIn("status=CANCELLED", str(ctx.exception))
+            self.runner.wait_job(job)
+        self.assertIn("status=CANCELLED", str(ctx.exception.reason))
         self.assertLess(time.monotonic() - started, 10)
 
         with self.assertRaises(WatchdogError) as ctx:
@@ -2813,18 +2819,18 @@ class TestRoomManager(unittest.TestCase):
             starts.append(kw)
             return f"job{len(starts)}"
 
-        def fake_result(job_id, wait_s=40):
+        def fake_result(job_id):
             if job_id == "job1":
                 # What the runner reports for agy's own error (captured from a real run).
                 raise BridgeError(
                     "job_id=job1 | status=ERROR\nagy exited with code 1 (1s)\n--- stderr ---\n"
                     'error: conversation "11111111-1111-1111-1111-111111111111" not found'
                 )
-            return "DONE", f"[conversation_id={new_conv} | status=SUCCESS]\n<<< Antigravity response:\nhello room"
+            return AgentOutcome("SUCCESS", "hello room", session=new_conv)
 
         with mock.patch.object(self.runner, "start_job", side_effect=fake_start), \
-             mock.patch.object(self.runner, "get_job_result", side_effect=fake_result):
-            self.rooms._run_agy_turn(rid, self.rooms.get_room(rid))
+             mock.patch.object(self.runner, "wait_job", side_effect=fake_result):
+            self.rooms._run_turn(rid, "agy")
 
         self.assertEqual(len(starts), 2)
         self.assertEqual(starts[0]["conversation_id"], "11111111-1111-1111-1111-111111111111")
@@ -2834,10 +2840,10 @@ class TestRoomManager(unittest.TestCase):
         meta = self.rooms.get_room(rid)
         self.assertEqual(meta["agy_conversation_id"], new_conv)
         self.assertEqual(self.rooms.get_messages(rid)[-1]["text"], "hello room")
-        self.assertEqual(self.rooms._agy_jobs.get(rid), [])
+        self.assertEqual(self.rooms._jobs, {})
 
     def test_agy_other_quick_failure_keeps_the_conversation(self) -> None:
-        from parlens.room import agy_conversation_missing
+        from parlens.runner import agy_conversation_missing
 
         self.assertTrue(agy_conversation_missing('error: conversation "abc" not found'))
         self.assertFalse(agy_conversation_missing("RESOURCE_EXHAUSTED: quota exceeded"))
@@ -2847,9 +2853,9 @@ class TestRoomManager(unittest.TestCase):
 
         rid = self._seed_resumable_room()
         with mock.patch.object(self.runner, "start_job", return_value="job1") as start, \
-             mock.patch.object(self.runner, "get_job_result",
+             mock.patch.object(self.runner, "wait_job",
                                side_effect=BridgeError("job_id=job1 | status=ERROR\nRESOURCE_EXHAUSTED: quota")):
-            self.rooms._run_agy_turn(rid, self.rooms.get_room(rid))
+            self.rooms._run_turn(rid, "agy")
         self.assertEqual(start.call_count, 1)  # no retry: it would lose agy's memory of the room
         self.assertEqual(self.rooms.get_room(rid)["agy_conversation_id"], "11111111-1111-1111-1111-111111111111")
         self.assertIn("quota", self.rooms.get_messages(rid)[-1]["text"])
@@ -2863,9 +2869,9 @@ class TestRoomManager(unittest.TestCase):
             return "job1"
 
         with mock.patch.object(self.runner, "start_job", side_effect=fake_start), \
-             mock.patch.object(self.runner, "get_job_result",
+             mock.patch.object(self.runner, "wait_job",
                                side_effect=BridgeError("job_id=job1 | status=CANCELLED")):
-            self.rooms._run_agy_turn(rid, self.rooms.get_room(rid))
+            self.rooms._run_turn(rid, "agy")
 
         self.assertEqual(len(starts), 1)
         self.assertEqual(self.rooms.get_messages(rid)[-1]["status"], "ERROR")
@@ -2951,7 +2957,7 @@ class RoomSettingsCase(unittest.TestCase):
         self.cfg = BridgeConfig(agy_path=str(fake), allowed_roots=[self.root], log_dir=self.root / "logs")
         self.runner = AgyRunner(self.cfg)
         self.rm = RoomManager(self.cfg, self.runner)
-        self.rm.claude_path = str(fake)
+        self.runner.backends["claude"] = ClaudeBackend(str(fake))
         patcher = mock.patch.object(self.runner, "list_models", return_value=AGY_MODELS_RAW)
         patcher.start()
         self.addCleanup(patcher.stop)
@@ -3027,21 +3033,20 @@ class TestRoomAgentSettings(RoomSettingsCase):
 
     def test_stop_reaches_a_turn_that_is_just_starting(self) -> None:
         rid = self.rm.create_room("r", str(self.root))["room_id"]
-        self.rm.claude_path = "claude"
         cancelled: list[str] = []
 
         def start_job(**kw):
             self.rm.cancel_room(rid)  # Stop lands after agy started, before the room knew its job id
             return "job1"
 
-        def result(job_id, wait_s=30):
+        def result(job_id):
             if job_id in cancelled:
                 raise BridgeError("status=CANCELLED")
-            return "DONE", "<<< Antigravity response:\nshould not appear"
+            return AgentOutcome("SUCCESS", "should not appear")
 
         with mock.patch.object(self.runner, "start_job", side_effect=start_job), \
                 mock.patch.object(self.runner, "cancel_job", side_effect=lambda j: cancelled.append(j) or True), \
-                mock.patch.object(self.runner, "get_job_result", side_effect=result):
+                mock.patch.object(self.runner, "wait_job", side_effect=result):
             self.rm.post_user_message(rid, "go", target="agy")
             _wait_for(lambda: not self.rm.get_room(rid)["busy"]["agy"])
         self.assertEqual(cancelled, ["job1"])
@@ -3050,21 +3055,20 @@ class TestRoomAgentSettings(RoomSettingsCase):
         # Still waiting for a free worker: neither agent may start at all after Stop.
         waiting: list = []
         with mock.patch.object(self.rm._executor, "submit", side_effect=lambda fn, *a: waiting.append((fn, a))), \
-                mock.patch.object(self.runner, "start_job") as agy, mock.patch("parlens.room.exec_stream") as claude:
+                mock.patch.object(self.runner, "start_job") as start:
             self.rm.post_user_message(rid, "go", target="both")
             self.rm.cancel_room(rid)
             for fn, args in waiting:
                 fn(*args)
-            agy.assert_not_called()
-            claude.assert_not_called()
+            start.assert_not_called()
             self.assertEqual(self.rm.get_room(rid)["busy"], {"agy": False, "claude": False})
             # The next message runs normally.
             waiting.clear()
-            agy.side_effect = BridgeError("reached agy")
+            start.side_effect = BridgeError("reached agy")
             self.rm.post_user_message(rid, "again", target="agy")
             for fn, args in waiting:
                 fn(*args)
-            agy.assert_called_once()
+            start.assert_called_once()
 
     def test_new_room_uses_config_defaults(self) -> None:
         room = self.rm.create_room("r", str(self.root))
@@ -3125,7 +3129,7 @@ class TestRoomAgentSettings(RoomSettingsCase):
             with self.assertRaises(BridgeError) as ctx:
                 self.rm.update_agent_settings(rid, **kwargs)
             self.assertIn(msg, str(ctx.exception), kwargs)
-        self.rm.claude_path = None  # Claude through Claude Desktop (MCP)
+        del self.runner.backends["claude"]  # Claude through Claude Desktop (MCP)
         with self.assertRaises(BridgeError):
             self.rm.update_agent_settings(rid, "claude", model="opus")
 
@@ -3136,9 +3140,8 @@ class TestRoomAgentSettings(RoomSettingsCase):
         self.rm._append_message(rid, {"sender": "user", "text": "go"})
 
         with mock.patch.object(self.runner, "start_job", return_value="job1") as start, \
-                mock.patch.object(self.runner, "get_job_result",
-                                  return_value=("DONE", "<<< Antigravity response:\nfine")):
-            self.rm._run_agy_turn(rid, self.rm.get_room(rid))
+                mock.patch.object(self.runner, "wait_job", return_value=AgentOutcome("SUCCESS", "fine")):
+            self.rm._run_turn(rid, "agy")
         kw = start.call_args.kwargs
         self.assertEqual((kw["model"], kw["mode"], kw["effort"]), ("gemini-4-neon-low", "auto", "low"))
 
@@ -3149,8 +3152,8 @@ class TestRoomAgentSettings(RoomSettingsCase):
             "claude-haiku-5-5": {"inputTokens": 300, "outputTokens": 400},
             "claude-opus-5-5": {"inputTokens": 2, "cacheReadInputTokens": 25000,
                                 "cacheCreationInputTokens": 13000, "outputTokens": 40}})
-        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(events, seen)):
-            self.rm._run_claude_cli_turn(rid, self.rm.get_room(rid))
+        with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(events, seen)):
+            self.rm._run_turn(rid, "claude")
         cmd = seen["cmd"]
         self.assertEqual(cmd[cmd.index("--model") + 1], "opus")
         self.assertEqual(cmd[cmd.index("--effort") + 1], "high")
@@ -3159,7 +3162,7 @@ class TestRoomAgentSettings(RoomSettingsCase):
         self.assertEqual(self.rm.get_messages(rid)[-1]["sender"], "claude")  # no mismatch warning
 
     def test_model_the_cli_did_not_honour_is_reported(self) -> None:
-        from parlens.room import claude_model_mismatch, main_model_from_usage
+        from parlens.backends import claude_model_mismatch, main_model_from_usage
 
         self.assertIsNone(claude_model_mismatch("sonnet", "claude-sonnet-5-5"))
         self.assertIsNone(claude_model_mismatch("claude-haiku-5-5", "claude-haiku-5-5"))
@@ -3173,15 +3176,15 @@ class TestRoomAgentSettings(RoomSettingsCase):
         self.rm._append_message(rid, {"sender": "user", "text": "go"})
 
         events = claude_events(text="I am Sonnet", model="claude-sonnet-5-5")
-        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(events)):
-            self.rm._run_claude_cli_turn(rid, self.rm.get_room(rid))
+        with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(events)):
+            self.rm._run_turn(rid, "claude")
         reply, warn = self.rm.get_messages(rid)[-2:]
         self.assertEqual((reply["sender"], reply["model"]), ("claude", "claude-sonnet-5-5"))
         self.assertEqual((warn["sender"], warn["status"]), ("system", "WARNING"))
         self.assertIn("'haiku'", warn["text"])
 
     def test_claude_stream_parsing(self) -> None:
-        from parlens.room import ClaudeStream
+        from parlens.backends import ClaudeStream
 
         st = ClaudeStream()
         for ev in [
@@ -3207,8 +3210,8 @@ class TestRoomAgentSettings(RoomSettingsCase):
     def test_claude_error_result_is_reported(self) -> None:
         rid = self._claude_room()
         events = claude_events(text="Reached max turns", subtype="error_max_turns", is_error=True)
-        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(events)):
-            self.rm._run_claude_cli_turn(rid)
+        with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(events)):
+            self.rm._run_turn(rid, "claude")
         last = self.rm.get_messages(rid)[-1]
         self.assertEqual((last["sender"], last["status"]), ("system", "ERROR"))
         self.assertIn("error_max_turns", last["text"])
@@ -3219,8 +3222,8 @@ class TestRoomAgentSettings(RoomSettingsCase):
         events = [{"type": "assistant", "message": {"model": "claude-sonnet-5-5",
                                                     "content": [{"type": "text", "text": "First half"}]}}]
         stop = WatchdogError("Watchdog: claude produced no output for 1200s")
-        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(events, raise_exc=stop)):
-            self.rm._run_claude_cli_turn(rid)
+        with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(events, raise_exc=stop)):
+            self.rm._run_turn(rid, "claude")
         reply, note = self.rm.get_messages(rid)[-2:]
         self.assertEqual((reply["sender"], reply["text"], reply["partial"]), ("claude", "First half", True))
         self.assertEqual(note["status"], "ERROR")
@@ -3230,7 +3233,7 @@ class TestRoomAgentSettings(RoomSettingsCase):
 
     def test_claude_session_is_reset_only_when_it_is_missing(self) -> None:
         rid = self._claude_room()
-        self.rm._update_room_meta(rid, claude_session_id="old-session", claude_last_seq=0)
+        self.rm._update_room_meta(rid, claude_session_id="0a12deb8-cf70-48fb-bf55-05698d5bdc8a", claude_last_seq=0)
         seen: dict = {}
         calls = {"n": 0}
 
@@ -3240,38 +3243,68 @@ class TestRoomAgentSettings(RoomSettingsCase):
             if "--resume" in cmd:
                 kw["on_line"](json.dumps({"type": "result", "subtype": "error_during_execution",
                                           "is_error": True, "result": ""}))
-                return 1, "", "No conversation found with session ID: old-session"
-            return fake_exec_stream(claude_events(session="new-session", model="claude-sonnet-5-5"))(cmd, cwd, **kw)
+                return 1, "", "No conversation found with session ID: 0a12deb8-cf70-48fb-bf55-05698d5bdc8a"
+            return fake_exec_stream(claude_events(session="1b23deb8-cf70-48fb-bf55-05698d5bdc8a", model="claude-sonnet-5-5"))(cmd, cwd, **kw)
 
-        with mock.patch("parlens.room.exec_stream", side_effect=run):
-            self.rm._run_claude_cli_turn(rid)
+        with mock.patch("parlens.runner.exec_stream", side_effect=run):
+            self.rm._run_turn(rid, "claude")
         self.assertEqual(calls["n"], 2)
         self.assertNotIn("--resume", seen["calls"][1])
-        self.assertEqual(self.rm.get_room(rid)["claude_session_id"], "new-session")
+        self.assertEqual(self.rm.get_room(rid)["claude_session_id"], "1b23deb8-cf70-48fb-bf55-05698d5bdc8a")
 
         # Any other failure keeps the session (it still remembers the conversation).
         self.rm._append_message(rid, {"sender": "user", "text": "again", "targets": ["claude"]})
         failing = claude_events(text="API overloaded", subtype="error_during_execution", is_error=True)
-        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec_stream(failing)) as ex:
-            self.rm._run_claude_cli_turn(rid)
+        with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(failing)) as ex:
+            self.rm._run_turn(rid, "claude")
         self.assertEqual(ex.call_count, 1)
-        self.assertEqual(self.rm.get_room(rid)["claude_session_id"], "new-session")
+        self.assertEqual(self.rm.get_room(rid)["claude_session_id"], "1b23deb8-cf70-48fb-bf55-05698d5bdc8a")
+
+    def test_agy_keeps_its_partial_reply_like_claude(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        self.rm._append_message(rid, {"sender": "user", "text": "go", "targets": ["agy"]})
+        events = [{"event": "step_update", "step_update": {"step_type": "agent_response", "text_delta": "First half"}}]
+        stop = WatchdogError("Watchdog: agy produced no output for 1200s")
+        with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(events, raise_exc=stop)):
+            self.rm._run_turn(rid, "agy")
+        reply, note = self.rm.get_messages(rid)[-2:]
+        self.assertEqual((reply["sender"], reply["text"], reply["partial"]), ("antigravity", "First half", True))
+        self.assertEqual(note["text"], f"Antigravity error: {stop} (its partial reply is above)")
+
+    def test_a_missing_claude_session_is_seen_in_the_result_too(self) -> None:
+        rid = self._claude_room()
+        old = "0a12deb8-cf70-48fb-bf55-05698d5bdc8a"
+        self.rm._update_room_meta(rid, claude_session_id=old, claude_last_seq=0)
+
+        def run(cmd, cwd, **kw):
+            events = claude_events() if "--resume" not in cmd else [
+                {"type": "result", "subtype": "error_during_execution", "is_error": True,
+                 "errors": [f"No conversation found with session ID: {old}"]}]
+            return fake_exec_stream(events)(cmd, cwd, **kw)
+
+        with mock.patch("parlens.runner.exec_stream", side_effect=run) as ex:
+            self.rm._run_turn(rid, "claude")
+        self.assertEqual(ex.call_count, 2)
+        self.assertEqual(self.rm.get_messages(rid)[-1]["sender"], "claude")
 
     def test_live_step_and_stop_for_a_running_claude_turn(self) -> None:
         rid = self._claude_room()
         seen: dict = {}
+        stopped = threading.Event()
 
         def run(cmd, cwd, **kw):
+            proc = mock.Mock(pid=0)
+            kw["on_start"](proc)
             kw["on_line"](json.dumps({"type": "assistant", "message": {"model": "m", "content": [
                 {"type": "tool_use", "name": "Bash", "input": {"command": "npm test"}}]}}))
             seen["live"] = self.rm.get_room(rid)["live"]["claude"]
             seen["started"] = True
-            if not kw["cancel"].wait(5):
-                return 0, "", ""
-            raise BridgeError("status=CANCELLED: claude was cancelled by user.")
+            stopped.wait(5)  # the runner kills the process
+            return 1, "", ""
 
-        with mock.patch("parlens.room.exec_stream", side_effect=run):
-            t = threading.Thread(target=self.rm._run_claude_cli_turn, args=(rid,))
+        with mock.patch("parlens.runner.exec_stream", side_effect=run), \
+                mock.patch("parlens.runner.kill_process_tree", side_effect=lambda proc: stopped.set()):
+            t = threading.Thread(target=self.rm._run_turn, args=(rid, "claude"))
             t.start()
             self.assertTrue(_wait_for(lambda: seen.get("started")))
             self.rm.cancel_room(rid)
@@ -3290,14 +3323,13 @@ class TestRoomAgentSettings(RoomSettingsCase):
             prompts.append(prompt)
             return f"j{len(prompts)}"
 
-        def get_job_result(job_id, wait_s=30):
+        def wait_job(job_id):
             if job_id == "j1":
                 release.wait(5)
-            return "DONE", ("conversation_id=11111111-2222-3333-4444-555555555555\n"
-                            f"<<< Antigravity response:\nreply {job_id}")
+            return AgentOutcome("SUCCESS", f"reply {job_id}", session="11111111-2222-3333-4444-555555555555")
 
         with mock.patch.object(self.runner, "start_job", side_effect=start_job), \
-                mock.patch.object(self.runner, "get_job_result", side_effect=get_job_result):
+                mock.patch.object(self.runner, "wait_job", side_effect=wait_job):
             self.rm.post_user_message(rid, "first", target="agy")
             self.assertTrue(_wait_for(lambda: len(prompts) == 1))
             second = self.rm.post_user_message(rid, "second", target="agy")
@@ -3344,7 +3376,7 @@ class TestRoomAgentSettings(RoomSettingsCase):
         self.rm._append_message(rid, {"sender": "antigravity", "text": "done"})
         self.rm._update_room_meta(rid, agy_conversation_id="11111111-2222-3333-4444-555555555555", agy_last_seq=2)
         with mock.patch.object(self.runner, "start_job") as start:
-            self.rm._run_agy_turn(rid)
+            self.rm._run_turn(rid, "agy")
         start.assert_not_called()
         self.assertFalse(self.rm.get_room(rid)["busy"]["agy"])
 
@@ -3542,14 +3574,14 @@ class TestRoomTurnOrder(RoomSettingsCase):
         def fake_exec(cmd, cwd, **kw):
             prompts.append(kw["stdin_text"])
             for obj in (
-                {"type": "system", "subtype": "init", "session_id": "s-1", "model": "claude-sonnet"},
-                {"type": "result", "subtype": "success", "is_error": False, "result": "done", "session_id": "s-1"},
+                {"type": "system", "subtype": "init", "session_id": "2c34deb8-cf70-48fb-bf55-05698d5bdc8a", "model": "claude-sonnet"},
+                {"type": "result", "subtype": "success", "is_error": False, "result": "done", "session_id": "2c34deb8-cf70-48fb-bf55-05698d5bdc8a"},
             ):
                 kw["on_line"](json.dumps(obj))
             return 0, "", ""
 
-        with mock.patch("parlens.room.exec_stream", side_effect=fake_exec):
-            self.rm._run_claude_cli_turn(rid)
+        with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec):
+            self.rm._run_turn(rid, "claude")
         return prompts[0] if prompts else ""
 
     def test_a_turn_does_not_read_an_all_it_has_to_wait_for(self) -> None:
@@ -3619,16 +3651,11 @@ class TestRoomTurnOrder(RoomSettingsCase):
                 ran: list[str] = []
 
                 def fake_job(**kw):
-                    ran.append("agy")
-                    raise BridgeError("no agent in this test")
-
-                def fake_exec(*a, **kw):
-                    ran.append("claude")
+                    ran.append(kw["agent"])
                     raise BridgeError("no agent in this test")
 
                 with mock.patch.object(self.rm, "_finish_turn", side_effect=finish), \
-                        mock.patch.object(self.runner, "start_job", side_effect=fake_job), \
-                        mock.patch("parlens.room.exec_stream", side_effect=fake_exec):
+                        mock.patch.object(self.runner, "start_job", side_effect=fake_job):
                     for text in ("first", "second"):
                         self.rm.post_user_message(rid, text, target=agent)
                         deadline = time.monotonic() + 10
@@ -3642,9 +3669,9 @@ class TestRoomTurnOrder(RoomSettingsCase):
         with mock.patch.object(self.rm, "_submit_turn", side_effect=lambda r, a: started.append(a)), \
                 mock.patch.object(self.runner, "start_job", side_effect=BridgeError("quota is used up")):
             self.rm.post_user_message(rid, "@all fix the login bug")
-            self.rm._run_agy_turn(rid)
+            self.rm._run_turn(rid, "agy")
             self.assertEqual(started, ["agy", "claude"])
-            prompt = self._run_claude_turn(rid)
+        prompt = self._run_claude_turn(rid)
         self.assertIn("Antigravity went first", prompt)
         self.assertIn("did not finish", prompt)
         self.assertNotIn("Do not redo that work", prompt)
@@ -3676,12 +3703,12 @@ class TestRoomTurnOrder(RoomSettingsCase):
         info = {"agent": "agy", "mode": "accept-edits", "denied": True, "command": "Add-Content notes.txt", "detail": None}
         self.rm.post_user_message(rid, "@all fix the login bug")
         with mock.patch.object(self.runner, "start_job", return_value="j"), \
-                mock.patch.object(self.runner, "get_job_result", side_effect=NoReplyError("job_id=j | header", info)):
-            self.rm._run_agy_turn(rid)
+                mock.patch.object(self.runner, "wait_job", side_effect=NoReplyError("header", info)):
+            self.rm._run_turn(rid, "agy")
         self.assertEqual(started, ["agy", "claude"])
         note = self.rm.get_messages(rid)[-1]
         self.assertEqual((note["sender"], note["status"], note["no_reply"]), ("system", "ERROR", info))
-        self.assertNotIn("job_id", note["text"])
+        self.assertNotIn("header", note["text"])
         prompt = self._run_claude_turn(rid)
         self.assertIn("without writing a reply", prompt)
         self.assertIn("did not finish", prompt)

@@ -20,14 +20,8 @@ from .backends import (
     CLAUDE_EFFORT_LEVELS,
     CLAUDE_MODEL_RE,
     WRITE_MODES,
-    ClaudeStream,
+    AgentOutcome,
     NoReplyError,
-    claude_command,
-    claude_model_mismatch,
-    claude_session_missing,
-    claude_turn_env,
-    discover_claude_path,
-    main_model_from_usage,
     no_reply_text,
 )
 from .caller import UNKNOWN_NAME, describe_client
@@ -35,12 +29,12 @@ from .config import BridgeConfig
 from .live import _replace_with_retry
 from .runner import (
     ALLOWED_MODES,
+    CANCELLED_TEXT,
     EFFORT_LEVELS,
     EFFORT_SUFFIX_RE,
     MODEL_RE,
     AgyRunner,
     BridgeError,
-    exec_stream,
     truncate,
 )
 
@@ -60,6 +54,11 @@ CONTEXT_BYTES = 150_000  # all messages in one prompt; agy takes 180,000 bytes i
 ROOM_AGENTS = ("agy", "claude")
 MODE_ORDER = ("plan", "accept-edits", "auto")
 SENDER_OF = {"agy": "antigravity", "claude": "claude"}
+# Where a room keeps an agent's conversation, and the last message the agent has read in it.
+SESSION_FIELDS = {
+    "agy": ("agy_conversation_id", "agy_last_seq"),
+    "claude": ("claude_session_id", "claude_last_seq"),
+}
 AGENT_OF_SENDER = {v: k for k, v in SENDER_OF.items()}
 # Told to every agent with the transcript, so it doesn't act on a request meant for the other.
 ADDRESSING_RULE = (
@@ -92,15 +91,6 @@ def speaker_label(msg: dict[str, Any]) -> str:
 
 # Room system notes kept in agent context (others are UI-only).
 CONTEXT_NOTE_STATUSES = ("ERROR", "SETTINGS", "WARNING")
-
-
-# agy's message, on stderr and (JSON-escaped) in its result: conversation "<id>" not found
-_AGY_CONVERSATION_MISSING_RE = re.compile(r'\bconversation\s+(?:\\?"[^"\n]{1,80}\\?"\s+)?not found', re.I)
-
-
-def agy_conversation_missing(error_text: str) -> bool:
-    """agy could not find the conversation to resume: `conversation "<id>" not found`."""
-    return bool(_AGY_CONVERSATION_MISSING_RE.search(error_text or ""))
 
 
 def _now_iso() -> str:
@@ -180,7 +170,6 @@ class RoomManager:
         self.rooms_dir = config.log_dir / "rooms"
         self.rooms_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.rooms_dir / "index.json"
-        self.claude_path = discover_claude_path(getattr(config, "claude_path", None))
         self._lock = threading.Lock()
         self._cond = threading.Condition()
         self._version = 0
@@ -198,10 +187,8 @@ class RoomManager:
         # busy, so Stop also reaches a turn that is waiting or just starting, and dropped when it
         # is marked free, so a late Stop never reaches the next turn.
         self._turn_cancel: dict[tuple[str, str], threading.Event] = {}
-        # room_id -> live progress of the running Claude turn (agy's comes from the runner)
-        self._claude_live: dict[str, dict[str, Any]] = {}
-        # room_id -> list of active agy job_ids
-        self._agy_jobs: dict[str, list[str]] = {}
+        # (room_id, agent) -> the runner's job of its current turn
+        self._jobs: dict[tuple[str, str], str] = {}
 
     def _notify(self) -> None:
         with self._cond:
@@ -237,8 +224,8 @@ class RoomManager:
     def capabilities(self) -> dict[str, Any]:
         return {
             "agy_cli": bool(self.config.agy_path and Path(self.config.agy_path).is_file()),
-            "claude_cli": bool(self.claude_path),
-            "claude_mode": "cli" if self.claude_path else "mcp",
+            "claude_cli": self._can_run("claude"),
+            "claude_mode": "cli" if self._can_run("claude") else "mcp",
             "allowed_roots": [str(r) for r in self.config.refresh_allowed_roots()],
         }
 
@@ -353,7 +340,7 @@ class RoomManager:
             "modes": [m for m in MODE_ORDER if m in ALLOWED_MODES],
             "agy": agy,
             "claude": {
-                "available": bool(self.claude_path),
+                "available": self._can_run("claude"),
                 "models": list(getattr(self.config, "room_claude_models", []) or []),
                 "efforts": list(CLAUDE_EFFORT_LEVELS),
             },
@@ -384,7 +371,7 @@ class RoomManager:
         (a running turn keeps its settings) and posts a note both agents will see."""
         if agent not in ROOM_AGENTS:
             raise BridgeError(f"Invalid agent: {agent!r}. Allowed: {', '.join(ROOM_AGENTS)}")
-        if agent == "claude" and not self.claude_path and (model is not None or effort is not None):
+        if not self._can_run(agent) and (model is not None or effort is not None):
             raise BridgeError("Claude runs through Claude Desktop (MCP) here; Desktop decides its model.")
         if mode is not None and mode not in ALLOWED_MODES:
             raise BridgeError(f"Invalid mode: {mode}. Allowed: {', '.join(MODE_ORDER)}")
@@ -632,9 +619,8 @@ class RoomManager:
         }
 
     def _submit_turn(self, room_id: str, agent: str) -> None:
-        run = self._run_agy_turn if agent == "agy" else self._run_claude_cli_turn
         try:
-            self._executor.submit(run, room_id)
+            self._executor.submit(self._run_turn, room_id, agent)
         except RuntimeError:  # executor shut down (bridge exiting)
             with self._lock:
                 self._running.get(room_id, {}).pop(agent, None)
@@ -829,7 +815,7 @@ class RoomManager:
         targets = resolve_targets(text, explicit_target=target)
         first = self.config.room_all_first
         runnable = sorted(
-            (a for a in ROOM_AGENTS if a in targets and (a == "agy" or self.claude_path)),
+            (a for a in ROOM_AGENTS if a in targets and self._can_run(a)),
             key=lambda a: (a != first, ROOM_AGENTS.index(a)),
         )
         with self._lock:
@@ -844,7 +830,7 @@ class RoomManager:
             for a in runnable:
                 self._queued.setdefault(room_id, {}).setdefault(a, []).append(rec["id"])
         self._start_ready(room_id)
-        if "claude" in targets and not self.claude_path:
+        if "claude" in targets and not self._can_run("claude"):
             # Claude through Claude Desktop (MCP): it has to be asked there.
             self._append_message(room_id, {
                 "sender": "system",
@@ -882,254 +868,125 @@ class RoomManager:
             self._request_turn(room_id, "agy", rec["id"])
         return rec
 
-    def _run_agy_turn(self, room_id: str, meta: dict[str, Any] | None = None) -> None:
-        agy, upto, cancel_ev = self._begin_turn(room_id, "agy")
-        # Re-read meta: a previous turn may have stored a new conversation_id / last_seq.
+    def _can_run(self, agent: str) -> bool:
+        """Whether rooms can run this agent themselves (its CLI is installed)."""
+        return agent in self.runner.backends
+
+    def _run_turn(self, room_id: str, agent: str) -> None:
+        """One turn of an agent, as a job of the runner, like the ones MCP clients start.
+
+        No total time limit: the turn is stopped only after `watchdog_idle_s` of silence or by
+        the user; either way the text written so far is kept."""
+        settings, upto, cancel_ev = self._begin_turn(room_id, agent)
+        # Read after _begin_turn: a previous turn may have stored a new session / last_seq.
         meta = self.get_room(room_id)
-        conv_id = meta.get("agy_conversation_id")
-        since = int(meta.get("agy_last_seq") or 0) if conv_id else 0
+        session_field, seen_field = SESSION_FIELDS[agent]
+        name, sender = AGENT_NAMES[agent], SENDER_OF[agent]
+        session = meta.get(session_field)
+        since = int(meta.get(seen_field) or 0) if session else 0
         started = time.monotonic()
         failed = False
 
-        def _attempt(conv: str | None, since_seq: int) -> tuple[str, int]:
+        def _attempt(session: str | None, since_seq: int) -> tuple[AgentOutcome, int]:
             if cancel_ev.is_set():
-                raise BridgeError("status=CANCELLED: stopped by the user before it started.")
+                raise BridgeError(CANCELLED_TEXT)
             prompt, included_seq = self._build_room_context(
-                room_id, for_agent="Antigravity", own_sender="antigravity", since_seq=since_seq, upto_seq=upto
+                room_id, for_agent=name, own_sender=sender, since_seq=since_seq, upto_seq=upto
             )
             job_id = self.runner.start_job(
                 prompt=prompt,
                 folder=meta["folder"],
-                model=agy.get("model"),
-                mode=agy.get("mode") or "plan",
-                effort=agy.get("effort"),
-                conversation_id=conv,
-                tool_name="room_agy",
+                model=settings.get("model"),
+                mode=settings.get("mode") or "plan",
+                effort=settings.get("effort"),
+                conversation_id=session,
+                tool_name=f"room_{agent}",
+                agent=agent,
             )
             with self._lock:
-                self._agy_jobs.setdefault(room_id, []).append(job_id)
+                self._jobs[(room_id, agent)] = job_id
             if cancel_ev.is_set():  # Stop came while the job was being started
                 self.runner.cancel_job(job_id)
             try:
-                # Wait for completion in 30s slices
-                while True:
-                    state, out = self.runner.get_job_result(job_id, wait_s=30)
-                    if state != "RUNNING":
-                        return out, included_seq
+                return self.runner.wait_job(job_id), included_seq
             finally:
                 with self._lock:
-                    ids = self._agy_jobs.get(room_id, [])
-                    if job_id in ids:
-                        ids.remove(job_id)
+                    self._jobs.pop((room_id, agent), None)
 
         try:
-            if conv_id and not self._has_news_for(room_id, "antigravity", since, upto):
+            if session and not self._has_news_for(room_id, sender, since, upto):
                 return  # a queued message was already read by the turn that just ended
             try:
-                output, last_seq = _attempt(conv_id, since)
+                end, last_seq = _attempt(session, since)
             except BridgeError as first_err:
-                if not conv_id or not agy_conversation_missing(str(first_err)):
+                if not session or not self.runner.backends[agent].session_missing(str(first_err)):
                     raise
-                # The saved conversation is gone: start a fresh one with the recent transcript.
+                # The saved session is gone: start a fresh one with the recent transcript.
                 # (Other failures keep it; resetting it would lose the agent's memory.)
-                log.warning("room %s: agy conversation %s not found, starting a fresh one", room_id, conv_id)
-                self._update_room_meta(room_id, agy_conversation_id=None, agy_last_seq=0)
-                output, last_seq = _attempt(None, 0)
-
-            elapsed = round(time.monotonic() - started, 1)
-            # Extract clean response body and conversation_id
-            conv_m = re.search(r"conversation_id=([0-9a-fA-F-]{36})", output)
-            if conv_m:
-                self._update_room_meta(
-                    room_id, agy_conversation_id=conv_m.group(1), agy_last_seq=last_seq
-                )
-            marker = "<<< Antigravity response:\n"
-            clean = output.split(marker, 1)[1].strip() if marker in output else output.strip()
+                log.warning("room %s: %s session %s not found, starting a fresh one", room_id, agent, session)
+                self._update_room_meta(room_id, **{session_field: None, seen_field: 0})
+                end, last_seq = _attempt(None, 0)
+            if end.session:
+                self._update_room_meta(room_id, **{session_field: end.session, seen_field: last_seq})
             self._append_message(room_id, {
-                "sender": "antigravity",
-                "model": agy.get("model") or "default",
-                "elapsed_s": elapsed,
-                "text": clean,
+                "sender": sender,
+                "model": end.model or "default",
+                "elapsed_s": round(time.monotonic() - started, 1),
+                "text": end.text or "(empty output)",
             })
+            if end.note:
+                self._append_message(room_id, {"sender": "system", "status": "WARNING", "text": end.note})
         except Exception as e:
             failed = True
             elapsed = round(time.monotonic() - started, 1)
             no_reply = e.info if isinstance(e, NoReplyError) else None
-            self._append_message(room_id, {
-                "sender": "system",
-                "status": "ERROR",
-                "elapsed_s": elapsed,
-                "text": no_reply_text(no_reply) if no_reply else f"Antigravity error: {e}",
-                **({"no_reply": no_reply} if no_reply else {}),
-            })
-        finally:
-            self._finish_turn(room_id, "agy", failed)
-
-    def _run_claude_cli_turn(self, room_id: str, meta: dict[str, Any] | None = None) -> None:
-        """One Claude turn via `claude -p` with streaming output.
-
-        No total time limit: like agy, the turn is stopped only after `watchdog_idle_s` of
-        silence (no event at all) or by the user; either way the text written so far is kept.
-        """
-        assert self.claude_path is not None
-        claude, upto, cancel_ev = self._begin_turn(room_id, "claude")
-        meta = self.get_room(room_id)
-        session_id = meta.get("claude_session_id")
-        since = int(meta.get("claude_last_seq") or 0) if session_id else 0
-        started = time.monotonic()
-        failed = False
-        streams: list[ClaudeStream] = []
-        # Rooms are never held back by it; it keeps an MCP client's agent out of these files.
-        write_key = f"room:{room_id}:claude"
-
-        def _on_line(st: ClaudeStream, line: str) -> None:
-            st.feed(line)
-            with self._lock:
-                live = self._claude_live.get(room_id)
-                if live is not None:
-                    live.update(last_signal=time.time(), steps=st.steps, current=st.current)
-
-        def _attempt(session: str | None, since_seq: int) -> tuple[ClaudeStream, int]:
-            assert self.claude_path is not None
-            if cancel_ev.is_set():
-                raise BridgeError("status=CANCELLED: stopped by the user before it started.")
-            prompt, included_seq = self._build_room_context(
-                room_id, for_agent="Claude", own_sender="claude", since_seq=since_seq, upto_seq=upto
-            )
-            cmd = claude_command(
-                self.claude_path, str(claude.get("mode") or "plan"), claude.get("model"), claude.get("effort"),
-                session, strict_mcp=getattr(self.config, "room_claude_strict_mcp", False),
-            )
-            st = ClaudeStream()
-            streams.append(st)
-            now = time.time()
-            with self._lock:
-                self._claude_live[room_id] = {
-                    "started": now, "last_signal": now, "steps": 0, "current": st.current,
-                    "watchdog_idle_s": self.config.watchdog_idle_s,
-                }
-            pids: list[int] = []
-
-            def _on_start(proc: Any) -> None:
-                pids.append(proc.pid)
-                self.runner.agent_started(proc.pid)
-
-            try:
-                rc, out, err = exec_stream(
-                    cmd, meta["folder"], label="claude",
-                    idle_s=self.config.watchdog_idle_s or None,
-                    stdin_text=prompt, env=claude_turn_env(), cancel=cancel_ev,
-                    on_line=lambda line: _on_line(st, line), on_start=_on_start,
-                )
-            finally:
-                for pid in pids:
-                    self.runner.agent_ended(pid)
-            res = st.result
-            if res is None:
-                raise BridgeError(
-                    f"claude exited {rc} without a result: {truncate((err or out[-800:]).strip(), 1500)}"
-                )
-            if res.get("is_error") or res.get("subtype") != "success":
-                detail = str(res.get("result") or "").strip() or err.strip() or "no details"
-                raise BridgeError(f"claude reported {res.get('subtype') or 'an error'}: {truncate(detail, 1500)}")
-            return st, included_seq
-
-        try:
-            if session_id and not self._has_news_for(room_id, "claude", since, upto):
-                return  # a queued message was already read by the turn that just ended
-            self.runner.claim_writes(write_key, Path(meta["folder"]), "claude", str(claude.get("mode") or "plan"))
-            try:
-                st, last_seq = _attempt(session_id, since)
-            except BridgeError as first_err:
-                if not session_id or not claude_session_missing(str(first_err)):
-                    raise
-                # The saved session is gone: start a fresh one with the recent transcript.
-                # (Other quick failures keep the session; resetting it would lose its memory.)
-                log.warning("room %s: claude session %s not found, starting a fresh one", room_id, session_id)
-                self._update_room_meta(room_id, claude_session_id=None, claude_last_seq=0)
-                st, last_seq = _attempt(None, 0)
-            elapsed = round(time.monotonic() - started, 1)
-            res = st.result or {}
-            text = str(res.get("result") or "").strip() or st.partial_text
-            # The model that actually wrote the reply (an alias like "sonnet" resolves to the
-            # latest model; an alias the CLI doesn't know silently falls back to its default).
-            model_used = st.model or main_model_from_usage(res.get("modelUsage")) or claude.get("model")
-            if st.session_id:
-                self._update_room_meta(room_id, claude_session_id=st.session_id, claude_last_seq=last_seq)
-            mismatch = claude_model_mismatch(claude.get("model"), model_used)
-            self._append_message(room_id, {
-                "sender": "claude",
-                "model": model_used or "claude-cli",
-                "elapsed_s": elapsed,
-                "text": text or "(empty output)",
-            })
-            if mismatch:
-                self._append_message(room_id, {"sender": "system", "status": "WARNING", "text": mismatch})
-        except Exception as e:
-            failed = True
-            elapsed = round(time.monotonic() - started, 1)
-            st = streams[-1] if streams else None
-            partial = st.partial_text if st else ""
-            if partial and isinstance(e, BridgeError):
-                # Watchdog or Stop: keep what Claude had written so far.
+            partial = e.partial if isinstance(e, BridgeError) else ""
+            if partial:  # watchdog or Stop: keep what it had written so far
                 self._append_message(room_id, {
-                    "sender": "claude",
-                    "model": (st.model if st else None) or claude.get("model") or "claude-cli",
+                    "sender": sender,
+                    "model": getattr(e, "model", None) or settings.get("model") or "default",
                     "elapsed_s": elapsed,
                     "partial": True,
                     "text": partial,
                 })
+            text = f"{name} error: {getattr(e, 'reason', None) or e}"
             self._append_message(room_id, {
                 "sender": "system",
                 "status": "ERROR",
                 "elapsed_s": elapsed,
-                "text": f"Claude CLI error: {e}" + (" (its partial reply is above)" if partial else ""),
+                "text": no_reply_text(no_reply) if no_reply
+                else text + (" (its partial reply is above)" if partial else ""),
+                **({"no_reply": no_reply} if no_reply else {}),
             })
         finally:
-            with self._lock:
-                self._claude_live.pop(room_id, None)
-            self.runner.release_writes(write_key)
-            self._finish_turn(room_id, "claude", failed)
+            self._finish_turn(room_id, agent, failed)
 
     def cancel_room(self, room_id: str) -> None:
         """Stop the room's running turns and drop queued ones (Stop means stop)."""
         with self._lock:
             self._queued.pop(room_id, None)
             self._shared.pop(room_id, None)
-            agy_ids = list(self._agy_jobs.pop(room_id, []))
+            job_ids = [job for (rid, _agent), job in self._jobs.items() if rid == room_id]
             for agent in ROOM_AGENTS:
                 if self._busy.get(room_id, {}).get(agent):
-                    self._turn_cancel.setdefault((room_id, agent), threading.Event()).set()  # a running Claude turn kills its process within a second
-        for jid in agy_ids:
-            self.runner.cancel_job(jid)
+                    self._turn_cancel.setdefault((room_id, agent), threading.Event()).set()
+        for job_id in job_ids:
+            self.runner.cancel_job(job_id)
 
     def live_snapshot(self, room_id: str) -> dict[str, Any]:
         """Live progress of the room's running turns, for the room view."""
-        now = time.time()
-        out: dict[str, Any] = {"agy": None, "claude": None}
         with self._lock:
-            c = dict(self._claude_live.get(room_id) or {})
-            job_ids = set(self._agy_jobs.get(room_id, []))
-        if c:
-            out["claude"] = {
-                "current": c.get("current"), "steps": c.get("steps", 0),
-                "elapsed_s": round(now - float(c["started"]), 1),
-                "idle_s": round(now - float(c["last_signal"]), 1),
-                "watchdog_idle_s": c.get("watchdog_idle_s"),
-            }
-        if job_ids:
-            try:
-                runs = self.runner.live_status()
-            except Exception:
-                runs = []
-            run = next((r for r in runs if r.get("job_id") in job_ids), None)
-            if run:
-                out["agy"] = {k: run.get(k) for k in ("current", "steps", "elapsed_s", "idle_s", "watchdog_idle_s")}
-        return out
+            jobs = {agent: self._jobs.get((room_id, agent)) for agent in ROOM_AGENTS}
+        runs = {run.get("job_id"): run for run in self.runner.live_status()} if any(jobs.values()) else {}
+        return {
+            agent: {k: runs[job].get(k) for k in ("current", "steps", "elapsed_s", "idle_s", "watchdog_idle_s")}
+            if job and job in runs else None
+            for agent, job in jobs.items()
+        }
 
     def cleanup_all(self) -> None:
         with self._lock:
-            room_ids = list(set(self._agy_jobs) | {rid for rid, _agent in self._turn_cancel})
+            room_ids = list({rid for rid, _agent in [*self._jobs, *self._turn_cancel]})
         for rid in room_ids:
             self.cancel_room(rid)
         self._executor.shutdown(wait=False, cancel_futures=True)

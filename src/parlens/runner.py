@@ -14,7 +14,7 @@ import sys
 import threading
 import time
 import uuid
-from concurrent.futures import Future, ThreadPoolExecutor
+from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -55,6 +55,7 @@ CONVERSATION_RE = re.compile(
     r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
 )
 MAX_RESULT_WAIT_S = 45
+CANCELLED_TEXT = "status=CANCELLED: stopped by the user."
 
 # agy reasoning effort levels (`agy --effort`). Many agy model ids already end in a level
 # (gemini-4-carbon-high, claude-opus-5-5-low), so effort is applied by swapping that suffix.
@@ -102,14 +103,12 @@ def exec_stream(
     on_line: Callable[[str], None] | None = None,
     stdin_text: str | None = None,
     env: dict[str, str] | None = None,
-    cancel: threading.Event | None = None,
     on_start: Callable[[subprocess.Popen[str]], None] | None = None,
 ) -> tuple[int, str, str]:
     """Run a subprocess, reading stdout/stderr line by line, guarded by an inactivity watchdog.
 
-    Shared by agy calls and room Claude turns. Every output line is a life signal. The
-    process is stopped only when it stays silent for `idle_s` seconds (WatchdogError), when
-    an explicit hard `timeout_s` is exceeded, or when `cancel` is set ("status=CANCELLED").
+    Every output line is a life signal. The process is stopped only when it stays silent for
+    `idle_s` seconds (WatchdogError) or when an explicit hard `timeout_s` is exceeded.
     `stdin_text` is written unchanged (UTF-8) while the output is read, then stdin is closed.
     Returns (returncode, stdout, stderr).
     """
@@ -168,9 +167,6 @@ def exec_stream(
     open_streams = 2
     try:
         while open_streams:
-            if cancel is not None and cancel.is_set():
-                kill_process_tree(proc)
-                raise BridgeError(f"status=CANCELLED: {label} was cancelled by user.")
             try:
                 tag, raw = lines.get(timeout=1.0)
             except queue.Empty:
@@ -316,6 +312,7 @@ class JobRecord:
     agent: str = "agy"
     tool: str = "ask_agy_start"  # tool_name of the call; "room_*" = a room turn
     lock: threading.Lock = field(default_factory=threading.Lock)
+    end: AgentOutcome | None = None  # how its turn ended, once it is done
 
 
 EventCallback = Callable[[dict[str, Any]], None]
@@ -323,6 +320,15 @@ EventCallback = Callable[[dict[str, Any]], None]
 
 def _add(a: int | None, b: int | None) -> int | None:
     return b if a is None else a if b is None else a + b
+
+
+# agy's message, on stderr and (JSON-escaped) in its result: conversation "<id>" not found
+_AGY_CONVERSATION_MISSING_RE = re.compile(r'\bconversation\s+(?:\\?"[^"\n]{1,80}\\?"\s+)?not found', re.I)
+
+
+def agy_conversation_missing(error_text: str) -> bool:
+    """agy could not find the conversation to resume: `conversation "<id>" not found`."""
+    return bool(_AGY_CONVERSATION_MISSING_RE.search(error_text or ""))
 
 
 class AgyBackend(Backend):
@@ -416,6 +422,9 @@ class AgyBackend(Backend):
             no_reply=no_reply,
         )
 
+    def session_missing(self, error: str) -> bool:
+        return agy_conversation_missing(error)
+
     def may_go_on(self, end: AgentOutcome, req: AgentRequest) -> bool:
         """Whether to give agy another turn after it ended without a reply (see GO_ON_PROMPT)."""
         return bool(
@@ -443,7 +452,7 @@ class AgyRunner:
         self.agy = AgyBackend(self)
         self.backends: dict[str, Backend] = {"agy": self.agy}
         if claude := discover_claude_path(config.claude_path):
-            self.backends["claude"] = ClaudeBackend(claude)
+            self.backends["claude"] = ClaudeBackend(claude, config.room_claude_strict_mcp)
         if codex := discover_codex_path(config.codex_path):
             self.backends["codex"] = CodexBackend(codex)
         # turn_id -> live progress of a running agy call (for the viewer)
@@ -1070,6 +1079,7 @@ class AgyRunner:
                     req=AgentRequest(
                         prompt=prompt, mode=eff_mode, model=candidate, effort=effort_flag,
                         session=conversation_id, timeout_s=eff_timeout, raw_command=raw_command,
+                        room=tool_name.startswith("room_"),
                     ),
                     cwd=cwd,
                     turn_id=turn_id,
@@ -1149,6 +1159,7 @@ class AgyRunner:
                 label=backend.cli,
             )
         except BridgeError as e:
+            reason = str(e)
             if stream.partial_text:
                 e = type(e)(
                     f"{e}\n--- partial response before stop ---\n"
@@ -1161,6 +1172,9 @@ class AgyRunner:
                 else "ERROR"
             )
             _record("cancelled" if status == "CANCELLED" else "error", status, str(e))
+            e.reason = CANCELLED_TEXT if status == "CANCELLED" else reason
+            e.partial = stream.partial_text
+            e.model = getattr(stream, "model", None) or req.model
             raise e from None
 
         elapsed = time.monotonic() - started
@@ -1184,7 +1198,12 @@ class AgyRunner:
                 err_text = f"{hint}\n{err_text}"
             _record("error", status, err_text)
             exc_cls = QuotaError if is_quota_error(f"{stderr}\n{stdout}") else BridgeError
-            raise exc_cls(err_text)
+            exc = exc_cls(err_text)
+            said = truncate((stderr.strip() or stdout[-800:].strip()), 1500)
+            exc.reason = f"{hint + ' ' if hint else ''}{backend.cli} exited {returncode} without a result: {said}"
+            raise exc
+        if end.status != "SUCCESS" and not end.text:
+            end.text = truncate(stderr.strip(), self.config.max_err_chars, tail=True)  # some errors are only there
 
         if before:
             end.tokens = _add(before[1].tokens, end.tokens)
@@ -1232,8 +1251,13 @@ class AgyRunner:
             # Classify on what the agent reported only; `body` could quote the prompt.
             reported = f"{end.status}\n{end.error}\n{end.text}"
             exc_cls = QuotaError if is_quota_error(reported) else BridgeError
-            raise exc_cls(f"{header}\n{body}")
+            exc = exc_cls(f"{header}\n{body}")
+            exc.reason = f"{backend.cli} reported {end.status}: {truncate(end.error or end.text or 'no details', 1500)}"
+            raise exc
 
+        end.model = end.model or req.model
+        if job is not None:
+            job.end = end
         return f"{header}\n{body}"
 
     def _transcript_last_error(self, conversation_id: str | None) -> str | None:
@@ -1430,6 +1454,20 @@ class AgyRunner:
         except Exception as e:
             log.exception("unexpected error in job %s", job_id)
             raise BridgeError(f"job_id={job_id} | status=ERROR | unexpected: {e}") from None
+
+    def wait_job(self, job_id: str) -> AgentOutcome:
+        """Wait until a job is done (for callers in this process, such as rooms): how its turn
+        ended, or the error that ended it."""
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+        if job is None or job.future is None:
+            raise BridgeError(f"Unknown job_id: {job_id!r}")
+        try:
+            job.future.result()
+        except CancelledError:  # before it started
+            raise BridgeError(CANCELLED_TEXT) from None
+        assert job.end is not None
+        return job.end
 
     def cancel_job(self, job_id: str) -> bool:
         """Cancel a running async job and terminate its subprocess tree."""

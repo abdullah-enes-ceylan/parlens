@@ -40,6 +40,11 @@ QUOTA_ERROR_RE = re.compile(
 class BridgeError(Exception):
     """Domain error mapped to MCP ToolError by the server layer."""
 
+    # Set when an agent's run failed:
+    reason: str | None = None  # what went wrong, without the output and ids in the full message
+    partial: str = ""  # what the agent had written until then
+    model: str | None = None  # the model that ran, if known
+
 
 class FolderNotAllowed(BridgeError):
     """A folder outside allowed_roots that the user hasn't allowed for this session either."""
@@ -108,6 +113,7 @@ class AgentRequest:
     session: str | None = None  # continue this conversation
     timeout_s: int = 0  # 0 = no limit
     raw_command: bool = False  # an own command of the CLI, such as "/compact"
+    room: bool = False  # a turn in a room
 
 
 @dataclass(frozen=True)
@@ -158,6 +164,10 @@ class Backend:
     def hint(self, stderr: str) -> str:
         """What to do about an error the CLI only wrote to stderr, if we know."""
         return ""
+
+    def session_missing(self, error: str) -> bool:
+        """Whether a run failed because the conversation it should continue no longer exists."""
+        return False
 
     def may_go_on(self, end: AgentOutcome, req: AgentRequest) -> bool:
         """Whether an agent that ended without a reply gets one more turn to write it."""
@@ -465,12 +475,17 @@ class ClaudeBackend(Backend):
     model_re = CLAUDE_MODEL_RE
     effort_levels = CLAUDE_EFFORT_LEVELS
 
-    def __init__(self, path: str) -> None:
+    def __init__(self, path: str, room_strict_mcp: bool = True) -> None:
         self.path = path
+        self.room_strict_mcp = room_strict_mcp  # config.room_claude_strict_mcp
 
     def command(self, req: AgentRequest) -> AgentCommand:
-        cmd = claude_command(self.path, req.mode, req.model, req.effort, req.session)
+        strict_mcp = self.room_strict_mcp or not req.room
+        cmd = claude_command(self.path, req.mode, req.model, req.effort, req.session, strict_mcp)
         return AgentCommand(cmd, req.prompt, claude_turn_env())
+
+    def session_missing(self, error: str) -> bool:
+        return claude_session_missing(error)
 
     def new_stream(self) -> ClaudeStream:
         return ClaudeStream()
