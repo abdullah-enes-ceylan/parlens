@@ -2799,6 +2799,72 @@ class TestCaller(unittest.TestCase):
         self.assertNotIn('<div class="card-head">', HTML_PAGE)
 
 
+class TestViewerPage(unittest.TestCase):
+    """What can be checked in the page without a browser."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        cls.page = HTML_PAGE
+        cls.css = HTML_PAGE[HTML_PAGE.index("<style"):HTML_PAGE.index("</style>")]
+
+    def _colours(self, theme: str) -> dict[str, str]:
+        block = re.search(rf'\[data-theme="{theme}"\] \{{(.*?)\n  \}}', self.css, re.S)[1]
+        return dict(re.findall(r"--([\w-]+): (#[0-9a-f]{6});", block))
+
+    @staticmethod
+    def _contrast(a: str, b: str) -> float:
+        def light(c: str) -> float:
+            parts = [int(c[i:i + 2], 16) / 255 for i in (1, 3, 5)]
+            r, g, b = (p / 12.92 if p <= 0.03928 else ((p + 0.055) / 1.055) ** 2.4 for p in parts)
+            return 0.2126 * r + 0.7152 * g + 0.0722 * b
+
+        hi, lo = sorted((light(a), light(b)), reverse=True)
+        return (hi + 0.05) / (lo + 0.05)
+
+    def test_text_is_readable_in_both_themes(self) -> None:
+        for theme in ("dark", "light"):
+            c = self._colours(theme)
+            for back in ("bg", "sidebar", "card", "muted-bg"):
+                for text in ("text", "text-secondary", "muted", "ok-text", "err-text", "warn-text"):
+                    with self.subTest(theme=theme, text=text, back=back):
+                        self.assertGreaterEqual(self._contrast(c[text], c[back]), 4.5)
+                with self.subTest(theme=theme, text="focus", back=back):
+                    self.assertGreaterEqual(self._contrast(c["focus"], c[back]), 3)
+
+    def test_text_colours_come_from_the_theme(self) -> None:
+        # A fixed colour, or a --dot-* one, is only right for one of the two themes.
+        self.assertEqual(re.findall(r"(?<![-\w])color: ?(?:#|rgb|var\(--dot-)[^;\"]*", self.page), [])
+
+    def test_keyboard_focus_is_visible(self) -> None:
+        self.assertIn(":focus-visible { outline: 2px solid var(--focus)", self.css)
+        self.assertNotIn("outline: none", self.css)
+
+    def _texts(self, lang: str) -> dict[str, str]:
+        block = re.search(rf"\n  {lang}: \{{\n(.*?)\n  \}},", self.page, re.S)[1]
+        out = dict(re.findall(r"^    (\w+): (.*),$", block, re.M))
+        errors = re.search(r"\n    errors: \{\n(.*?)\n    \},", block, re.S)[1]
+        out.update({f"errors.{k}": v for k, v in re.findall(r"^      (\w+): (.*),$", errors, re.M)})
+        return out
+
+    def test_both_languages_have_every_text(self) -> None:
+        en, tr = self._texts("en"), self._texts("tr")
+        self.assertEqual(sorted(en), sorted(tr))
+        used = set(re.findall(r"""\bta?\(\s*["'](\w+)["']""", self.page))
+        self.assertGreater(len(used), 100)
+        self.assertEqual(used - set(en) - {"errors"}, set())
+        for key in en:  # the same places to fill in
+            with self.subTest(key=key):
+                self.assertEqual(set(re.findall(r"\{\w+\}", en[key])), set(re.findall(r"\{\w+\}", tr[key])))
+
+    def test_no_request_fails_without_a_word(self) -> None:
+        # What the user starts goes through post(), which always gives back an error to show.
+        script = self.page[self.page.index("<script"):]
+        self.assertEqual(script.count('method: "POST"'), 1)
+        self.assertNotIn("alert(", script)
+
+
 class TestFolderPermission(unittest.TestCase):
     """Asking the user for a folder that isn't allowed: in the client's own dialog, else in the viewer."""
 

@@ -654,7 +654,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --dot-ok: #22c55e;
     --dot-err: #f87171;
     --dot-warn: #eab308;
-    --ring: rgba(163, 163, 163, 0.32);
+    --ok-text: #22c55e;
+    --err-text: #f87171;
+    --warn-text: #f59e0b;
+    --focus: #a3a3a3;
     --destructive-bg: rgba(248, 113, 113, 0.12);
     --destructive-border: rgba(248, 113, 113, 0.28);
     --radius-sm: 6px;
@@ -681,7 +684,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --border-strong: #d4d4d4;
     --text: #0a0a0a;
     --text-secondary: #262626;
-    --muted: #737373;
+    --muted: #666666;
     --primary: #171717;
     --primary-fg: #fafafa;
     --code-bg: #fafafa;
@@ -696,7 +699,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     --dot-ok: #16a34a;
     --dot-err: #dc2626;
     --dot-warn: #ca8a04;
-    --ring: rgba(163, 163, 163, 0.40);
+    --ok-text: #15803d;
+    --err-text: #b91c1c;
+    --warn-text: #a14a07;
+    --focus: #525252;
     --destructive-bg: rgba(220, 38, 38, 0.08);
     --destructive-border: rgba(220, 38, 38, 0.25);
   }
@@ -718,6 +724,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     -moz-osx-font-smoothing: grayscale;
   }
   button, input, select, textarea { font-family: inherit; }
+  :focus-visible { outline: 2px solid var(--focus); outline-offset: 1px; }
+  .conv-item:focus-visible, .content:focus-visible { outline-offset: -2px; }  /* these boxes cut off what is outside */
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { transition-duration: 0.01ms !important; }
+  }
 
   .shell { display: flex; height: 100vh; overflow: hidden; }
 
@@ -730,13 +741,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
     overflow: hidden;
   }
   .sidebar.resizing { transition: none; user-select: none; }
-  .sidebar.collapsed { width: 0 !important; min-width: 0 !important; border-right: none; opacity: 0; pointer-events: none; }
+  .sidebar.collapsed { width: 0 !important; min-width: 0 !important; border-right: none; opacity: 0; pointer-events: none; visibility: hidden; }
   .resizer {
     width: 5px; flex-shrink: 0; cursor: col-resize; background: transparent;
     margin-left: -2px; margin-right: -3px; z-index: 20; position: relative;
     transition: background 0.12s;
   }
-  .resizer:hover, .resizer.active { background: var(--border-strong); }
+  .resizer:hover, .resizer.active, .resizer:focus-visible { background: var(--border-strong); }
   .sidebar.collapsed + .resizer { display: none; }
   .sidebar-head {
     height: 56px; padding: 0 14px;
@@ -772,8 +783,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .nav-btn:hover { background: var(--hover); color: var(--text); }
   .nav-btn.active { background: var(--muted-bg); color: var(--text); }
   .nav-backdrop { display: none; }
-  .conv-item:focus-visible, .badge.clickable:focus-visible { outline: none; box-shadow: inset 0 0 0 2px var(--ring); }
-  .nav-btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
   .nav-btn svg { width: 15px; height: 15px; opacity: 0.85; flex-shrink: 0; }
 
   .sidebar-label {
@@ -829,11 +838,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
     height: 32px; width: 228px; padding: 0 30px 0 32px;
     background: var(--input-bg); color: var(--text);
     border: 1px solid transparent; border-radius: var(--radius-md);
-    font-size: 12.5px; outline: none; transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
+    font-size: 12.5px; transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
   }
   .search::placeholder { color: var(--muted); }
   .search:hover { background: var(--input-bg-hover); }
-  .search:focus { background: var(--card); border-color: var(--border-strong); box-shadow: 0 0 0 3px var(--ring); }
+  .search:focus { background: var(--card); border-color: var(--border-strong); }
   .kbd {
     position: absolute; right: 7px; font-size: 10px; color: var(--muted);
     background: var(--bg); border: 1px solid var(--border); border-radius: 5px; padding: 0 5px;
@@ -849,7 +858,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .btn:hover { background: var(--hover); border-color: var(--border-strong); }
   .btn:active { transform: translateY(1px); }
-  .btn:focus-visible { outline: none; box-shadow: 0 0 0 3px var(--ring); }
   .btn.ghost { border-color: transparent; background: transparent; color: var(--muted); }
   .btn.ghost:hover { background: var(--hover); border-color: transparent; color: var(--text); }
   .btn.sm { height: 28px; padding: 0 10px; font-size: 12px; }
@@ -857,7 +865,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .btn.active { background: var(--muted-bg); border-color: var(--border-strong); color: var(--text); }
   .btn.primary { background: var(--primary); color: var(--primary-fg); border-color: var(--primary); }
   .btn.primary:hover { opacity: 0.9; background: var(--primary); border-color: var(--primary); }
-  .btn.destructive { color: var(--dot-err); border-color: var(--destructive-border); background: transparent; }
+  .btn.destructive { color: var(--err-text); border-color: var(--destructive-border); background: transparent; }
   .btn.destructive:hover { background: var(--destructive-bg); border-color: var(--destructive-border); }
   .btn svg { width: 14px; height: 14px; flex-shrink: 0; }
   .pill-count {
@@ -880,10 +888,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .select {
     height: 32px; padding: 0 10px; border-radius: var(--radius-md);
     background-color: var(--select-bg); color: var(--text); border: 1px solid var(--border);
-    font-size: 12.5px; outline: none; transition: background-color 0.12s, border-color 0.12s, box-shadow 0.12s;
+    font-size: 12.5px; transition: background-color 0.12s, border-color 0.12s, box-shadow 0.12s;
   }
   .select:hover { background-color: var(--select-bg-hover); }
-  .select:focus { background-color: var(--popover); border-color: var(--border-strong); box-shadow: 0 0 0 3px var(--ring); }
+  .select:focus { background-color: var(--popover); border-color: var(--border-strong); }
   select, select option, select optgroup { background-color: var(--popover); color: var(--text); }
   select option:checked, select option:hover { background-color: var(--muted-bg); color: var(--text); }
 
@@ -906,7 +914,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
     font-variant-numeric: tabular-nums; margin-top: 6px; line-height: 1.15;
   }
   .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
-  .kpi-val.err { color: var(--dot-err); }
+  .kpi-val.err { color: var(--err-text); }
+
+  .offline-bar { padding: 8px 24px; border-bottom: 1px solid var(--border); font-size: 12.5px; color: var(--warn-text); }
+  .offline-bar:empty { display: none; }
 
   /* Folder permission requests: above every tab, until answered */
   .perm-bar { display: flex; flex-direction: column; gap: 8px; max-height: 45vh; overflow-y: auto; flex-shrink: 0; }
@@ -987,7 +998,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     border: 1px solid var(--border); border-radius: 999px; background: var(--card); font: inherit; font-size: 12px; font-weight: 500;
   }
   .member .role-icon { width: 14px; height: 14px; }
-  .member .warn { color: #f59e0b; cursor: help; }
+  .member .warn { color: var(--warn-text); cursor: help; }
   .member .leave {
     border: none; background: transparent; color: var(--muted); cursor: pointer; font-size: 14px; line-height: 1;
     padding: 4px 3px; margin-right: -5px; border-radius: 999px;
@@ -996,8 +1007,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   button.member { cursor: pointer; }
   button.member.join { border-style: dashed; color: var(--muted); }
   button.member.join:hover { color: var(--text); border-color: var(--border-strong); }
-  button.member.pick { opacity: .6; }
-  button.member.pick[aria-pressed="true"] { opacity: 1; border-color: var(--text); }
+  button.member.pick { color: var(--muted); }
+  button.member.pick[aria-pressed="true"] { color: var(--text); border-color: var(--text); }
   button.member:disabled { opacity: .4; cursor: not-allowed; }
   .room-form .field.folder, .room-form .field.agents { grid-column: span 2; }
   .room-form .field.agents .note { color: var(--muted); font-size: 11.5px; }
@@ -1024,12 +1035,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .room-input {
     height: 32px; padding: 0 11px; border-radius: var(--radius-md);
     background: var(--input-bg); color: var(--text); border: 1px solid transparent;
-    font-size: 12.5px; outline: none; width: 100%;
+    font-size: 12.5px; width: 100%;
     transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
   }
   .room-input::placeholder { color: var(--muted); }
   .room-input:hover { background: var(--input-bg-hover); }
-  .room-input:focus { background: var(--card); border-color: var(--border-strong); box-shadow: 0 0 0 3px var(--ring); }
+  .room-input:focus { background: var(--card); border-color: var(--border-strong); }
   .room-feed {
     flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 14px;
     padding: 6px 2px 14px; min-height: 0;
@@ -1069,12 +1080,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
     flex: 1; min-height: 48px; max-height: 150px; resize: vertical;
     padding: 10px 13px; border-radius: var(--radius-xl);
     background: var(--input-bg); color: var(--text); border: 1px solid transparent;
-    font-family: inherit; font-size: 13.5px; line-height: 1.5; outline: none;
+    font-family: inherit; font-size: 13.5px; line-height: 1.5;
     transition: background 0.12s, border-color 0.12s, box-shadow 0.12s;
   }
   .composer textarea::placeholder { color: var(--muted); }
   .composer textarea:hover { background: var(--input-bg-hover); }
-  .composer textarea:focus { background: var(--bg); border-color: var(--border-strong); box-shadow: 0 0 0 3px var(--ring); }
+  .composer textarea:focus { background: var(--bg); border-color: var(--border-strong); }
   .card.pending { border-style: dashed; align-self: flex-start; margin-right: auto; min-width: 300px; }
   .card-head {
     padding: 10px 16px; border-bottom: 1px solid var(--border);
@@ -1106,8 +1117,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .badge.clickable { cursor: pointer; transition: color 0.12s, border-color 0.12s; }
   .badge.clickable:hover { color: var(--text); border-color: var(--border-strong); }
-  .badge.ok { color: var(--dot-ok); }
-  .badge.err { color: var(--dot-err); }
+  .badge.ok { color: var(--ok-text); }
+  .badge.err { color: var(--err-text); }
+  .badge.wait { color: var(--warn-text); border-color: currentColor; }
 
   .card-actions { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
   .time { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; margin-left: 4px; }
@@ -1205,12 +1217,12 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <span class="brand-mark"><svg viewBox="0 0 24 24" width="17" height="17" aria-hidden="true"><path fill="none" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" d="M12 3.4a7.9 7.9 0 1 1-3.5 15l-4.7 1.8 1.7-4.6A7.9 7.9 0 0 1 12 3.4z"/><circle cx="12" cy="11.3" r="2.8" fill="currentColor"/></svg></span>
         <span>Parlens</span>
       </div>
-      <div id="statusPill" class="live-chip offline">
+      <div id="statusPill" class="live-chip offline" role="status">
         <span class="live-dot"></span><span id="statusText">...</span>
       </div>
     </div>
 
-    <div class="sidebar-nav">
+    <nav class="sidebar-nav">
       <button id="tabStream" class="nav-btn active" data-tab="stream">
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z"/></svg>
         <span id="tabStreamLbl">Live Stream</span>
@@ -1223,7 +1235,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polyline points="4 17 10 11 4 5"/><line x1="12" y1="19" x2="20" y2="19"/></svg>
         <span id="tabLogsLbl">npm Logs</span>
       </button>
-    </div>
+    </nav>
 
     <div class="sidebar-label">
       <span id="sidebarTitle">Conversations</span>
@@ -1242,7 +1254,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     </div>
   </aside>
   <div id="navBackdrop" class="nav-backdrop"></div>
-  <div id="sidebarResizer" class="resizer" title="Drag to resize / Double-click to reset"></div>
+  <div id="sidebarResizer" class="resizer" role="separator" aria-orientation="vertical" aria-controls="sidebar" tabindex="0"></div>
 
   <main class="main">
     <header class="topbar" translate="no">
@@ -1258,7 +1270,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
         <input id="searchInput" class="search" type="search" placeholder="Search...">
         <span class="kbd">/</span>
       </div>
-      <div class="popover-wrap">
+      <div class="popover-wrap" id="filterWrap">
         <button id="filterBtn" class="btn" aria-expanded="false" aria-controls="filterPopover">
           <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
           <span id="filterBtnLbl">Filter</span>
@@ -1284,6 +1296,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
       </button>
     </header>
 
+    <div id="offlineBar" class="offline-bar" translate="no" role="status"></div>
     <div id="permissionBar" class="perm-bar" translate="no" role="alert"></div>
     <div class="content" id="contentScroll">
       <div class="container">
@@ -1297,7 +1310,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <select id="roomSelect" class="select"></select>
             <button id="roomRenameBtn" class="btn sm ghost" style="display:none">Rename</button>
             <button id="roomDeleteBtn" class="btn sm ghost" style="display:none">Delete</button>
-            <button id="newRoomToggleBtn" class="btn sm">+ New Room</button>
+            <button id="newRoomToggleBtn" class="btn sm" aria-expanded="false" aria-controls="newRoomForm">+ New Room</button>
             <span id="roomMembers" class="members"></span>
             <div class="spacer"></div>
             <button id="roomStopBtn" class="btn sm destructive" style="display:none">Stop</button>
@@ -1320,13 +1333,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button id="createRoomBtn" class="btn primary sm">Create</button>
           </div>
 
-          <div id="roomFeed" class="room-feed"></div>
+          <div id="roomFeed" class="room-feed" role="log" tabindex="0"></div>
 
           <div class="composer" translate="no">
             <div id="roomSettings" class="room-settings"></div>
             <div class="composer-top">
-              <div class="seg" id="roomTargetSeg"></div>
-              <span id="roomHint" style="font-size:11.5px;color:var(--muted)"></span>
+              <div class="seg" id="roomTargetSeg" role="group"></div>
+              <span id="roomHint" role="status" style="font-size:11.5px;color:var(--muted)"></span>
             </div>
             <div class="composer-row">
               <textarea id="roomInput" placeholder="Write a message to the room... (Enter to send, Shift+Enter for newline)"></textarea>
@@ -1342,7 +1355,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             <button id="refreshLogBtn" class="btn sm">Refresh</button>
             <button id="copyLogBtn" class="btn sm">Copy</button>
           </div>
-          <pre id="npmLogContent" class="log-pre" translate="no"></pre>
+          <pre id="npmLogContent" class="log-pre" translate="no" tabindex="0"></pre>
         </div>
       </div>
     </div>
@@ -1497,6 +1510,50 @@ const I18N = {
     agentError: "{a} · Error",
     agentCancelled: "{a} · Cancelled",
     bridgeFallback: "Bridge · Model Fallback",
+    pageTitle: "Live Viewer",
+    notReached: "Parlens did not answer. Is it still running?",
+    offline: "No connection to Parlens. This page shows what it had; it goes on by itself when Parlens is back.",
+    notLoaded: "This could not be loaded.",
+    noMatches: "Nothing matches the search or the filter.",
+    nothingToExport: "There is nothing to export here.",
+    copyFailed: "The browser did not allow copying.",
+    copyIdTip: "Copy the conversation id",
+    effortTip: "Reasoning effort",
+    resizerTip: "Width of the menu: drag, or use the arrow keys. Double-click or Home resets it.",
+    searchRoomPh: "Search this room...",
+    searchLogPh: "Search this log...",
+    roomTargets: "Who gets the message",
+    roomOptionsFailed: "The model lists could not be loaded.",
+    roomSettingsNote: "{a}: {s}. Applies from its next turn.",
+    roomWaitingDesktop: "Waiting for Claude: ask Claude Desktop to read this room and answer in it.",
+    roomFailed: "{a}, error: {r}",
+    roomPartialAbove: "Its partial reply is above.",
+    errors: {
+      room_not_found: "This room is gone. It may have been deleted.",
+      rooms_unreadable: "The list of rooms could not be read. Nothing was changed. {detail}",
+      rooms_unavailable: "Rooms need the Parlens service, and it is not running.",
+      room_name_empty: "Give the room a name.",
+      room_busy: "An agent is still working in this room, or messages are waiting for it. Wait until it is done, or press Stop.",
+      member_busy: "{agent} is still working, or messages are waiting for it. Wait until it is done, or press Stop.",
+      too_few_members: "A room needs at least two agents.",
+      agent_unknown: "Parlens does not know the agent {agent}.",
+      agent_missing: "The command-line program of {agent} was not found. Install it and restart Parlens.",
+      agent_not_in_room: "{agent} is not in this room.",
+      claude_desktop_model: "Claude runs through Claude Desktop here; Desktop decides its model.",
+      model_invalid: "This is not a valid model name: {model}",
+      model_blocked: "The model {model} is blocked in the Parlens config.",
+      model_unknown: "agy does not know the model {model}. Reload the model lists.",
+      mode_invalid: "Unknown mode: {mode}",
+      effort_invalid: "This model has no effort level {effort}.",
+      message_empty: "Write a message first.",
+      message_too_long: "The message is too long: {size}, the limit is {limit}. Put the long part in a file in the room's folder and mention the file.",
+      folder_missing: "This folder does not exist: {folder}",
+      folder_not_allowed: "Parlens may not work in this folder yet: {folder}. Allow it above if you are asked, or with `parlens allow`, and try again.",
+      permission_gone: "This question is gone: it was answered, withdrawn, or it expired.",
+      permission_env: "The setting PARLENS_ALLOWED_ROOTS decides about the folders here; change it there.",
+      permission_folder_changed: "This folder has changed or is gone since the question was asked.",
+      job_gone: "This job is not running any more.",
+    },
   },
   tr: {
     live: "Canlı",
@@ -1619,6 +1676,50 @@ const I18N = {
     agentError: "{a} · Hata",
     agentCancelled: "{a} · İptal",
     bridgeFallback: "Köprü · Model Fallback",
+    pageTitle: "Canlı İzleyici",
+    notReached: "Parlens cevap vermedi. Hâlâ çalışıyor mu?",
+    offline: "Parlens ile bağlantı yok. Sayfada en son gelenler duruyor; Parlens açılınca kendiliğinden devam eder.",
+    notLoaded: "Bu yüklenemedi.",
+    noMatches: "Aramaya veya filtreye uyan bir şey yok.",
+    nothingToExport: "Burada indirilecek bir şey yok.",
+    copyFailed: "Tarayıcı kopyalamaya izin vermedi.",
+    copyIdTip: "Konuşma kimliğini kopyala",
+    effortTip: "Düşünme düzeyi",
+    resizerTip: "Menünün genişliği: sürükle ya da ok tuşlarını kullan. Çift tıklama veya Home ilk hâline döndürür.",
+    searchRoomPh: "Bu odada ara...",
+    searchLogPh: "Bu logda ara...",
+    roomTargets: "Mesaj kime gidiyor",
+    roomOptionsFailed: "Model listeleri yüklenemedi.",
+    roomSettingsNote: "{a}: {s}. Bir sonraki turundan itibaren geçerli.",
+    roomWaitingDesktop: "Claude bekleniyor: Claude Desktop'tan bu odayı okuyup burada cevap vermesini iste.",
+    roomFailed: "{a}, hata: {r}",
+    roomPartialAbove: "Yarım kalan cevabı yukarıda.",
+    errors: {
+      room_not_found: "Bu oda artık yok. Silinmiş olabilir.",
+      rooms_unreadable: "Oda listesi okunamadı. Hiçbir şey değiştirilmedi. {detail}",
+      rooms_unavailable: "Odalar için Parlens servisi gerekiyor, o da çalışmıyor.",
+      room_name_empty: "Odaya bir ad ver.",
+      room_busy: "Bu odada bir ajan hâlâ çalışıyor ya da bekleyen mesajı var. Bitmesini bekle veya Durdur'a bas.",
+      member_busy: "{agent} hâlâ çalışıyor ya da bekleyen mesajı var. Bitmesini bekle veya Durdur'a bas.",
+      too_few_members: "Bir odada en az iki ajan olmalı.",
+      agent_unknown: "Parlens {agent} adında bir ajan tanımıyor.",
+      agent_missing: "{agent} için komut satırı programı bulunamadı. Kurup Parlens'i yeniden başlat.",
+      agent_not_in_room: "{agent} bu odada değil.",
+      claude_desktop_model: "Claude burada Claude Desktop üzerinden çalışıyor; modelini Desktop belirler.",
+      model_invalid: "Bu geçerli bir model adı değil: {model}",
+      model_blocked: "{model} modeli Parlens ayarlarında engelli.",
+      model_unknown: "agy {model} modelini tanımıyor. Model listelerini yenile.",
+      mode_invalid: "Bilinmeyen mod: {mode}",
+      effort_invalid: "Bu modelin {effort} düzeyi yok.",
+      message_empty: "Önce bir mesaj yaz.",
+      message_too_long: "Mesaj çok uzun: {size}, sınır {limit}. Uzun kısmı odanın klasöründe bir dosyaya koy ve mesajda o dosyayı söyle.",
+      folder_missing: "Böyle bir klasör yok: {folder}",
+      folder_not_allowed: "Parlens'in bu klasörde çalışma izni henüz yok: {folder}. Yukarıda sorulursa oradan ya da `parlens allow` ile izin ver, sonra yeniden dene.",
+      permission_gone: "Bu soru artık yok: cevaplandı, geri çekildi ya da süresi doldu.",
+      permission_env: "Buradaki klasörleri PARLENS_ALLOWED_ROOTS ayarı belirliyor; orada değiştir.",
+      permission_folder_changed: "Bu klasör, soru sorulduğundan beri değişmiş ya da silinmiş.",
+      job_gone: "Bu iş artık çalışmıyor.",
+    },
   },
 };
 
@@ -1639,7 +1740,10 @@ const state = {
   globalStats: null,
   folderFilter: "ALL",
   kindFilter: "ALL",
-  search: "",
+  search: "",          // of the live stream; the other tabs have their own
+  find: { room: "", logs: "" },
+  online: null,        // null until the first connection
+  loadError: false,    // the selected conversation could not be loaded
   autoScroll: true,
   collapsedCards: new Set(),
   runningJobsCount: 0,
@@ -1647,6 +1751,7 @@ const state = {
   liveSeen: new Map(),  // turn_id -> last time /api/live reported it running
   npmLogs: [],
   selectedLog: null,
+  logText: "",
   rooms: [],
   roomCaps: { claude_mode: "mcp", allowed_roots: [] },
   selectedRoom: null,
@@ -1660,6 +1765,42 @@ const state = {
 };
 
 function t(k) { return (I18N[state.lang] || I18N.en)[k] || k; }
+const locale = () => state.lang === "tr" ? "tr-TR" : "en-US";
+
+// An error the server gave, in the viewer's language if it has a code we know.
+function errorText(data, status) {
+  const text = Object.hasOwn(t("errors"), data.code || "") && t("errors")[data.code];
+  if (!text) return data.error || `HTTP ${status}`;
+  return text.replace(/\{(\w+)\}/g, (_, k) => {
+    const v = (data.values || {})[k];
+    if (k === "agent") return agentName(v);
+    return typeof v === "number" ? `${Math.ceil(v / 1000).toLocaleString(locale())} KB` : String(v ?? "");
+  });
+}
+
+// Every change the user makes goes through here. Never throws: { data } or { error, code }.
+async function post(path, body = {}) {
+  try {
+    const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const data = await r.json().catch(() => ({}));
+    return r.ok ? { data } : { error: errorText(data, r.status), code: data.code };
+  } catch (_) { return { error: t("notReached") }; }
+}
+const roomPath = (room, what) => `/api/rooms/${encodeURIComponent(room)}/${what}`;
+
+// Redraws part of the page and gives the keyboard focus back to the control that had it.
+function keepFocus(box, draw) {
+  const had = box.contains(document.activeElement) && document.activeElement;
+  draw();
+  if (!had || had.isConnected) return;
+  const same = (el) => el.id === had.id && ["conv", "act", "seq", "id", "agent", "field", "target"].every(k => el.dataset[k] === had.dataset[k]);
+  [...box.querySelectorAll(had.tagName)].find(same)?.focus({ preventScroll: true });
+}
+function setHtml(box, html) {
+  if (box._html === html) return;
+  keepFocus(box, () => { box.innerHTML = html; });
+  box._html = html;
+}
 
 // Why an agent wrote no reply, in the viewer's language (the same as no_reply_text in backends.py).
 function noReplyText(info) {
@@ -1704,6 +1845,8 @@ const els = {
   sidebarResizer: document.getElementById("sidebarResizer"),
   toggleSidebarBtn: document.getElementById("toggleSidebarBtn"),
   shell: document.getElementById("shell"),
+  offlineBar: document.getElementById("offlineBar"),
+  filterWrap: document.getElementById("filterWrap"),
   navBackdrop: document.getElementById("navBackdrop"),
   kpiGrid: document.getElementById("kpiGrid"),
   stream: document.getElementById("stream"),
@@ -1755,24 +1898,37 @@ const NARROW = window.matchMedia("(max-width: 900px)");
 function setNavOpen(open) {  // the sidebar as a drawer, on narrow screens only
   if (els.shell.classList.contains("nav-open") === open) return;
   els.shell.classList.toggle("nav-open", open);
-  els.toggleSidebarBtn.setAttribute("aria-expanded", String(open));
+  document.querySelector(".main").inert = open;  // it lies behind the menu
+  syncMenuButton();
   (open ? els.tabStream : els.toggleSidebarBtn).focus();
+}
+function syncMenuButton() {
+  const open = NARROW.matches ? els.shell.classList.contains("nav-open") : !els.sidebar.classList.contains("collapsed");
+  els.toggleSidebarBtn.setAttribute("aria-expanded", String(open));
+}
+function setSidebarWidth(w, save) {
+  w = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, w));
+  document.documentElement.style.setProperty("--sidebar-w", `${w}px`);
+  els.sidebarResizer.setAttribute("aria-valuenow", String(w));
+  if (save) localStorage.setItem("agy_sidebar_w", String(w));
 }
 function initSidebarControls() {
   const savedW = Number(localStorage.getItem("agy_sidebar_w"));
-  if (savedW >= SIDEBAR_MIN && savedW <= SIDEBAR_MAX) {
-    document.documentElement.style.setProperty("--sidebar-w", `${savedW}px`);
-  }
+  els.sidebarResizer.setAttribute("aria-valuemin", String(SIDEBAR_MIN));
+  els.sidebarResizer.setAttribute("aria-valuemax", String(SIDEBAR_MAX));
+  setSidebarWidth(savedW >= SIDEBAR_MIN && savedW <= SIDEBAR_MAX ? savedW : SIDEBAR_DEFAULT);
   if (localStorage.getItem("agy_sidebar_collapsed") === "1") {
     els.sidebar.classList.add("collapsed");
   }
+  syncMenuButton();
   els.toggleSidebarBtn.onclick = () => {
     if (NARROW.matches) { setNavOpen(!els.shell.classList.contains("nav-open")); return; }
     const collapsed = els.sidebar.classList.toggle("collapsed");
     localStorage.setItem("agy_sidebar_collapsed", collapsed ? "1" : "0");
+    syncMenuButton();
   };
   els.navBackdrop.onclick = () => setNavOpen(false);
-  NARROW.addEventListener("change", () => setNavOpen(false));
+  NARROW.addEventListener("change", () => { setNavOpen(false); syncMenuButton(); });
   let dragging = false;
   els.sidebarResizer.addEventListener("mousedown", (e) => {
     e.preventDefault();
@@ -1783,8 +1939,7 @@ function initSidebarControls() {
   });
   window.addEventListener("mousemove", (e) => {
     if (!dragging) return;
-    const w = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, e.clientX));
-    document.documentElement.style.setProperty("--sidebar-w", `${w}px`);
+    setSidebarWidth(e.clientX);
   });
   window.addEventListener("mouseup", () => {
     if (!dragging) return;
@@ -1793,11 +1948,16 @@ function initSidebarControls() {
     els.sidebarResizer.classList.remove("active");
     document.body.style.cursor = "";
     const cur = parseInt(getComputedStyle(els.sidebar).width, 10);
-    if (!isNaN(cur)) localStorage.setItem("agy_sidebar_w", String(cur));
+    if (!isNaN(cur)) setSidebarWidth(cur, true);
+  });
+  els.sidebarResizer.addEventListener("keydown", (e) => {
+    const step = { ArrowLeft: -16, ArrowRight: 16 }[e.key];
+    if (!step && e.key !== "Home") return;
+    e.preventDefault();
+    setSidebarWidth(step ? Number(els.sidebarResizer.getAttribute("aria-valuenow")) + step : SIDEBAR_DEFAULT, true);
   });
   els.sidebarResizer.addEventListener("dblclick", () => {
-    document.documentElement.style.setProperty("--sidebar-w", `${SIDEBAR_DEFAULT}px`);
-    localStorage.setItem("agy_sidebar_w", String(SIDEBAR_DEFAULT));
+    setSidebarWidth(SIDEBAR_DEFAULT, true);
   });
 }
 initSidebarControls();
@@ -1872,6 +2032,11 @@ function renderMarkdown(md) {
 // Show `parts` (one HTML string per element) in `box`, touching only the elements that
 // changed. Rebuilding everything would drop the user's text selection, focus and scroll.
 function patchList(box, parts) {
+  let changed;
+  keepFocus(box, () => { changed = patchParts(box, parts); });
+  return changed;
+}
+function patchParts(box, parts) {
   parts = parts.map(p => p.trim());
   const old = box._parts && box.children.length === box._parts.length ? box._parts : null;
   if (!old) {
@@ -1921,7 +2086,8 @@ function hasSelectionIn(box) {
 }
 
 function copyToClipboard(btn, text) {
-  navigator.clipboard?.writeText(text).then(() => {
+  const copying = navigator.clipboard ? navigator.clipboard.writeText(text) : Promise.reject();
+  copying.then(() => {
     // Remember the label once, so a second click can't restore "Copied" as the label.
     if (btn.dataset.label === undefined) btn.dataset.label = btn.textContent;
     btn.textContent = t("copied");
@@ -1930,7 +2096,7 @@ function copyToClipboard(btn, text) {
       btn.textContent = btn.dataset.label;
       delete btn.dataset.label;
     }, 1400);
-  });
+  }, () => notify(t("copyFailed")));
 }
 
 function toggleCollapse(seq) {
@@ -1942,7 +2108,11 @@ function toggleCollapse(seq) {
 async function cancelJob(btn, jobId) {
   btn.disabled = true;
   btn.textContent = t("cancelling");
-  try { await fetch(`/api/jobs/${encodeURIComponent(jobId)}/cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" }); } catch (_) {}
+  const { error } = await post(`/api/jobs/${encodeURIComponent(jobId)}/cancel`);
+  if (!error) return;
+  btn.disabled = false;
+  btn.textContent = t("cancelJob");
+  notify(error);
 }
 
 // Buttons inside rendered messages say what they do in data-act and which message they
@@ -2037,6 +2207,10 @@ function getFilteredEvents() {
 function updateLabels() {
   // Browsers offer to translate by this; it must match the language actually shown.
   document.documentElement.lang = state.lang;
+  updateTitle();
+  els.statusText.textContent = t(state.online === null ? "connecting" : state.online ? "live" : "reconnecting");
+  if (els.offlineBar.textContent) els.offlineBar.textContent = t("offline");
+  if (state.tab !== "stream") els.crumbText.textContent = t(state.tab === "room" ? "tabRoom" : "tabLogs");
   els.tabStreamLbl.textContent = t("tabStream");
   els.tabRoomLbl.textContent = t("tabRoom");
   els.tabLogsLbl.textContent = t("tabLogs");
@@ -2056,7 +2230,8 @@ function updateLabels() {
   renderRoomPicks();
   els.roomInput.placeholder = t("roomInputPh");
   els.sidebarTitle.textContent = t("conversations");
-  els.searchInput.placeholder = t("searchPh");
+  const searchPh = t({ stream: "searchPh", room: "searchRoomPh", logs: "searchLogPh" }[state.tab]);
+  els.searchInput.placeholder = searchPh;
   els.filterBtnLbl.textContent = t("filter");
   els.folderLbl.textContent = t("folder");
   els.kindLbl.textContent = t("eventType");
@@ -2066,22 +2241,27 @@ function updateLabels() {
   els.langBtn.textContent = state.lang.toUpperCase();
   for (const [el, key] of [
     [els.toggleSidebarBtn, "menuTip"], [els.langBtn, "langTip"], [els.themeBtn, "themeTip"], [els.autoScrollBtn, "autoScrollTip"],
+    [els.sidebarResizer, "resizerTip"],
   ]) { el.title = t(key); if (el !== els.autoScrollBtn) el.setAttribute("aria-label", t(key)); }
-  els.searchInput.setAttribute("aria-label", t("searchPh"));
+  els.autoScrollBtn.setAttribute("aria-pressed", String(state.autoScroll));
+  els.searchInput.setAttribute("aria-label", searchPh);
+  els.roomFeed.setAttribute("aria-label", t("tabRoom"));
+  els.npmLogContent.setAttribute("aria-label", t("tabLogs"));
+  els.roomTargetSeg.setAttribute("aria-label", t("roomTargets"));
   els.roomInput.setAttribute("aria-label", t("roomInputPh"));
   els.roomSelect.setAttribute("aria-label", t("tabRoom"));
   els.npmLogSelect.setAttribute("aria-label", t("tabLogs"));
   els.filterBtn.setAttribute("aria-label", t("filter"));
   els.exportBtn.setAttribute("aria-label", t("exportMd"));
   els.refreshLogBtn.textContent = t("refresh");
-  els.copyLogBtn.textContent = t("copy");
+  if (els.copyLogBtn.dataset.label === undefined) els.copyLogBtn.textContent = t("copy");
 
   const curKind = state.kindFilter;
-  els.kindFilter.innerHTML = `
+  setHtml(els.kindFilter, `
     <option value="ALL">${t("allKinds")}</option>
     <option value="ERRORS">${t("errorsOnly")}</option>
     <option value="FALLBACKS">${t("fallbacksOnly")}</option>
-  `;
+  `);
   els.kindFilter.value = curKind;
 
   const activeFilters = (state.folderFilter !== "ALL" ? 1 : 0) + (state.kindFilter !== "ALL" ? 1 : 0);
@@ -2093,7 +2273,7 @@ function renderFolderFilter() {
   const folders = state.convFolders;
   let html = `<option value="ALL">${t("allFolders")}</option>`;
   for (const f of folders) html += `<option value="${escHtml(f)}">${escHtml(f)}</option>`;
-  els.folderFilter.innerHTML = html;
+  setHtml(els.folderFilter, html);
   els.folderFilter.value = folders.includes(state.folderFilter) ? state.folderFilter : "ALL";
 }
 
@@ -2113,12 +2293,12 @@ function renderKPIs(eventsForStats) {
   const avgS = elapsedN > 0 ? (elapsedSum / elapsedN).toFixed(1) : "0.0";
   const msgSub = `${sessionsCount} ${t("sessions")}`;
   const gs = state.globalStats;
-  const allTimeTok = gs ? ` · ${(gs.total_tokens || 0).toLocaleString()} ${t("totalAll")}` : "";
+  const allTimeTok = gs ? ` · ${(gs.total_tokens || 0).toLocaleString(locale())} ${t("totalAll")}` : "";
 
   els.kpiGrid.innerHTML = `
     <div class="kpi">
       <div class="kpi-label">${t("kpiTokens")}</div>
-      <div class="kpi-val">${tokens.toLocaleString()}</div>
+      <div class="kpi-val">${tokens.toLocaleString(locale())}</div>
       <div class="kpi-sub">${cachePct}% ${t("kpiCache")}${escHtml(allTimeTok)}</div>
     </div>
     <div class="kpi">
@@ -2144,7 +2324,7 @@ function fmtConvDate(iso) {
   const d = new Date(iso);
   if (isNaN(d.getTime())) return iso;
   const sameDay = d.toDateString() === new Date().toDateString();
-  return sameDay ? fmtTime(iso) : d.toLocaleDateString(state.lang === "tr" ? "tr-TR" : "en-US", {
+  return sameDay ? fmtTime(iso) : d.toLocaleDateString(locale(), {
     day: "2-digit", month: "short",
   });
 }
@@ -2179,7 +2359,6 @@ function renderSidebar() {
   }
   if (!selectedLabel && state.selectedConv) selectedLabel = shortConvId(state.selectedConv);
   if (state.tab === "stream") els.crumbText.textContent = selectedLabel || t("conversations");
-  const focused = els.convList.contains(document.activeElement) ? document.activeElement.dataset.conv : null;
   patchList(els.convList, parts);
   els.convList.querySelectorAll(".conv-item").forEach(el => {
     el.onclick = () => {
@@ -2188,7 +2367,6 @@ function renderSidebar() {
       if (state.tab !== "stream") switchTab("stream");
       setNavOpen(false);
     };
-    if (focused && el.dataset.conv === focused && document.activeElement !== el) el.focus();
   });
   const moreBtn = document.getElementById("showMoreConvBtn");
   if (moreBtn) moreBtn.onclick = () => { state.convLimit += 10; refreshConversations(); };
@@ -2215,7 +2393,8 @@ function render() {
   renderKPIs(filtered);
 
   if (filtered.length === 0) {
-    patchList(els.stream, [`<div class="empty"><h3>${t("emptyTitle")}</h3><p>${t("emptyBody")}</p></div>`]);
+    const why = state.loadError ? "notLoaded" : state.search.trim() || state.kindFilter !== "ALL" || state.folderFilter !== "ALL" ? "noMatches" : "";
+    patchList(els.stream, [`<div class="empty">${why ? `<p>${t(why)}</p>` : `<h3>${t("emptyTitle")}</h3><p>${t("emptyBody")}</p>`}</div>`]);
     return;
   }
 
@@ -2238,16 +2417,16 @@ function render() {
       const model = ev.model && ev.model !== "default" && ev.model !== "varsayılan" ? ev.model : "";
       const target = ev.agent && ev.agent !== "agy" ? [agent.name, model].filter(Boolean).join(" · ") : model;
       if (target) badges.push(`<span class="badge" title="${escHtml(t("targetTip"))}">${t("target")}: ${escHtml(target)}</span>`);
-      if (ev.effort) badges.push(`<span class="badge" title="Reasoning effort">effort: ${escHtml(ev.effort)}</span>`);
+      if (ev.effort) badges.push(`<span class="badge" title="${escHtml(t("effortTip"))}">effort: ${escHtml(ev.effort)}</span>`);
     } else if (ev.model) {
       badges.push(`<span class="badge">${escHtml(ev.model)}</span>`);
     }
     if (ev.status) badges.push(`<span class="badge ${ev.status === "SUCCESS" ? "ok" : "err"}">${escHtml(ev.status)}</span>`);
     if (typeof ev.elapsed_s === "number") badges.push(`<span class="badge">${ev.elapsed_s.toFixed(1)}s</span>`);
-    if (typeof ev.tokens === "number") badges.push(`<span class="badge">${ev.tokens.toLocaleString()} tok</span>`);
+    if (typeof ev.tokens === "number") badges.push(`<span class="badge">${ev.tokens.toLocaleString(locale())} tok</span>`);
     if (typeof ev.steps === "number" && ev.steps > 0) badges.push(`<span class="badge">${ev.steps} ${t("stepsDone")}</span>`);
     if (ev.conversation_id) {
-      badges.push(`<span class="badge clickable" title="Copy conversation_id" data-act="copy-id" role="button" tabindex="0" data-id="${escHtml(ev.conversation_id)}">${escHtml(ev.conversation_id.slice(0, 8))}</span>`);
+      badges.push(`<span class="badge clickable" title="${escHtml(t("copyIdTip"))}" data-act="copy-id" role="button" tabindex="0" data-id="${escHtml(ev.conversation_id)}">${escHtml(ev.conversation_id.slice(0, 8))}</span>`);
     }
 
     if (ev.refused) badges.push(`<span class="badge" title="${escHtml(`${t("refusedTip")} ${ev.refused}`)}">${escHtml(t("refused"))}</span>`);
@@ -2377,6 +2556,10 @@ setInterval(pollLive, 3000);
 // Folder permission requests from any bridge. Drawn only when the set changes, so a click
 // never lands on a button that was just replaced.
 let permissionSig = "";
+let permissionCount = 0;
+function updateTitle() {
+  document.title = (permissionCount ? `(${permissionCount}) ` : "") + `Parlens · ${t("pageTitle")}`;
+}
 let permissionDrawnAt = 0;
 async function pollPermissions() {
   let requests;
@@ -2389,8 +2572,9 @@ async function pollPermissions() {
   if (sig === permissionSig) return;
   permissionSig = sig;
   permissionDrawnAt = Date.now();
-  document.title = (requests.length ? `(${requests.length}) ` : "") + "Parlens · Live Viewer";
-  els.permissionBar.innerHTML = requests.map(q => `
+  permissionCount = requests.length;
+  updateTitle();
+  const html = requests.map(q => `
     <div class="perm">
       <div class="perm-text">
         <span class="role from-${callerKind(q)}">${roleMark("caller", callerKind(q))}${escHtml(callerName(q))}</span>
@@ -2404,6 +2588,7 @@ async function pollPermissions() {
         <button class="btn sm destructive" data-act="permission" data-id="${escHtml(q.id)}" data-decision="deny">${escHtml(t("permDeny"))}</button>
       </div>
     </div>`).join("");
+  els.permissionBar.innerHTML = html;
 }
 setInterval(pollPermissions, 2000);
 pollPermissions();
@@ -2413,17 +2598,9 @@ async function answerPermission(btn) {
   if (Date.now() - permissionDrawnAt < 500) return;
   const box = btn.closest(".perm");
   box.querySelectorAll("button").forEach(b => { b.disabled = true; });
-  try {
-    const r = await fetch(`/api/permissions/${encodeURIComponent(btn.dataset.id)}`, {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ decision: btn.dataset.decision }),
-    });
-    if (!r.ok && r.status !== 404) {
-      box.querySelector(".perm-note").textContent = (await r.json()).error || `HTTP ${r.status}`;
-      box.querySelectorAll("button").forEach(b => { b.disabled = false; });
-      return;
-    }
-  } catch (_) {
+  const { error, code } = await post(`/api/permissions/${encodeURIComponent(btn.dataset.id)}`, { decision: btn.dataset.decision });
+  if (error && code !== "permission_gone") {
+    box.querySelector(".perm-note").textContent = error;
     box.querySelectorAll("button").forEach(b => { b.disabled = false; });
     return;
   }
@@ -2445,14 +2622,21 @@ async function pollJobs() {
 }
 setInterval(pollJobs, 3000);
 
+function renderNpmLog() {
+  const q = state.find.logs.trim().toLowerCase();
+  const lines = q ? state.logText.split("\n").filter(l => l.toLowerCase().includes(q)) : null;
+  els.npmLogContent.textContent = !state.npmLogs.length ? t("noLogs") : !lines ? state.logText : lines.length ? lines.join("\n") : t("noMatches");
+}
+
 async function loadNpmLogs() {
   try {
     const r = await fetch("/api/npm-logs");
-    if (!r.ok) return;
+    if (!r.ok) throw new Error();
     state.npmLogs = await r.json();
     if (!state.npmLogs.length) {
+      state.logText = "";
       els.npmLogSelect.innerHTML = `<option value="">${t("noLogs")}</option>`;
-      els.npmLogContent.textContent = t("noLogs");
+      renderNpmLog();
       return;
     }
     if (!state.selectedLog || !state.npmLogs.some(l => l.name === state.selectedLog)) {
@@ -2463,18 +2647,24 @@ async function loadNpmLogs() {
     ).join("");
     els.npmLogSelect.value = state.selectedLog;
     await fetchSelectedNpmLog();
-  } catch (_) {}
+  } catch (_) { els.npmLogContent.textContent = t("notLoaded"); }
 }
 
 async function fetchSelectedNpmLog() {
-  if (!state.selectedLog) return;
+  const name = state.selectedLog;
+  if (!name) return;
   try {
-    const r = await fetch(`/api/npm-logs/${encodeURIComponent(state.selectedLog)}`);
-    if (r.ok) {
-      els.npmLogContent.textContent = await r.text();
-      els.npmLogContent.scrollTop = els.npmLogContent.scrollHeight;
-    }
-  } catch (_) {}
+    const r = await fetch(`/api/npm-logs/${encodeURIComponent(name)}`);
+    if (!r.ok) throw new Error();
+    const text = await r.text();
+    if (state.selectedLog !== name) return;  // another one was chosen meanwhile
+    state.logText = text;
+    renderNpmLog();
+    els.npmLogContent.scrollTop = els.npmLogContent.scrollHeight;
+  } catch (_) {
+    state.logText = "";
+    els.npmLogContent.textContent = t("notLoaded");
+  }
 }
 
 function switchTab(tab) {
@@ -2488,11 +2678,13 @@ function switchTab(tab) {
   els.streamSection.style.display = tab === "stream" ? "block" : "none";
   els.roomSection.classList.toggle("active", tab === "room");
   els.logsSection.classList.toggle("active", tab === "logs");
+  els.filterWrap.style.display = tab === "stream" ? "" : "none";
+  setFilterOpen(false);
+  els.searchInput.value = tab === "stream" ? state.search : state.find[tab];
+  updateLabels();
   if (tab === "logs") {
-    els.crumbText.textContent = t("tabLogs");
     loadNpmLogs();
   } else if (tab === "room") {
-    els.crumbText.textContent = t("tabRoom");
     loadRooms();
   } else {
     render();
@@ -2568,12 +2760,12 @@ function renderRoomMembers() {
   if (sig === roomMembersSig) return;
   roomMembersSig = sig;
   if (!members.length) {
-    els.roomMembers.innerHTML = "";
-    els.roomTargetSeg.innerHTML = "";
+    setHtml(els.roomMembers, "");
+    setHtml(els.roomTargetSeg, "");
     els.roomHint.textContent = "";
     return;
   }
-  els.roomMembers.innerHTML = members.map(id => {
+  setHtml(els.roomMembers, members.map(id => {
     const warning = agentWarning(id);
     return `<span class="member">${agentMark(id)}${escHtml(agentName(id))}` +
       (warning ? `<span class="warn" role="img" title="${escHtml(warning)}" aria-label="${escHtml(warning)}">⚠</span>` : "") +
@@ -2581,14 +2773,14 @@ function renderRoomMembers() {
       `</span>`;
   }).join("") + others.map(a =>
     `<button class="member join" data-agent="${escHtml(a.id)}" title="${escHtml(ta("roomJoin", agentName(a.id)))}">+ ${escHtml(agentName(a.id))}</button>`
-  ).join("");
+  ).join(""));
   els.roomMembers.querySelectorAll("button").forEach(b => {
     b.onclick = () => changeRoomMember(b.dataset.agent, b.classList.contains("join"));
   });
   const targets = [...members.map(id => [id, `@${id}`]), ["all", "@all"], ["none", t("roomNote")]];
-  els.roomTargetSeg.innerHTML = targets.map(([id, label]) =>
+  setHtml(els.roomTargetSeg, targets.map(([id, label]) =>
     `<button data-target="${escHtml(id)}" aria-pressed="${active(id)}" class="${active(id) ? "active" : ""}">${escHtml(label)}</button>`
-  ).join("");
+  ).join(""));
   els.roomTargetSeg.querySelectorAll("button").forEach(b => {
     b.onclick = () => { state.roomTarget = b.dataset.target; renderRoomMembers(); };
   });
@@ -2613,15 +2805,8 @@ els.roomInput.addEventListener("input", () => renderRoomMembers());
 async function changeRoomMember(agent, member) {
   const room = state.selectedRoom;
   if (!room) return;
-  try {
-    const r = await fetch(`/api/rooms/${encodeURIComponent(room)}/members`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ agent, member }),
-    });
-    const data = await r.json();
-    if (!r.ok) notify(data.error || `HTTP ${r.status}`);
-  } catch (_) {}
+  const { error } = await post(roomPath(room, "members"), { agent, member });
+  if (error) notify(error);
   await loadRoomMessages();
   renderRoomFeed(true);
 }
@@ -2635,18 +2820,17 @@ function renderRoomPicks() {
     state.roomPicks = new Set(usual.length >= 2 ? usual : usable.slice(0, 2));
   }
   const picks = state.roomPicks || new Set();
-  els.roomAgentPicks.innerHTML = agents.map(a => {
+  setHtml(els.roomAgentPicks, agents.map(a => {
     const can = a.installed || a.id === "claude";
     const note = a.installed ? "" : ` (${t("roomNotInstalled")})`;
     return `<button type="button" class="member pick" data-agent="${escHtml(a.id)}" aria-pressed="${picks.has(a.id)}"` +
       `${can ? "" : " disabled"} title="${escHtml(agentWarning(a.id))}">${agentMark(a.id)}${escHtml(agentName(a.id) + note)}</button>`;
-  }).join("") + (picks.size < 2 ? `<span class="note">${escHtml(t("roomAgentsMin"))}</span>` : "");
+  }).join("") + (picks.size < 2 ? `<span class="note">${escHtml(t("roomAgentsMin"))}</span>` : ""));
   els.createRoomBtn.disabled = picks.size < 2;
   els.roomAgentPicks.querySelectorAll("button").forEach(b => {
     b.onclick = () => {
       if (!picks.delete(b.dataset.agent)) picks.add(b.dataset.agent);
       renderRoomPicks();
-      els.roomAgentPicks.querySelector(`[data-agent="${b.dataset.agent}"]`).focus();
     };
   });
 }
@@ -2664,8 +2848,11 @@ function renderRoomSettings() {
   roomSettingsSig = sig;
   if (!meta || !meta.agents) { box.style.display = "none"; box.innerHTML = ""; return; }
   box.style.display = "flex";
+  const reload = `<button class="btn sm ghost" id="roomOptsRefresh" title="${escHtml(t("roomRefreshModels"))}" aria-label="${escHtml(t("roomRefreshModels"))}" style="height:26px;padding:0 7px">↻</button>`;
   if (!opts) {
-    box.innerHTML = `<span class="rs-hint" style="margin-left:0">${escHtml(t("roomSettingsLoading"))}</span>`;
+    const loading = state.roomOptionsLoading;
+    box.innerHTML = `<span class="rs-hint" style="margin-left:0">${escHtml(t(loading ? "roomSettingsLoading" : "roomOptionsFailed"))}</span>${loading ? "" : reload}`;
+    if (!loading) document.getElementById("roomOptsRefresh").onclick = () => loadRoomOptions(true);
     return;
   }
   const modeLabels = t("roomModeLabels");
@@ -2708,9 +2895,9 @@ function renderRoomSettings() {
     </span>`;
   });
 
-  box.innerHTML = `${rows.join("")}
-    <button class="btn sm ghost" id="roomOptsRefresh" title="${escHtml(t("roomRefreshModels"))}" style="height:26px;padding:0 7px">↻</button>
-    <span class="rs-hint">${escHtml(t("roomSettingsHint"))}</span>`;
+  keepFocus(box, () => {
+    box.innerHTML = `${rows.join("")}${reload}<span class="rs-hint">${escHtml(t("roomSettingsHint"))}</span>`;
+  });
   box.querySelectorAll("select[data-agent]").forEach(sel => { sel.onchange = () => onRoomSettingChange(sel); });
   const rb = document.getElementById("roomOptsRefresh");
   if (rb) rb.onclick = () => loadRoomOptions(true);
@@ -2733,19 +2920,15 @@ async function onRoomSettingChange(sel) {
   } else {
     body[field] = sel.value;
   }
-  sel.blur();
-  try {
-    const r = await fetch(`/api/rooms/${encodeURIComponent(meta.room_id)}/settings`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    const data = await r.json();
-    if (!r.ok) notify(data.error || `HTTP ${r.status}`);
-  } catch (_) {}
+  sel.blur();  // the bar is not redrawn while one of its menus has the focus
+  const { error } = await post(roomPath(meta.room_id, "settings"), body);
   roomSettingsSig = "";
   await loadRoomMessages();
   renderRoomFeed(true);
+  if (error) notify(error);
+  else if (document.activeElement === document.body) {
+    els.roomSettings.querySelector(`select[data-agent="${agent}"][data-field="${field}"]`)?.focus();
+  }
 }
 
 // A bridge's fallback viewer has no rooms (they run in the Parlens service).
@@ -2755,7 +2938,17 @@ function setRoomsAvailable(on) {
   if (composer) composer.style.display = on ? "" : "none";
   els.newRoomToggleBtn.disabled = !on;
   els.roomMembers.style.display = on ? "" : "none";
-  if (!on) els.newRoomForm.classList.remove("open");
+  if (!on) openRoomForm(false);
+}
+function openRoomForm(open) {
+  els.newRoomForm.classList.toggle("open", open);
+  els.newRoomToggleBtn.setAttribute("aria-expanded", String(open));
+}
+
+// Instead of the messages, when the rooms can't be shown.
+function roomFeedError(error) {
+  roomFeedSig = "";
+  patchList(els.roomFeed, [`<div class="empty"><h3>${t("tabRoom")}</h3><p style="overflow-wrap:anywhere">${escHtml(error)}</p></div>`]);
 }
 
 async function loadRooms() {
@@ -2763,8 +2956,7 @@ async function loadRooms() {
   try {
     const r = await fetch("/api/rooms");
     if (!r.ok) {
-      const error = (await r.json()).error || `HTTP ${r.status}`;
-      patchList(els.roomFeed, [`<div class="empty"><h3>${t("tabRoom")}</h3><p style="overflow-wrap:anywhere">${escHtml(error)}</p></div>`]);
+      roomFeedError(errorText(await r.json(), r.status));
       return;
     }
     const data = await r.json();
@@ -2793,7 +2985,7 @@ async function loadRooms() {
     ).join("");
     els.roomSelect.value = state.selectedRoom;
     await loadRoomMessages();
-  } catch (_) {}
+  } catch (_) { roomFeedError(t("notReached")); }
 }
 
 async function loadRoomMessages() {
@@ -2804,7 +2996,15 @@ async function loadRoomMessages() {
     const known = state.roomMeta && state.roomMeta.room_id === room ? state.roomMessages : [];
     const since = known.length ? known[known.length - 1]._seq : 0;
     const r = await fetch(`/api/rooms/${encodeURIComponent(room)}/messages?since_seq=${since}`);
-    if (!r.ok) return;
+    if (r.status === 404 && state.selectedRoom === room) {  // deleted, maybe in another window
+      state.selectedRoom = null;
+      loadRooms();
+      return;
+    }
+    if (!r.ok) {
+      if (state.selectedRoom === room) roomFeedError(errorText(await r.json(), r.status));
+      return;
+    }
     const data = await r.json();
     if (state.selectedRoom !== room) return;  // another room was opened meanwhile
     const have = state.roomMeta && state.roomMeta.room_id === room ? state.roomMessages : [];
@@ -2826,7 +3026,7 @@ function roomFeedSignature() {
   return [
     state.selectedRoom, state.lang, state.roomMessages.length, state.roomsAvailable ? 1 : 0,
     last ? last._seq : 0, JSON.stringify(state.roomBusy),
-    JSON.stringify((state.roomMeta && state.roomMeta.queued) || {}),
+    JSON.stringify((state.roomMeta && state.roomMeta.queued) || {}), state.find.room,
   ].join("|");
 }
 
@@ -2849,7 +3049,25 @@ function roomNoteText(m) {
   if (m.no_reply) return noReplyText(m.no_reply);
   if (m.agent && typeof m.member === "boolean") return ta(m.member ? "roomJoined" : "roomLeft", agentName(m.agent));
   if (m.agent && m.absent) return ta("roomAbsent", agentName(m.agent));
+  if (m.agent && m.settings) {
+    return ta("roomSettingsNote", agentName(m.agent)).replace("{s}", () => Object.entries(m.settings).map(([k, v]) => `${k} ${v || t("roomModelDefault")}`).join(", "));
+  }
+  if (m.waiting_desktop) return t("roomWaitingDesktop");
+  if (m.agent && m.failed) {
+    return ta("roomFailed", agentName(m.agent)).replace("{r}", () => m.reason) + (m.partial_above ? ` ${t("roomPartialAbove")}` : "");
+  }
   return m.text;
+}
+
+function roomSender(m) {
+  if (m.sender === "system") return "Parlens";
+  if (m.sender === "guest") return callerName({ caller: m });
+  return !m.sender || m.sender === "user" ? t("you") : agentName(m.sender === "antigravity" ? "agy" : m.sender);
+}
+function visibleRoomMessages() {
+  const q = state.find.room.trim().toLowerCase();
+  if (!q) return state.roomMessages;
+  return state.roomMessages.filter(m => `${roomSender(m)} ${m.sender === "system" ? roomNoteText(m) : m.text || ""} ${m.model || ""}`.toLowerCase().includes(q));
 }
 
 function renderRoomFeedDom() {
@@ -2864,7 +3082,9 @@ function renderRoomFeedDom() {
     return;
   }
   const parts = [];
-  for (const m of state.roomMessages) {
+  const messages = visibleRoomMessages();
+  if (!messages.length && state.roomMessages.length) parts.push(`<div class="empty"><p>${t("noMatches")}</p></div>`);
+  for (const m of messages) {
     const sender = m.sender || "user";
     if (sender === "system") {
       parts.push(`
@@ -2879,7 +3099,7 @@ function renderRoomFeedDom() {
     const kind = guest ? callerKind({ caller: m }) : "";
     const alignCls = sender === "user" ? "msg-user" : (guest ? `msg-caller from-${kind}` : agentCard(agent));
     const mark = sender === "user" ? roleMark("user") : (guest ? roleMark("caller", kind) : agentMark(agent));
-    const label = sender === "user" ? t("you") : escHtml(guest ? callerName({ caller: m }) : agentName(agent));
+    const label = escHtml(roomSender(m));
     const badges = [];
     if (guest) badges.push(`<span class="badge" title="${escHtml(t("roomGuestTip"))}">${escHtml(t("roomGuest"))}</span>`);
     if (sender === "user" && state.roomMeta && state.roomMeta.queued) {
@@ -2887,7 +3107,7 @@ function renderRoomFeedDom() {
       const who = Object.keys(q).filter(a => (q[a] || []).includes(m.id)).map(agentName);
       const to = Array.isArray(m.targets) ? m.targets.map(agentName).join(", ") || t("roomNote") : "";
       if (to) badges.push(`<span class="badge">${m.targets.length ? "→ " : ""}${escHtml(to)}</span>`);
-      if (who.length) badges.push(`<span class="badge" title="${escHtml(t("roomQueuedTip"))}" style="border-color:rgba(245,158,11,.45);color:#f59e0b">⏳ ${escHtml(t("roomQueued"))} ${escHtml(who.join(", "))}</span>`);
+      if (who.length) badges.push(`<span class="badge wait" title="${escHtml(t("roomQueuedTip"))}">⏳ ${escHtml(t("roomQueued"))} ${escHtml(who.join(", "))}</span>`);
     }
     if (m.model) badges.push(`<span class="badge">${escHtml(m.model)}</span>`);
     if (m.partial) badges.push(`<span class="badge err" title="${escHtml(t("roomPartialTip"))}">${escHtml(t("roomPartial"))}</span>`);
@@ -2907,7 +3127,7 @@ function renderRoomFeedDom() {
     `);
   }
   const liveLine = (agent) =>
-    `<div class="card-body room-live" translate="no" data-agent="${agent}" style="padding:6px 12px;font-size:12px;color:var(--muted)"></div>`;
+    `<div class="card-body room-live" translate="no" aria-live="off" data-agent="${agent}" style="padding:6px 12px;font-size:12px;color:var(--muted)"></div>`;
   for (const id of working) {
     parts.push(`<article class="card pending ${agentCard(id)}"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${escHtml(ta("working", agentName(id)))}</span></div>${liveLine(id)}</article>`);
   }
@@ -2929,7 +3149,7 @@ function updateRoomLive() {
     if (idle >= 10) parts.push(`${t("lastSignal")}: ${fmtDur(idle)} ${t("ago")}`);
     el.textContent = parts.join(" · ");
     // Amber once half of the watchdog window has passed in silence (e.g. long thinking).
-    el.style.color = limit && idle > limit / 2 ? "#f59e0b" : "var(--muted)";
+    el.style.color = limit && idle > limit / 2 ? "var(--warn-text)" : "var(--muted)";
   });
 }
 
@@ -2981,10 +3201,12 @@ async function selectConversation(key, followLatest = false) {
   state.events = [];
   state.seenSeq = new Set();
   state.loadingConv = true;
+  state.loadError = false;
   render();
   try {
     const r = await fetch(`/api/conversations/${encodeURIComponent(key)}/events`);
-    const evs = r.ok ? await r.json() : [];
+    if (!r.ok) throw new Error();
+    const evs = await r.json();
     if (state.selectedConv !== key) return;  // user clicked elsewhere meanwhile
     // Merge with anything SSE already delivered for this conversation while loading.
     for (const ev of evs) {
@@ -2993,7 +3215,7 @@ async function selectConversation(key, followLatest = false) {
       state.events.push(ev);
     }
     state.events.sort((a, b) => (a._seq || 0) - (b._seq || 0));
-  } catch (_) {}
+  } catch (_) { if (state.selectedConv === key) state.loadError = true; }
   if (state.selectedConv === key) {
     state.loadingConv = false;
     render();
@@ -3022,16 +3244,35 @@ function connectSSE() {
   // Only stream events newer than what the conversation list already accounts for.
   const es = new EventSource(`/events?since=${state.lastSeq}`);
   es.onopen = () => {
-    els.statusPill.classList.remove("offline");
-    els.statusText.textContent = t("live");
+    const back = state.online === false;
+    setOnline(true);
+    if (!back) return;
+    // Fetch what could not be loaded meanwhile.
+    refreshConversations();
+    if (state.loadError && state.selectedConv) selectConversation(state.selectedConv, state.followLatest);
+    if (state.tab === "room") loadRooms();
+    if (state.tab === "logs") loadNpmLogs();
   };
   es.onmessage = (msg) => {
     try { ingestEvent(JSON.parse(msg.data)); } catch (_) {}
   };
   es.onerror = () => {
-    els.statusPill.classList.add("offline");
-    els.statusText.textContent = t("reconnecting");
+    setOnline(false);
+    // After an answer that isn't a stream the browser gives up; only a lost connection is retried.
+    if (es.readyState === EventSource.CLOSED) setTimeout(connectSSE, 3000);
   };
+}
+
+let offlineTimer = null;
+function setOnline(on) {
+  if (state.online === on) return;
+  state.online = on;
+  els.statusPill.classList.toggle("offline", !on);
+  clearTimeout(offlineTimer);
+  // Not at once: a restart of the service takes a moment.
+  if (on) els.offlineBar.textContent = "";
+  else offlineTimer = setTimeout(() => { els.offlineBar.textContent = t("offline"); }, 4000);
+  updateLabels();
 }
 
 // Listeners
@@ -3039,47 +3280,44 @@ for (const [btn, name] of [[els.tabStream, "stream"], [els.tabRoom, "room"], [el
   btn.onclick = () => { switchTab(name); setNavOpen(false); };
 }
 
-els.newRoomToggleBtn.onclick = () => els.newRoomForm.classList.toggle("open");
+els.newRoomToggleBtn.onclick = () => {
+  openRoomForm(!els.newRoomForm.classList.contains("open"));
+  if (els.newRoomForm.classList.contains("open")) els.roomNameInput.focus();
+};
 els.roomSelect.onchange = async (e) => {
   state.selectedRoom = e.target.value;
   await loadRoomMessages();
   renderRoomFeed(true);
 };
-els.createRoomBtn.onclick = async () => {
+async function createRoom() {
   const folder = els.roomFolderInput.value.trim();
-  if (!folder) return;
-  const r = await fetch("/api/rooms", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      name: els.roomNameInput.value.trim(),
-      folder,
-      members: [...(state.roomPicks || [])],
-    }),
+  if (!folder) { els.roomFolderInput.focus(); return; }
+  if (els.createRoomBtn.disabled) return;
+  els.createRoomBtn.disabled = true;  // one room for a double click
+  const { data, error } = await post("/api/rooms", {
+    name: els.roomNameInput.value.trim(), folder, members: [...(state.roomPicks || [])],
   });
-  const data = await r.json();
-  if (!r.ok) { notify(data.error || `HTTP ${r.status}`); return; }
-  els.newRoomForm.classList.remove("open");
+  els.createRoomBtn.disabled = false;
+  if (error) { notify(error); return; }
+  openRoomForm(false);
   els.roomNameInput.value = "";
   state.selectedRoom = data.room_id;
   await loadRooms();
-};
+  els.roomInput.focus();
+}
+els.createRoomBtn.onclick = createRoom;
+for (const input of [els.roomNameInput, els.roomFolderInput]) {
+  input.addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); createRoom(); } });
+}
 
 async function sendRoomMessage() {
   const text = els.roomInput.value.trim();
   if (!text || !state.selectedRoom) return;
   els.roomInput.value = "";
   renderRoomMembers();
-  let error = "";
-  try {
-    const r = await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/messages`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      // Names typed with @ decide, unless the message is a note
-      body: JSON.stringify({ text, target: typedTargets(text) && state.roomTarget !== "none" ? null : state.roomTarget || "none" }),
-    });
-    if (!r.ok) error = (await r.json().catch(() => ({}))).error || `HTTP ${r.status}`;
-  } catch (_) { error = t("reconnecting"); }
+  // Names typed with @ decide, unless the message is a note.
+  const target = typedTargets(text) && state.roomTarget !== "none" ? null : state.roomTarget || "none";
+  const { error } = await post(roomPath(state.selectedRoom, "messages"), { text, target });
   if (error) {  // not sent: give the text back instead of losing it
     els.roomInput.value = els.roomInput.value ? `${text}\n${els.roomInput.value}` : text;
     renderRoomMembers();
@@ -3092,13 +3330,8 @@ async function sendRoomMessage() {
 els.roomSendBtn.onclick = sendRoomMessage;
 
 async function changeRoom(action, body) {
-  const r = await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/${action}`, {
-    method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
-  }).catch(() => null);
-  if (!r || !r.ok) {
-    notify(r ? (await r.json().catch(() => ({}))).error || `HTTP ${r.status}` : t("reconnecting"));
-    return;
-  }
+  const { error } = await post(roomPath(state.selectedRoom, action), body);
+  if (error) { notify(error); return; }
   await loadRooms();
   renderRoomFeed(true);
 }
@@ -3118,20 +3351,17 @@ els.roomInput.addEventListener("keydown", (e) => {
 });
 els.roomStopBtn.onclick = async () => {
   if (!state.selectedRoom) return;
-  await fetch(`/api/rooms/${encodeURIComponent(state.selectedRoom)}/cancel`, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+  const { error } = await post(roomPath(state.selectedRoom, "cancel"));
+  if (error) notify(error);
   await loadRoomMessages();
 };
 
-els.filterBtn.onclick = (e) => {
-  e.stopPropagation();
-  els.filterBtn.setAttribute("aria-expanded", String(els.filterPopover.classList.toggle("open")));
-};
-document.addEventListener("click", (e) => {
-  if (!els.filterPopover.contains(e.target) && e.target !== els.filterBtn) {
-    els.filterPopover.classList.remove("open");
-    els.filterBtn.setAttribute("aria-expanded", "false");
-  }
-});
+function setFilterOpen(open) {
+  els.filterPopover.classList.toggle("open", open);
+  els.filterBtn.setAttribute("aria-expanded", String(open));
+}
+els.filterBtn.onclick = () => setFilterOpen(!els.filterPopover.classList.contains("open"));
+document.addEventListener("click", (e) => { if (!els.filterWrap.contains(e.target)) setFilterOpen(false); });
 
 els.folderFilter.onchange = (e) => { state.folderFilter = e.target.value; refreshConversations(); };
 els.kindFilter.onchange = (e) => { state.kindFilter = e.target.value; render(); refreshConversations(); };
@@ -3141,7 +3371,12 @@ els.resetFiltersBtn.onclick = () => {
   render();
   refreshConversations();
 };
-els.searchInput.oninput = (e) => { state.search = e.target.value; render(); scheduleConvRefresh(250); };
+function search(text, delay = 250) {
+  if (state.tab === "stream") { state.search = text; render(); scheduleConvRefresh(delay); return; }
+  state.find[state.tab] = text;
+  if (state.tab === "room") renderRoomFeed(); else renderNpmLog();
+}
+els.searchInput.oninput = (e) => search(e.target.value);
 
 els.autoScrollBtn.onclick = () => {
   state.autoScroll = !state.autoScroll;
@@ -3152,8 +3387,9 @@ els.autoScrollBtn.onclick = () => {
 els.langBtn.onclick = () => {
   state.lang = state.lang === "tr" ? "en" : "tr";
   localStorage.setItem("agy_viewer_lang", state.lang);
-  if (!els.statusPill.classList.contains("offline")) els.statusText.textContent = t("live");
   render();
+  if (state.tab === "room") loadRooms();
+  if (state.tab === "logs") loadNpmLogs();
 };
 
 els.themeBtn.onclick = () => {
@@ -3162,26 +3398,43 @@ els.themeBtn.onclick = () => {
   applyTheme();
 };
 
-els.exportBtn.onclick = () => {
-  const visible = getFilteredEvents();
-  const lines = visible.map(ev => {
+// What the open tab shows, with its search and filter.
+function exportStream() {
+  return getFilteredEvents().map(ev => {
     const who = ev.event === "request" ? `${callerName(ev)} -> ${agentOf(ev).name}` : `${agentOf(ev).name} -> ${callerName(ev)} (${ev.event})`;
     return `### [${ev.ts || ""}] ${who} (${ev.tool || "ask_agy"} | ${ev.mode || ""} | ${ev.model || "default"})\n\n${ev.text || ""}\n`;
+  }).join("\n---\n\n");
+}
+function exportRoom() {
+  const parts = visibleRoomMessages().map(m => {
+    const to = Array.isArray(m.targets) && m.targets.length ? ` -> ${m.targets.map(agentName).join(", ")}` : "";
+    return `### [${m.ts || ""}] ${roomSender(m)}${to}${m.model ? ` (${m.model})` : ""}\n\n${m.sender === "system" ? roomNoteText(m) : m.text || ""}\n`;
   });
-  const blob = new Blob([lines.join("\n---\n\n")], { type: "text/markdown;charset=utf-8" });
+  return parts.length ? [`# ${roomName()}\n\n${(state.roomMeta && state.roomMeta.folder) || ""}\n`, ...parts].join("\n---\n\n") : "";
+}
+function exportLog() {
+  return state.logText && els.npmLogContent.textContent;
+}
+els.exportBtn.onclick = () => {
+  const text = { stream: exportStream, room: exportRoom, logs: exportLog }[state.tab]();
+  if (!text) { notify(t("nothingToExport")); return; }
+  const day = new Date().toLocaleDateString("sv-SE");  // the local day as 2026-12-31
+  const name = { stream: `parlens-${day}.md`, room: `parlens-room-${day}.md`, logs: state.selectedLog }[state.tab];
   const a = document.createElement("a");
-  a.href = URL.createObjectURL(blob);
-  a.download = `parlens-${new Date().toISOString().slice(0, 10)}.md`;
+  a.href = URL.createObjectURL(new Blob([text], { type: `text/${state.tab === "logs" ? "plain" : "markdown"};charset=utf-8` }));
+  a.download = name;
   a.click();
+  setTimeout(() => URL.revokeObjectURL(a.href), 10000);
 };
 
 els.npmLogSelect.onchange = (e) => { state.selectedLog = e.target.value; fetchSelectedNpmLog(); };
 els.refreshLogBtn.onclick = loadNpmLogs;
-els.copyLogBtn.onclick = () => { navigator.clipboard?.writeText(els.npmLogContent.textContent || ""); };
+els.copyLogBtn.onclick = () => copyToClipboard(els.copyLogBtn, els.npmLogContent.textContent || "");
 
 document.addEventListener("keydown", (e) => {
+  if (els.askDialog.open) return;  // the browser handles its keys
   const tag = (document.activeElement?.tagName || "").toLowerCase();
-  if (e.key === "/" && tag !== "input" && tag !== "textarea") {
+  if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !["input", "textarea", "select"].includes(tag)) {
     e.preventDefault();
     els.searchInput.focus();
   } else if ((e.key === "Enter" || e.key === " ") && document.activeElement?.getAttribute("role") === "button") {
@@ -3189,14 +3442,13 @@ document.addEventListener("keydown", (e) => {
     document.activeElement.click();
   } else if (e.key === "Escape") {
     setNavOpen(false);
-    els.filterPopover.classList.remove("open");
-    els.filterBtn.setAttribute("aria-expanded", "false");
-    if (document.activeElement === els.searchInput) {
+    if (els.filterPopover.classList.contains("open")) {
+      setFilterOpen(false);
+      els.filterBtn.focus();
+    } else if (document.activeElement === els.searchInput) {
       els.searchInput.value = "";
-      state.search = "";
       els.searchInput.blur();
-      render();
-      scheduleConvRefresh(0);
+      search("", 0);
     }
   }
 });
