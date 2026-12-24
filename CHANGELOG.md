@@ -10,8 +10,15 @@
 - `parlens init` offered your whole home folder when run there without a `Projects` or `Desktop` folder, for example on a Linux whose desktop folder has another name. It now finds that folder, and otherwise offers none.
 - A setting written as text, such as `"allow_agy_slash_commands": "false"`, counted as true. It now means what it says.
 
+### New
+
+- Rooms can be renamed and deleted. A deleted room is moved to `rooms/deleted` in the log folder, so you can still get at its messages.
+- Rooms show who each message went to, and the full path of the room's folder. `room_list` names the members.
+
 ### Fixed
 
+- Rooms: a name typed in a message (`@codex`, `@all`) was ignored, and the message went to the selected button. The names now decide, and the buttons show it while you type. `support@claude.ai` or `@claude's` is not a mention.
+- Tokens of a continued agy conversation were counted again with every turn. New calls are counted once; what is already in the log stays as it is.
 - Calls an app waits for (`ask_agy`, `ask_agent`, `analyze_files` and the like) could not be cancelled, and their agent went on working, and changing files, after the app had cancelled the call or was closed. They now have a Cancel button in the viewer and end with the app.
 - `agy_compact` did not compact: current agy versions took the command as an ordinary message.
 - Rooms: if the list of rooms could not be read, creating a room replaced it and all other rooms were gone. It is now never written over, and you are told what is wrong.
@@ -23,6 +30,7 @@
 
 ### Changed
 
+- Errors in a room appear in the page instead of a browser message box.
 - The answer of a call that the app stopped waiting for can still be fetched: `ask_agy_list` shows its job, `ask_agy_result` returns it.
 - When agy may not run a command in `plan` mode, it is now told so and answers without it, instead of often ending without a reply.
 - A wrong type in the config, such as text for `blocked_model_patterns`, stops Parlens with a message. Before, such a block was ignored without a word.

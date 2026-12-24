@@ -3524,6 +3524,15 @@ class TestRoomManager(unittest.TestCase):
         self.assertEqual(resolve_targets("support@claude.ai", explicit_target="claude"), {"claude"})
         self.assertEqual(resolve_targets("@claude", explicit_target="agy"), {"agy"})
 
+    def test_the_screen_knows_every_name_the_rooms_know(self) -> None:
+        from parlens.room import MENTION_ALL_RE, ROOM_AGENTS
+        from parlens.viewer import HTML_PAGE
+
+        shown = set(re.search(r"const MENTION_RE = .*?@\(([a-z|]+)\)", HTML_PAGE)[1].split("|"))
+        known = {n for p in (MENTION_ALL_RE, *(a.mention for a in ROOM_AGENTS.values()))
+                 for n in re.search(r"@\(([a-z|]+)\)", p.pattern)[1].split("|")}
+        self.assertEqual(shown, known)
+
     def test_rename_room(self) -> None:
         rid = self.rooms.create_room("Old", str(self.proj), mode="plan")["room_id"]
         self.rooms.post_user_message(rid, "hi", target="none")

@@ -2601,7 +2601,7 @@ function renderRoomMembers() {
 
 // The agents (or ["all"]) named with @ in a message; null if there are none. The same rules as
 // resolve_targets in room.py, which decides: this only shows it while the user types.
-const MENTION_RE = /(?<![\w.@+-])@(all|herkes|both|ikisi|agy|antigravity|gemini|claude|codex)\b(?!['’]|[.@-]\w)/gi;
+const MENTION_RE = /(?<![\p{L}\p{N}_])@(all|herkes|both|ikisi|agy|antigravity|gemini|claude|codex)(?![\p{L}\p{N}_'’]|[.-][\p{L}\p{N}_])/giu;
 function typedTargets(text) {
   const names = [...text.matchAll(MENTION_RE)].map(m => m[1].toLowerCase());
   if (!names.length) return null;
