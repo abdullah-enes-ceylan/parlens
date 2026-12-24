@@ -2650,6 +2650,22 @@ class TestConfigSafety(unittest.TestCase):
                     self.assertIn("parlens service restart", out)
                     self.assertIn("another log folder", out)
 
+    def test_doctor_without_agy(self) -> None:
+        self._cli("init", "--non-interactive", "--roots", str(self.proj))
+        found = {"claude": None, "codex": None}
+        with mock.patch("parlens.config.discover_agy_path", return_value=None), \
+                mock.patch("parlens.service.ServiceClient.health", return_value=None), \
+                mock.patch("parlens.cli._check_claude"), mock.patch("parlens.cli._check_codex"), \
+                mock.patch("parlens.backends.discover_claude_path", side_effect=lambda *_: found["claude"]), \
+                mock.patch("parlens.backends.discover_codex_path", side_effect=lambda *_: found["codex"]):
+            rc, out = self._cli("doctor")
+            self.assertEqual(rc, 1)
+            self.assertIn("agy CLI       : MISSING", out)
+            found["codex"] = "/usr/bin/codex"  # is enough to use Parlens
+            rc, out = self._cli("doctor")
+            self.assertEqual(rc, 0, out)
+            self.assertNotIn("MISSING", out)
+
     def test_init_saves_absolute_folders(self) -> None:
         os.chdir(self.proj.parent)
         rc, out = self._cli("init", "--non-interactive", "--roots", self.proj.name, "~")

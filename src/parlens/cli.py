@@ -220,6 +220,11 @@ def client_setup(python_exe: str, config: str | None) -> list[tuple[str, str]]:
 
 def _check_agy(cfg: BridgeConfig) -> bool:
     if not (cfg.agy_path and Path(cfg.agy_path).is_file()):
+        from .backends import discover_claude_path, discover_codex_path
+
+        if discover_claude_path(cfg.claude_path) or discover_codex_path(cfg.codex_path):
+            print("agy CLI       : not found (optional when Claude or Codex is there; ask_agy and its models need it)")
+            return True
         print("agy CLI       : MISSING (install Antigravity CLI or set agy_path in config.json)")
         return False
     from .runner import AgyRunner, BridgeError

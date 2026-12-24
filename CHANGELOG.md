@@ -4,11 +4,15 @@
 
 ### New
 
+- `parlens autostart` starts the service when you log in, on Windows, macOS and Linux; `parlens autostart --remove` turns it off. It is off unless you turn it on.
+- Linux: if the service can't start after a click on the menu entry, a desktop notification says why. Run `parlens shortcut` once more to get this.
+- README: how to install on Linux and macOS, where plain `pip` is often missing or refused, and how to update and uninstall Parlens.
 - Viewer: search and export work on every tab. They now apply to the open room or npm log; before, they always meant the live stream.
 - Viewer: a notice appears when the connection to Parlens is lost.
 
 ### Fixed
 
+- Without agy, `analyze_files`, `adversarial_review` and `deep_search` failed unless an agent was named. They now go to Claude or Codex, and `parlens doctor` no longer calls the setup broken.
 - Viewer: several texts were hard to read in the light theme.
 - Viewer: the keyboard focus was hardly visible, got lost when the page redrew a button, and went into the hidden menu. The width of the menu can be changed with the arrow keys.
 - Viewer: errors when cancelling a job, stopping a room, changing its members or settings, copying, or loading a conversation or log were not shown.
