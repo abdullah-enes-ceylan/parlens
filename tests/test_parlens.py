@@ -5068,6 +5068,8 @@ console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, 
             rule = css[css.index(f'[data-theme="{theme}"] .card {{'):]
             self.assertIn("background: var(--surface)", rule[:rule.index("}")])  # a box of its own
             self.assertIn(f'[data-theme="{theme}"] .card.side-r {{ align-self: flex-end;', css)
+        sign = css[css.index('[data-theme="chat"] .avatar {'):]
+        self.assertRegex(sign[:sign.index("}")], r"\btop: 0;")  # beside the name, not at the end of a long message
 
 
 class TestRoomManager(unittest.TestCase):

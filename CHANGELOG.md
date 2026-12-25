@@ -5,6 +5,7 @@
 ### Changed
 
 - Viewer: in the theme Plain, every message now has a box of its own. Whoever asks (an app, or you in a room) is on the right in blue, the answers are on the left.
+- Viewer: in the theme Chat, the sign of the agent is at the top of its message, beside the name.
 
 ## 3.0.0
 

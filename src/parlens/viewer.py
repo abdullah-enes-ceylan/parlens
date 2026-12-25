@@ -1510,21 +1510,21 @@ HTML_PAGE = r"""<!DOCTYPE html>
   [data-theme="chat"] .stream, [data-theme="chat"] .room-feed { gap: 10px; padding: 22px var(--pad); }
   [data-theme="chat"] .card {
     --surface: var(--card); align-self: flex-start; max-width: min(640px, calc(100% - 44px)); margin-left: 44px;
-    padding: 9px 15px 10px; border-radius: 18px 18px 18px 5px; background: var(--surface); display: flex; flex-direction: column;
+    padding: 9px 15px 10px; border-radius: 5px 18px 18px 18px; background: var(--surface); display: flex; flex-direction: column;
   }
   [data-theme="chat"] .card > .role { font-size: 13.5px; font-weight: 600; color: var(--caller, var(--name-antigravity)); }
   [data-theme="chat"] .card > .role > .role-icon, [data-theme="chat"] .card > .role > .role-dot { display: none; }
   [data-theme="chat"] .card > .role.err { color: var(--err-text); }
   [data-theme="chat"] .card > .meta { order: 9; margin-top: 2px; font-size: 12.5px; text-align: right; }
   [data-theme="chat"] .avatar {
-    position: absolute; left: -44px; bottom: 0; width: 34px; height: 34px; border-radius: 50%; background: #ffffff;
+    position: absolute; left: -44px; top: 0; width: 34px; height: 34px; border-radius: 50%; background: #ffffff;
     display: flex; align-items: center; justify-content: center;
   }
   [data-theme="chat"] .avatar .role-icon { width: 19px; height: 19px; }
   [data-theme="chat"] .avatar .role-icon.codex, [data-theme="chat"] .agent-bar .rs-mark .role-icon.codex { width: 28px; height: 28px; }  /* it has a wide margin of its own */
   [data-theme="chat"] .avatar .role-icon.cursor { background: #142023; }
   [data-theme="chat"] .avatar .role-dot { background: #5a6b70; }
-  [data-theme="chat"] .card.side-r { align-self: flex-end; margin-left: 0; margin-right: 44px; border-radius: 18px 18px 5px 18px; --surface: var(--mine); }
+  [data-theme="chat"] .card.side-r { align-self: flex-end; margin-left: 0; margin-right: 44px; border-radius: 18px 5px 18px 18px; --surface: var(--mine); }
   [data-theme="chat"] .card.side-r > .avatar { left: auto; right: -44px; }
   [data-theme="chat"] .card.side-r > .meta { color: var(--mine-meta); }
   [data-theme="chat"] .card.msg-me { margin-right: 0; }
