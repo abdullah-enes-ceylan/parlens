@@ -1367,6 +1367,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   [data-theme="plain"] .card > .meta { grid-column: 3; grid-row: 1; line-height: 21px; }
   [data-theme="plain"] .card > .card-body { grid-row: 1; }
   [data-theme="plain"] .card > .acts { right: var(--pad); }
+  /* Whoever asks is on the right: the same row, mirrored */
+  [data-theme="plain"] .card.side-r { grid-template-columns: auto minmax(0, 1fr) 122px; }
+  [data-theme="plain"] .card.side-r > * { justify-self: end; }
+  [data-theme="plain"] .card.side-r > .role { grid-column: 3; flex-direction: row-reverse; text-align: right; }
+  [data-theme="plain"] .card.side-r > .meta { grid-column: 1; }
+  [data-theme="plain"] .card.side-r > .flags, [data-theme="plain"] .card.side-r > .info { justify-content: flex-end; }
+  [data-theme="plain"] .card.side-r > .acts { left: var(--pad); right: auto; }
   [data-theme="plain"] .card.msg-note:not(.failed) .card-body { color: var(--muted); }
   [data-theme="plain"] .card.pending { display: flex; padding: 8px var(--pad); }
   [data-theme="plain"] .card.pending .role { flex: 0 0 122px; }
@@ -1579,6 +1586,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
     [data-theme="plain"] .card > *, [data-theme="plain"] .card > .card-body { grid-column: 1 / -1; grid-row: auto; }
     [data-theme="plain"] .card > .role { grid-column: 1; grid-row: 1; }
     [data-theme="plain"] .card > .meta { grid-column: 2; grid-row: 1; }
+    [data-theme="plain"] .card.side-r { grid-template-columns: auto minmax(0, 1fr); }
+    [data-theme="plain"] .card.side-r > .role { grid-column: 2; }
+    [data-theme="plain"] .card.side-r > .meta { grid-column: 1; }
     [data-theme="plain"] .card.pending .role { flex: 1 1 100%; }
     [data-theme="soft"] .crumb-text { font-size: 20px; }
     [data-theme="soft"] .composer { margin: 0 10px 10px; }

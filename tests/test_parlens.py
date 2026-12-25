@@ -5060,6 +5060,15 @@ console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, 
             rule = css[css.index(f'[data-theme="{theme}"] .card {{'):]
             self.assertIn(f"max-width: {width}", rule[:rule.index("}")])
 
+    def test_the_asking_side_is_on_the_right_in_every_theme(self) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        css = HTML_PAGE[HTML_PAGE.index("<style"):HTML_PAGE.index("</style>")]
+        self.assertIn('[data-theme="plain"] .card.side-r > .role { grid-column: 3;', css)
+        self.assertIn('[data-theme="plain"] .card.side-r > .meta { grid-column: 1;', css)
+        for theme in ("soft", "chat"):
+            self.assertIn(f'[data-theme="{theme}"] .card.side-r {{ align-self: flex-end;', css)
+
 
 class TestRoomManager(unittest.TestCase):
     def setUp(self) -> None:

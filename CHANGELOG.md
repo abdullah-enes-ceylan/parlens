@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Viewer: in the theme Plain, whoever asks (an app, or you in a room) is now on the right and the answers are on the left, as in the other themes.
+
 ## 3.0.0
 
 Nothing you have set up needs a change. The viewer looks different, which is why this is 3.0.0.
