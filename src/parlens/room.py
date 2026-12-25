@@ -27,6 +27,7 @@ from .backends import (
     no_reply_text,
 )
 from .caller import UNKNOWN_NAME, describe_client
+from .changes import changes_text
 from .config import BridgeConfig
 from .live import _ends_with_newline, _read_with_retry, _replace_with_retry
 from .runner import (
@@ -1006,6 +1007,8 @@ class RoomManager:
                 text = truncate(text, SYSTEM_NOTE_CHARS)
             elif m["_seq"] < asked:
                 text = truncate(text, HISTORY_CHARS)
+            if files := changes_text(m.get("files")):  # after the cuts above: others should know
+                text += "\n" + quote_labels(files)
             raw = f"[{speaker_label(m, members)}]: {text}".encode("utf-8", "replace")
             if len(raw) > left:
                 older = len(msgs) - i
@@ -1223,6 +1226,7 @@ class RoomManager:
                 "model": end.model or "default",
                 "elapsed_s": round(time.monotonic() - started, 1),
                 "text": end.text or "(empty output)",
+                **({"files": end.files} if end.files else {}),
             })
             if end.note:
                 self._append_message(room_id, {"sender": "system", "status": "WARNING", "text": end.note})
@@ -1249,6 +1253,8 @@ class RoomManager:
                 if no_reply
                 else {"agent": agent, "failed": True, "reason": reason, **({"partial_above": True} if partial else {})}
             )
+            if files := getattr(e, "files", None):
+                extra["files"] = files
             try:
                 self._append_message(room_id, {
                     "sender": "system",

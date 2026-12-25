@@ -44,6 +44,7 @@ class BridgeError(Exception):
     reason: str | None = None  # what went wrong, without the output and ids in the full message
     partial: str = ""  # what the agent had written until then
     model: str | None = None  # the model that ran, if known
+    files: dict[str, Any] | None = None  # files that changed until then (see changes.py)
     code: str | None = None  # names the error for the viewer, which has its text in two languages
 
     def __init__(self, *args: Any, code: str | None = None, **values: Any) -> None:
@@ -143,6 +144,7 @@ class AgentOutcome:
     model: str | None = None  # the model that really ran, if the CLI says so
     note: str = ""  # added below the reply
     no_reply: dict[str, Any] | None = None  # why there is no reply (see NoReplyError)
+    files: dict[str, Any] | None = None  # files that changed meanwhile (see changes.py)
 
 
 class Backend:

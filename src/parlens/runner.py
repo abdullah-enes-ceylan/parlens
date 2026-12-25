@@ -42,6 +42,7 @@ from .backends import (
     no_reply_text,
     truncate,
 )
+from .changes import Snapshot, changes_since, changes_text, snapshot
 from .config import IS_WINDOWS, BridgeConfig, env
 from .filelock import file_lock
 from .live import HEARTBEAT_S, LiveBoard
@@ -554,6 +555,7 @@ class AgyRunner:
         self._live: dict[str, dict[str, Any]] = {}
         # turn_id -> the MCP client behind a running call (see caller.py)
         self._callers: dict[str, dict[str, str] | None] = {}
+        self._before: dict[str, Snapshot | None] = {}  # turn_id -> its folder before a run that may change files
         self._live_lock = threading.Lock()
         # Shared with other bridge processes: only one of them owns the viewer port.
         self.live_board = LiveBoard(config.log_dir / "live")
@@ -1138,12 +1140,15 @@ class AgyRunner:
         self._callers[turn_id] = caller
         self._live_start(turn_id, job, str(cwd), tool_name, backend.id)
         try:
+            if eff_mode != "plan" and not raw_command:
+                self._before[turn_id] = snapshot(cwd)
             return self._ask_candidates(
                 backend, prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
                 conversation_id, eff_caller, turn_id, tool_name, job, eff_effort, raw_command,
             )
         finally:
             self._callers.pop(turn_id, None)
+            self._before.pop(turn_id, None)
             self._live_end(turn_id)
 
     def _agy_candidates(self, model: str | None, effort: str | None) -> list[tuple[str | None, str | None]]:
@@ -1301,6 +1306,7 @@ class AgyRunner:
             )
         except BridgeError as e:
             reason = str(e)
+            files = changes_since(self._before.get(turn_id), cwd)
             if stream.partial_text:
                 e = type(e)(
                     f"{e}\n--- partial response before stop ---\n"
@@ -1312,13 +1318,19 @@ class AgyRunner:
                 else "TIMEOUT" if "Timeout" in str(e)
                 else "ERROR"
             )
-            _record("cancelled" if status == "CANCELLED" else "error", status, str(e))
+            _record("cancelled" if status == "CANCELLED" else "error", status, str(e), **({"files": files} if files else {}))
+            if files:
+                e = type(e)(f"{e}\n{changes_text(files)}")
+                e.files = files
             e.reason = CANCELLED_TEXT if status == "CANCELLED" else reason
             e.partial = stream.partial_text
             e.model = getattr(stream, "model", None) or req.model
             raise e from None
 
         elapsed = time.monotonic() - started
+        files = changes_since(self._before.get(turn_id), cwd)
+        shown_files = {"files": files} if files else {}
+        files_line = f"\n\n{changes_text(files)}" if files else ""
         end = backend.outcome(stream, returncode, stdout, req)
         if end is None:
             shown_out = truncate((stream.partial_text or stdout).strip(), self.config.max_err_chars, tail=True)
@@ -1337,9 +1349,10 @@ class AgyRunner:
                 )
             if hint := backend.hint(stderr):
                 err_text = f"{hint}\n{err_text}"
-            _record("error", status, err_text)
+            _record("error", status, err_text, **shown_files)
             exc_cls = QuotaError if is_quota_error(f"{stderr}\n{_reported(stdout)}\n{getattr(stream, 'last_error', None) or ''}") else BridgeError
-            exc = exc_cls(err_text)
+            exc = exc_cls(err_text + files_line)
+            exc.files = files
             said = stderr.strip() or getattr(stream, "last_error", None) or _plain_lines(stdout) or "no error message"
             said = truncate(said, 1500, tail=True)
             exc.partial, exc.model = stream.partial_text, getattr(stream, "model", None) or req.model
@@ -1371,6 +1384,7 @@ class AgyRunner:
             **({"model": end.model} if end.model else {}),
             **({"no_reply": end.no_reply} if end.no_reply else {}),
             **({"refused": refused["command"] or refused["detail"]} if refused else {}),
+            **shown_files,
         )
 
         def _count(n: int | None) -> Any:
@@ -1382,13 +1396,16 @@ class AgyRunner:
             f"tokens={_count(end.tokens)} (cache={_count(end.cache_tokens)})]"
         )
         if end.no_reply:
-            raise NoReplyError(f"{header}\n{end.text}", end.no_reply)
+            silent = NoReplyError(f"{header}\n{end.text}{files_line}", end.no_reply)
+            silent.files = files
+            raise silent
         # The prompt is deliberately NOT echoed back: the caller already has it in its own
         # context, and echoing it cost ~750 tokens per call that stayed in context for good.
         # (The full prompt is still recorded in the viewer log.)
         body = f"<<< {backend.name} response:\n{truncate(end.text, self.config.max_output_chars) or '(empty output)'}"
         if end.note:
             body += f"\n\n[bridge] {end.note}"
+        body += files_line
 
         if end.status != "SUCCESS":
             # Classify on what the agent reported only; `body` could quote the prompt.
@@ -1399,8 +1416,10 @@ class AgyRunner:
             # Claude also writes an error of its service as if it were its reply.
             exc.partial = "" if stream.partial_text == (end.error or end.text) else stream.partial_text
             exc.model = end.model or req.model
+            exc.files = files
             raise exc
 
+        end.files = files
         end.model = end.model or req.model
         if job is not None:
             job.end = end

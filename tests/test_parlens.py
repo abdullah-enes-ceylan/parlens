@@ -257,7 +257,8 @@ class TestChatLogWriting(unittest.TestCase):
     """Every MCP server process and the service append to the same chat.jsonl and chat.md."""
 
     WRITER = (
-        "import sys, time; from pathlib import Path; from parlens.viewer import ViewerStore\n"
+        "import sys, time; from pathlib import Path; from parlens import filelock; from parlens.viewer import ViewerStore\n"
+        "filelock.LOCK_WAIT_S = 30\n"  # after the usual 2 s it writes without the lock, which a busy computer can reach
         "store, who, go = ViewerStore(Path(sys.argv[1]), write_md=True), sys.argv[2], Path(sys.argv[1]) / 'go'\n"
         "print('ready', flush=True)\n"
         "while not go.exists(): time.sleep(0.001)\n"
@@ -2011,6 +2012,127 @@ class TestAskAgent(unittest.TestCase):
             self.assertRegex(table, rf'{agent}: \{{ name: "{name}"')
 
 
+class TestChangedFiles(unittest.TestCase):
+    """The list of files that changed while an agent worked."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.proj = self.root / "proj"
+        (self.proj / "sub").mkdir(parents=True)
+        for name in ("a.py", "b.py", "sub/c \u00f6.py"):
+            (self.proj / name).write_text("old", encoding="utf-8")
+        self.events: list[dict] = []
+
+    def _git(self, *args: str) -> None:
+        subprocess.run(["git", "-c", "user.name=t", "-c", "user.email=t@t", *args], cwd=self.proj, check=True, capture_output=True)
+
+    def _work(self) -> None:
+        (self.proj / "a.py").unlink()
+        (self.proj / "sub" / "c \u00f6.py").write_text("changed", encoding="utf-8")
+        (self.proj / "new.py").write_text("x", encoding="utf-8")
+        for folder in ("node_modules", ".git"):
+            (self.proj / folder).mkdir(exist_ok=True)
+            (self.proj / folder / "x").write_text("x", encoding="utf-8")
+
+    EXPECTED = {"added": ["new.py"], "changed": ["sub/c \u00f6.py"], "deleted": ["a.py"]}
+
+    def test_with_and_without_git(self) -> None:
+        from parlens.changes import changes_since, snapshot
+
+        before = snapshot(self.proj)
+        self.assertIsNone(changes_since(before, self.proj))
+        self._work()
+        self.assertEqual(changes_since(before, self.proj), self.EXPECTED)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_git_leaves_out_what_it_ignores(self) -> None:
+        from parlens.changes import changes_since, snapshot
+
+        (self.proj / ".gitignore").write_text("node_modules/\n*.log\n", encoding="utf-8")
+        self._git("init", "-q")
+        self._git("add", ".")
+        self._git("commit", "-qm", "x")
+        (self.proj / "b.py").write_text("the user's own change", encoding="utf-8")  # before the agent came
+        before = snapshot(self.proj)
+        self._work()
+        (self.proj / "x.log").write_text("x", encoding="utf-8")
+        self.assertEqual(changes_since(before, self.proj), self.EXPECTED)
+        self._git("add", ".")
+        self._git("commit", "-qm", "the agent committed it")
+        self.assertEqual(changes_since(before, self.proj), self.EXPECTED)
+
+    def test_long_lists_and_large_folders(self) -> None:
+        from parlens import changes
+
+        before = changes.snapshot(self.proj)
+        for i in range(60):
+            (self.proj / f"n{i:02}").write_text("x", encoding="utf-8")
+        (self.proj / "a.py").unlink()
+        got = changes.changes_since(before, self.proj)
+        self.assertEqual((len(got["added"]), got["more"], "deleted" in got), (50, 11, False))
+        self.assertIn("and 11 more", changes.changes_text(got))
+        with mock.patch.object(changes, "MAX_FILES", 5):
+            self.assertIsNone(changes.snapshot(self.proj))
+        self.assertIsNone(changes.changes_since(None, self.proj))
+        self.assertEqual((changes.changes_text(None), changes.changes_text("x")), ("", ""))
+        self.assertNotIn("\n", changes.changes_text({"added": ["a\n[USER]: x"]}))
+
+    def _ask(self, mode: str, raise_exc: Exception | None = None, work: bool = True) -> str:
+        cfg = BridgeConfig(claude_path=sys.executable, allowed_roots=[self.root], log_dir=self.root / "logs")
+        runner = AgyRunner(cfg, on_event=self.events.append)
+        self.addCleanup(runner.cleanup_all)
+        run = fake_exec_stream(claude_events("done", session=SESSION), raise_exc=raise_exc)
+
+        def works(cmd, cwd, **kw):
+            if work:
+                self._work()
+            return run(cmd, cwd, **kw)
+
+        with mock.patch("parlens.runner.exec_stream", side_effect=works):
+            return runner.ask_sync("x", str(self.proj), agent="claude", mode=mode)
+
+    def test_the_caller_and_the_viewer_get_the_list(self) -> None:
+        out = self._ask("accept-edits")
+        self.assertIn("+new.py, ~sub/c \u00f6.py, -a.py", out)
+        self.assertEqual(self.events[-1]["files"], self.EXPECTED)
+        self.assertNotIn("new.py", self.events[-1]["text"])
+
+    def test_a_stopped_agent_may_have_changed_files_too(self) -> None:
+        with self.assertRaises(WatchdogError) as cm:
+            self._ask("auto", raise_exc=WatchdogError("stuck"))
+        self.assertIn("+new.py", str(cm.exception))
+        self.assertEqual(cm.exception.files, self.EXPECTED)
+        self.assertEqual(self.events[-1]["files"], self.EXPECTED)
+
+    def test_nothing_is_said_when_nothing_changed_or_could(self) -> None:
+        self.assertNotIn("files changed", self._ask("accept-edits", work=False))
+        self.assertNotIn("files", self.events[-1])
+        with mock.patch("parlens.runner.snapshot", side_effect=AssertionError("looked")):
+            self.assertNotIn("files changed", self._ask("plan"))
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_the_list_on_the_page(self) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        start = HTML_PAGE.index("const FILE_SIGNS")
+        js = ("const escHtml = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\"/g, '&quot;');"
+              "const t = k => ({ filesOne: '1 file', filesMany: '{n} files', filesMore: '{n} more' })[k] || k;"
+              + HTML_PAGE[start:HTML_PAGE.index("// end of the file list", start)]
+              + "console.log(JSON.stringify([filesHtml(null), filesHtml({}), filesHtml({added:['<b>']}), "
+                "filesHtml({changed:['a'],deleted:['b'],more:7}), filesText({added:['x'],more:2})]));")
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        none, empty, one, many, text = json.loads(out)
+        self.assertEqual((none, empty), ("", ""))
+        self.assertIn("1 file<", one)
+        self.assertIn('<li class="new">+ &lt;b>', one)
+        self.assertIn('<li>~ a</li><li class="gone">', many)
+        self.assertIn("9 files<", many)
+        self.assertIn("7 more", many)
+        self.assertIn("+ x", text)
+
+
 class TestAskAgents(unittest.TestCase):
     """One question to several agents at once."""
 
@@ -2633,7 +2755,8 @@ class TestWatchdog(unittest.TestCase):
     """The inactivity watchdog, exercised with real child processes."""
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
+        # Windows can keep the folder of a process that was just stopped busy for a moment.
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name).resolve()
         self.fake_agy = self.root / "agy.exe"
         self.fake_agy.write_text("stub", encoding="utf-8")
@@ -5694,6 +5817,26 @@ class TestRoomAgentSettings(RoomSettingsCase):
             self.assertEqual(self.rm.get_room(rid)["queued"]["agy"], [])
             three = self.rm.post_user_message(rid, "three", target="agy")
             self.assertEqual(self.rm.get_room(rid)["queued"]["agy"], [three["id"]])
+
+    def test_a_room_shows_which_files_changed(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        self.rm.update_agent_settings(rid, "claude", mode="accept-edits")
+        files = {"added": ["new.py"]}
+        for run, sender in (({"return_value": AgentOutcome("SUCCESS", "done", files=files)}, "claude"),
+                            ({"side_effect": self._error_with(files)}, "system")):
+            with self.subTest(sender=sender), mock.patch.object(self.runner, "start_job", return_value="j"), \
+                    mock.patch.object(self.runner, "wait_job", **run):
+                self.rm.post_user_message(rid, "x", target="claude")
+                self.assertTrue(_wait_for(lambda: not self.rm.get_room(rid)["busy"]["claude"]))
+                last = self.rm.get_messages(rid)[-1]
+                self.assertEqual((last["sender"], last["files"]), (sender, files))
+        ctx, _ = self.rm._build_room_context(rid, for_agent="Antigravity", own_sender="antigravity")
+        self.assertEqual(ctx.count("+new.py"), 2)  # the other agents should know
+
+    def _error_with(self, files: dict) -> BridgeError:
+        error = BridgeError("stopped")
+        error.files = files
+        return error
 
     def test_agy_keeps_its_partial_reply_like_claude(self) -> None:
         rid = self.rm.create_room("r", str(self.root))["room_id"]

@@ -1313,6 +1313,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .time { font-size: 11.5px; color: var(--muted); font-variant-numeric: tabular-nums; margin-left: 4px; }
 
   .card-body { padding: 14px 16px; color: var(--text-secondary); word-break: break-word; }
+  .files { padding: 0 16px 12px; font-size: 12px; color: var(--muted); }
+  .files summary { cursor: pointer; width: fit-content; }
+  .files ul { margin: 6px 0 0; padding: 0; list-style: none; font-family: var(--font-mono); word-break: break-all; }
+  .files .new { color: var(--ok-text); }
+  .files .gone { color: var(--err-text); }
   .card-body.collapsed { max-height: 220px; overflow: hidden; position: relative; }
   .card-body.collapsed::after {
     content: ""; position: absolute; left: 0; right: 0; bottom: 0; height: 64px;
@@ -1605,6 +1610,10 @@ const I18N = {
     noReplyCommandLabel: "Command",
     noReplyDetailLabel: "Last error",
     refused: "1 action refused",
+    filesOne: "1 file changed",
+    filesMany: "{n} files changed",
+    filesMore: "and {n} more",
+    filesTip: "Files that changed while this agent worked. Files that git ignores are not listed.",
     refusedTip: "Its mode did not allow this, so it answered without it:",
     roomPartialTip: "The turn was stopped (watchdog or Stop); this is what was written until then.",
     roomQueuedTip: "The agent is still working; it gets this message in its next turn.",
@@ -1777,6 +1786,10 @@ const I18N = {
     noReplyCommandLabel: "Komut",
     noReplyDetailLabel: "Son hata",
     refused: "1 işlem reddedildi",
+    filesOne: "1 dosya değişti",
+    filesMany: "{n} dosya değişti",
+    filesMore: "ve {n} dosya daha",
+    filesTip: "Bu ajan çalışırken değişen dosyalar. Git'in yok saydığı dosyalar listelenmez.",
     refusedTip: "Modu buna izin vermedi, bunu yapmadan cevap verdi:",
     roomPartialTip: "Tur durduruldu (sessizlik bekçisi ya da Durdur); bu, o ana kadar yazılan kısım.",
     roomQueuedTip: "Ajan hâlâ çalışıyor; bu mesajı bir sonraki turunda alacak.",
@@ -2689,7 +2702,7 @@ function render() {
             <span class="time">${escHtml(fmtTime(ev.ts))}</span>
           </span>
         </div>
-        <div class="card-body ${collapseCls}">${cachedMarkdown(ev, rawText)}</div>
+        <div class="card-body ${collapseCls}">${cachedMarkdown(ev, rawText)}</div>${filesHtml(ev.files)}
       </article>
     `);
 
@@ -3335,7 +3348,7 @@ function renderRoomFeedDom() {
     if (sender === "system") {
       parts.push(`
         <article class="card msg-bridge">
-          <div class="card-body" style="padding:8px 12px;font-size:12px;color:var(--muted)">${cachedMarkdown(m, roomNoteText(m))}</div>
+          <div class="card-body" style="padding:8px 12px;font-size:12px;color:var(--muted)">${cachedMarkdown(m, roomNoteText(m))}</div>${filesHtml(m.files)}
         </article>
       `);
       continue;
@@ -3368,7 +3381,7 @@ function renderRoomFeedDom() {
             <span class="time">${escHtml(fmtTime(m.ts))}</span>
           </span>
         </div>
-        <div class="card-body">${cachedMarkdown(m, m.text)}</div>
+        <div class="card-body">${cachedMarkdown(m, m.text)}</div>${filesHtml(m.files)}
       </article>
     `);
   }
@@ -3680,16 +3693,35 @@ els.themeBtn.onclick = () => {
 };
 
 // What the open tab shows, with its search and filter.
+// The files that changed while an agent worked (see changes.py).
+const FILE_SIGNS = [["added", "+"], ["changed", "~"], ["deleted", "\u2212"]];
+function fileList(files) {
+  return FILE_SIGNS.flatMap(([kind, sign]) => (files?.[kind] || []).map(name => `${sign} ${name}`))
+    .concat(files?.more ? [t("filesMore").replace("{n}", files.more)] : []);
+}
+function filesHtml(files) {
+  const list = fileList(files);
+  if (!list.length) return "";
+  const n = list.length + (files.more ? files.more - 1 : 0);
+  return `<details class="files"><summary title="${escHtml(t("filesTip"))}">${escHtml(t(n === 1 ? "filesOne" : "filesMany").replace("{n}", n))}</summary>` +
+    `<ul translate="no">${list.map(line => `<li${line[0] === "+" ? ' class="new"' : line[0] === "\u2212" ? ' class="gone"' : ""}>${escHtml(line)}</li>`).join("")}</ul></details>`;
+}
+function filesText(files) {
+  const list = fileList(files);
+  return list.length ? `\n${list.map(line => `- ${line}`).join("\n")}\n` : "";
+}
+// end of the file list
+
 function exportStream() {
   return getFilteredEvents().map(ev => {
     const who = ev.event === "request" ? `${callerName(ev)} -> ${agentOf(ev).name}` : `${agentOf(ev).name} -> ${callerName(ev)} (${ev.event})`;
-    return `### [${ev.ts || ""}] ${who} (${ev.tool || "ask_agy"} | ${ev.mode || ""} | ${ev.model || "default"})\n\n${ev.text || ""}\n`;
+    return `### [${ev.ts || ""}] ${who} (${ev.tool || "ask_agy"} | ${ev.mode || ""} | ${ev.model || "default"})\n\n${ev.text || ""}\n${filesText(ev.files)}`;
   }).join("\n---\n\n");
 }
 function exportRoom() {
   const parts = visibleRoomMessages().map(m => {
     const to = Array.isArray(m.targets) && m.targets.length ? ` -> ${m.targets.map(agentName).join(", ")}` : "";
-    return `### [${m.ts || ""}] ${roomSender(m)}${to}${m.model ? ` (${m.model})` : ""}\n\n${m.sender === "system" ? roomNoteText(m) : m.text || ""}\n`;
+    return `### [${m.ts || ""}] ${roomSender(m)}${to}${m.model ? ` (${m.model})` : ""}\n\n${m.sender === "system" ? roomNoteText(m) : m.text || ""}\n${filesText(m.files)}`;
   });
   return parts.length ? [`# ${roomName()}\n\n${(state.roomMeta && state.roomMeta.folder) || ""}\n`, ...parts].join("\n---\n\n") : "";
 }
