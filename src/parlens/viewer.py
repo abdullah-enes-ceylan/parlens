@@ -1071,6 +1071,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .btn.ghost:hover { color: var(--text); }
   .btn.sm { min-height: 28px; padding: 0 10px; font-size: 13px; }
   .btn.icon { width: 32px; padding: 0; }
+  /* The menu's button: an arrow to where the menu goes, and its name while the menu is hidden */
+  .menu-btn svg { width: 19px; height: 19px; }
+  .menu-btn[aria-expanded="true"] .to-show, .menu-btn[aria-expanded="false"] .to-hide, .menu-btn[aria-expanded="true"] span { display: none; }
+  .shell .topbar .btn.menu-btn[aria-expanded="false"] { width: auto; padding: 0 12px; }
   .btn.primary { background: var(--primary); color: var(--primary-fg); border-color: transparent; font-weight: 600; }
   .btn.destructive { background: var(--stop-bg); color: var(--stop-fg); border-color: var(--stop-border); }
   .btn svg { width: 16px; height: 16px; flex-shrink: 0; }
@@ -1573,7 +1577,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   @media (max-width: 600px) {
     :root { --pad: 14px; }
     .shell .topbar { flex-wrap: wrap; padding: 10px var(--pad); gap: 8px; }
-    .topbar .crumb { flex: 1 1 calc(100% - 60px); }
+    .topbar .crumb { flex: 1 1 calc(100% - 120px); }
     .search { flex: 1 1 90px; }
     .topbar .btn:not(.icon):not(.destructive) span:not(.pill-count) { display: none; }
     .topbar .btn:not(.icon):not(.destructive) svg { display: block; }
@@ -1619,8 +1623,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   <main class="main">
     <header class="topbar" translate="no">
-      <button id="toggleSidebarBtn" class="btn icon ghost" aria-controls="sidebar">
-        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><line x1="9" y1="3" x2="9" y2="21"/></svg>
+      <button id="toggleSidebarBtn" class="btn icon menu-btn" aria-controls="sidebar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path class="to-hide" d="M16.5 9l-3 3 3 3"/><path class="to-show" d="M13.5 9l3 3-3 3"/></svg>
+        <span id="menuLbl"></span>
       </button>
       <div class="crumb">
         <h1 id="crumbText" class="crumb-text"></h1>
@@ -1901,7 +1906,9 @@ const I18N = {
     permNote: "This includes everything inside it, and changing files or running commands there if a tool does that. After you allow it, tell the agent to try again.",
     permSession: "Allow for this session",
     permAlways: "Always allow",
-    menuTip: "Show or hide the menu",
+    menu: "Menu",
+    menuShow: "Show the menu",
+    menuHide: "Hide the menu",
     langTip: "Language: English / Turkish",
     themeTip: "Choose how Parlens looks",
     autoScrollTip: "Follow new messages",
@@ -2095,7 +2102,9 @@ const I18N = {
     permNote: "İçindeki her şey, araca göre dosya değiştirme ve komut çalıştırma da dahildir. İzin verdikten sonra ajana tekrar denemesini söyle.",
     permSession: "Bu oturumda izin ver",
     permAlways: "Her zaman izin ver",
-    menuTip: "Menüyü göster veya gizle",
+    menu: "Menü",
+    menuShow: "Menüyü göster",
+    menuHide: "Menüyü gizle",
     langTip: "Dil: Türkçe / İngilizce",
     themeTip: "Parlens'in görünümünü seç",
     autoScrollTip: "Yeni mesajları takip et",
@@ -2377,6 +2386,9 @@ function setNavOpen(open) {  // the sidebar as a drawer, on narrow screens only
 function syncMenuButton() {
   const open = NARROW.matches ? els.shell.classList.contains("nav-open") : !els.sidebar.classList.contains("collapsed");
   els.toggleSidebarBtn.setAttribute("aria-expanded", String(open));
+  els.toggleSidebarBtn.title = t(open ? "menuHide" : "menuShow");
+  els.toggleSidebarBtn.setAttribute("aria-label", els.toggleSidebarBtn.title);
+  document.getElementById("menuLbl").textContent = t("menu");
 }
 function setSidebarWidth(w, save) {
   w = Math.max(SIDEBAR_MIN, Math.min(SIDEBAR_MAX, w));
@@ -2813,8 +2825,9 @@ function updateLabels() {
   els.autoScrollBtn.textContent = state.autoScroll ? t("autoScrollOn") : t("autoScrollOff");
   els.langBtn.textContent = state.lang.toUpperCase();
   for (const [el, key] of [
-    [els.toggleSidebarBtn, "menuTip"], [els.langBtn, "langTip"], [els.sidebarResizer, "resizerTip"], [els.roomMenuBtn, "roomMenu"],
+    [els.langBtn, "langTip"], [els.sidebarResizer, "resizerTip"], [els.roomMenuBtn, "roomMenu"],
   ]) { el.title = t(key); el.setAttribute("aria-label", t(key)); }
+  syncMenuButton();
   els.themeBtn.title = t("themeTip");
   els.autoScrollBtn.title = t("autoScrollTip");
   els.autoScrollBtn.setAttribute("aria-pressed", String(state.autoScroll));

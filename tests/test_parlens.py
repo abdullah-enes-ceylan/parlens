@@ -5078,6 +5078,14 @@ console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, 
             rule = css[css.index(f'[data-theme="{theme}"] .card {{'):]
             self.assertIn(f"max-width: {width}", rule[:rule.index("}")])
 
+    def test_the_menu_button_looks_like_one_and_says_what_it_does(self) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        button = re.search(r'<button id="toggleSidebarBtn"[^>]*>.*?</button>', HTML_PAGE, re.S)[0]
+        self.assertNotIn("ghost", button)  # it has a border like the other buttons
+        self.assertIn('id="menuLbl"', button)
+        self.assertIn('t(open ? "menuHide" : "menuShow")', HTML_PAGE)
+
     def test_the_asking_side_is_on_the_right_in_every_theme(self) -> None:
         from parlens.viewer import HTML_PAGE
 
