@@ -201,15 +201,27 @@ def _cmd_init(args: argparse.Namespace) -> int:
         print()
         shortcut_command()  # says itself what went wrong; the config is saved either way
 
-    print("\nNow add Parlens to the app you use, then restart that app:")
     # Parlens only finds the default path by itself
-    for title, text in client_setup(sys.executable, None if is_default else str(target), path_for_apps()):
+    setups = client_setup(sys.executable, None if is_default else str(target), path_for_apps())
+    if args.non_interactive or not _offer_apps(target):
+        print(f"\nNow add Parlens to the app you use: run `{_own_command('connect')}`, or do it yourself and restart that app:")
+    else:
+        print("\nFor another app, add this to its MCP settings:")
+        setups = [(title.rsplit(" and ", 1)[-1].capitalize(), text) for title, text in setups[-1:]]
+    for title, text in setups:
         print(f"\n{title}\n\n{text}")
     print(f"\nCheck the result with: {_own_command('doctor')}")
     print(f"Open the viewer with:  {_own_command('service', 'start', '--open')}")
     if not shutil.which("parlens"):
         print(f"`parlens` alone is not found in this terminal; write `{_own_command()}` instead of it.")
     return 0
+
+
+def _offer_apps(config: Path) -> bool:
+    from .connect import offer
+
+    print()
+    return offer(config)
 
 
 def _own_command(*args: str) -> str:
@@ -454,6 +466,14 @@ def main(argv: list[str] | None = None) -> int:
     p_shortcut = sub.add_parser("shortcut", help="Add Parlens to the Start menu (Windows), Applications (macOS) or application menu (Linux).")
     p_shortcut.add_argument("--remove", action="store_true", help="Remove it from the menu instead.")
 
+    from .connect import APPS
+
+    p_connect = sub.add_parser("connect", help="Add Parlens to an app: Claude Code, Claude Desktop, Codex, Cursor or Antigravity CLI.")
+    p_connect.add_argument("apps", nargs="*", metavar="app", help=f"{', '.join(APPS)} (default: ask).")
+    p_connect.add_argument("--remove", action="store_true", help="Remove Parlens from the app instead.")
+    p_connect.add_argument("-y", "--yes", action="store_true", help="Don't ask.")
+    p_connect.add_argument("--file", default=None, help="Config file to change (claude-desktop and cursor).")
+
     p_autostart = sub.add_parser("autostart", help="Start the Parlens service when you log in.")
     p_autostart.add_argument("--remove", action="store_true", help="Turn it off again.")
 
@@ -521,6 +541,10 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
     if args.command == "shortcut":
         from .shortcut import shortcut_command
         return shortcut_command(remove=args.remove)
+
+    if args.command == "connect":
+        from .connect import connect_command
+        return connect_command(args.apps, remove=args.remove, sure=args.yes, file=args.file)
 
     if args.command == "autostart":
         from .autostart import autostart_command

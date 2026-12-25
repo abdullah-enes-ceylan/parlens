@@ -1,0 +1,376 @@
+"""`parlens connect`: add Parlens to the apps that can use it, so nobody has to edit their files.
+
+Apps with a command for it (Claude Code, Codex, Antigravity CLI) are changed through that command,
+the others (Claude Desktop, Cursor) by changing their JSON file. An entry that already starts
+Parlens is never doubled, and its own settings stay.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tomllib
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable
+
+from .config import ConfigError, default_config_home, discover_agy_path, find_config_file, write_config_file
+
+NAME = "parlens"
+CODEX_TOOL_TIMEOUT_S = 3600  # Codex stops a tool after 60 seconds by default
+
+
+@dataclass(frozen=True)
+class App:
+    id: str
+    name: str
+    file: Callable[[], Path | None]  # where it keeps its MCP servers
+    restart: str
+    program: Callable[[], str | None] | None = None  # its own CLI, which changes that file
+
+    def found(self) -> bool:
+        if self.program:
+            return bool(self.program())
+        file = self.file()
+        return bool(file and file.parent.is_dir())
+
+
+def _claude() -> str | None:
+    from .backends import discover_claude_path
+
+    return discover_claude_path(None)
+
+
+def _codex() -> str | None:
+    from .backends import discover_codex_path
+
+    return discover_codex_path(None)
+
+
+def _claude_file() -> Path:
+    return Path(os.environ.get("CLAUDE_CONFIG_DIR") or Path.home()) / ".claude.json"
+
+
+def _codex_file() -> Path:
+    return Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "config.toml"
+
+
+def _desktop_file() -> Path | None:
+    """The config of Claude Desktop. Depending on how it was installed, Windows has it in one of
+    several folders, and an update can leave an unused one behind; the app changes its own often."""
+    name = "claude_desktop_config.json"
+    if sys.platform == "darwin":
+        folders = [Path.home() / "Library" / "Application Support" / "Claude"]
+    elif sys.platform == "win32":
+        local, roaming = (Path(os.environ.get(v) or Path.home() / "AppData" / d) for v, d in (("LOCALAPPDATA", "Local"), ("APPDATA", "Roaming")))
+        folders = [*local.glob("Claude-Data/*"), *local.glob("Packages/Claude_*/LocalCache/Roaming/Claude"), roaming / "Claude"]
+    else:
+        folders = [Path.home() / ".config" / "Claude"]
+    folders = [f for f in folders if f.is_dir()]
+    files = [f / name for f in folders if (f / name).is_file()]
+    if files:
+        return max(files, key=lambda f: f.stat().st_mtime)
+    return folders[0] / name if folders else None
+
+
+APPS = {app.id: app for app in (
+    App("claude", "Claude Code", _claude_file, "Start a new Claude Code session.", _claude),
+    App("claude-desktop", "Claude Desktop", _desktop_file,
+        "Quit Claude Desktop (on Windows from the system tray, closing the window is not enough) and start it again."),
+    App("codex", "Codex", _codex_file, "Start a new Codex session, and restart your editor if you use Codex there.", _codex),
+    App("cursor", "Cursor", lambda: Path.home() / ".cursor" / "mcp.json", "Restart Cursor."),
+    App("agy", "Antigravity CLI", lambda: Path.home() / ".gemini" / "config" / "mcp_config.json",
+        "Start a new agy session.", lambda: discover_agy_path(None)),
+)}
+
+
+def new_entry(config: Path | None) -> dict[str, Any]:
+    """How an app starts this Parlens. `config` is left out if Parlens finds it by itself."""
+    from .runner import _console_python
+
+    entry: dict[str, Any] = {"command": _console_python(), "args": ["-m", "parlens"]}
+    if config and config.resolve() != (default_config_home() / "config.json").resolve():
+        entry["env"] = {"PARLENS_CONFIG": str(config.resolve())}
+    return entry
+
+
+# --- What is there -------------------------------------------------------------------------
+
+def _read(file: Path) -> dict[str, Any]:
+    try:
+        text = file.read_text(encoding="utf-8-sig") if file.is_file() else ""
+        data = (tomllib.loads if file.suffix == ".toml" else json.loads)(text) if text.strip() else {}
+    except (OSError, ValueError) as e:
+        raise ConfigError(f"{file} can't be read, so it was left as it is: {e}") from e
+    if not isinstance(data, dict):
+        raise ConfigError(f"{file} doesn't hold a JSON object, so it was left as it is.")
+    return data
+
+
+def _servers(app: App, file: Path) -> dict[str, Any]:
+    servers = _read(file).get("mcp_servers" if app.id == "codex" else "mcpServers") or {}
+    if not isinstance(servers, dict):
+        raise ConfigError(f"The MCP servers in {file} are not in the expected form, so it was left as it is.")
+    return servers
+
+
+def _starts_parlens(entry: Any) -> bool:
+    if not isinstance(entry, dict):
+        return False
+    args = [str(a) for a in entry.get("args") or []]
+    return Path(str(entry.get("command") or "").replace("\\", "/")).stem.lower() in (NAME, "agy-lens") or any(
+        a == "-m" and b in (NAME, "agy_lens") for a, b in zip(args, args[1:])
+    )
+
+
+def connected_as(app: App, file: Path | None = None) -> tuple[str, dict[str, Any]] | None:
+    """The name and entry under which an app already starts Parlens (it may be an old name)."""
+    file = file or app.file()
+    return next(((n, e) for n, e in _servers(app, file).items() if _starts_parlens(e)), None) if file else None
+
+
+# --- Changing it ---------------------------------------------------------------------------
+
+def _call(app: App, *args: str) -> None:
+    program = app.program() if app.program else None
+    if not program:
+        raise ConfigError(f"{app.name} was not found on this computer.")
+    try:
+        done = subprocess.run(
+            [program, "mcp", *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
+            timeout=60, stdin=subprocess.DEVNULL, cwd=Path.home(),
+        )
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ConfigError(f"{app.name} could not be changed: {e}") from e
+    if done.returncode:
+        raise ConfigError(f"{app.name} could not be changed: {(done.stderr.strip() or done.stdout.strip())[-600:]}")
+
+
+def _backup(file: Path) -> None:
+    if file.is_file():
+        shutil.copy2(file, file.with_name(file.name + ".parlens-bak"))
+
+
+def _change_json(file: Path, name: str, entry: dict[str, Any] | None) -> None:
+    file = file.resolve()  # a link stays a link
+    data = _read(file)
+    servers = dict(data.get("mcpServers") or {})
+    if entry is None:
+        servers.pop(name, None)
+    else:
+        servers[name] = entry
+    _backup(file)
+    write_config_file(file, {**data, "mcpServers": servers})
+
+
+def _codex_options(name: str, options: dict[str, Any]) -> None:
+    """Set what `codex mcp add` has no option for. The rest of the file, comments too, stays."""
+    file = _codex_file().resolve()
+    text = file.read_bytes().decode("utf-8")
+    line_end = "\r\n" if "\r\n" in text else "\n"
+    lines = "".join(f"{key} = {json.dumps(value, ensure_ascii=False)}{line_end}" for key, value in options.items())
+    new, count = re.subn(rf"(?m)^\[mcp_servers\.\"?{re.escape(name)}\"?\][^\n]*\n", lambda m: m.group() + lines, text)
+    wanted = tomllib.loads(text)
+    wanted["mcp_servers"][name].update(options)
+    if count != 1 or tomllib.loads(new) != wanted:
+        raise ConfigError(f"Add this to [mcp_servers.{name}] in {file} yourself:\n{lines}")
+    tmp = file.with_name(file.name + ".parlens-tmp")
+    tmp.touch()
+    shutil.copymode(file, tmp)  # it may hold keys
+    tmp.write_bytes(new.encode("utf-8"))
+    os.replace(tmp, file)
+
+
+def _add(app: App, file: Path, name: str, entry: dict[str, Any], old: dict[str, Any] | None = None) -> None:
+    env = [f"{k}={v}" for k, v in (entry.get("env") or {}).items()]
+    start = ["--", entry["command"], *entry["args"]]
+    if app.id == "claude":
+        if old:  # it refuses a name that is taken
+            _call(app, "remove", "-s", "user", name)
+        try:
+            _call(app, "add", "-s", "user", name, *(a for e in env for a in ("-e", e)), *start)
+        except ConfigError:
+            if old:
+                _add(app, file, name, old)
+            raise
+    elif app.id == "codex":
+        kept = {k: v for k, v in (old or {}).items() if k not in ("command", "args", "env")}
+        if any(isinstance(v, dict) for v in kept.values()):
+            raise ConfigError(f"Its entry in {file} has settings of its own; change `command` there to:\n{json.dumps(entry['command'])}")
+        _backup(file)
+        _call(app, "add", name, *(a for e in env for a in ("--env", e)), *start)
+        _codex_options(name, {"tool_timeout_sec": CODEX_TOOL_TIMEOUT_S, **kept})
+    elif app.id == "agy":
+        _backup(file)
+        _call(app, "add", *(a for e in env for a in ("--env", e)), name, *start)
+    else:
+        _change_json(file, name, {**(old or {}), **entry})
+
+
+def _remove(app: App, file: Path, name: str) -> None:
+    if app.program:
+        _call(app, "remove", *(["-s", "user"] if app.id == "claude" else []), name)
+    else:
+        _change_json(file, name, None)
+
+
+# --- The command ---------------------------------------------------------------------------
+
+def ask(question: str, default: bool = True) -> bool:
+    try:
+        answer = input(f"{question} [{'Y/n' if default else 'y/N'}]: ").strip().lower()
+    except EOFError:  # nobody is there to answer
+        print()
+        return False
+    return answer in ("y", "yes") if answer else default
+
+
+def _same_program(a: Any, b: Any) -> bool:
+    return os.path.normcase(os.path.normpath(str(a))) == os.path.normcase(os.path.normpath(str(b)))
+
+
+def _entry_for(app: App, entry: dict[str, Any]) -> dict[str, Any]:
+    from .cli import path_for_apps
+
+    # Apps started from the menu may miss an agent without this terminal's PATH.
+    path = None if app.program else path_for_apps()
+    return {**entry, "env": {**entry.get("env", {}), "PATH": path}} if path else entry
+
+
+def connect(app: App, entry: dict[str, Any], sure: bool = False, file: Path | None = None) -> bool:
+    """Add Parlens to one app; whether it has Parlens afterwards. `sure`: don't ask."""
+    file = file or app.file()
+    if file is None or not (app.found() or file.parent.is_dir()):
+        raise ConfigError(f"{app.name} was not found on this computer.")
+    if there := connected_as(app, file):
+        name, old = there
+        label = f"{app.name} already has Parlens" + (f" (as `{name}`)" if name != NAME else "")
+        if _same_program(old.get("command"), entry["command"]):
+            if app.id == "codex" and "tool_timeout_sec" not in old:
+                _backup(file)
+                _codex_options(name, {"tool_timeout_sec": CODEX_TOOL_TIMEOUT_S})
+            print(f"{label}. Nothing to do.")
+            return True
+        print(f"{label}, but from another installation:\n  now: {old.get('command')}\n  new: {entry['command']}")
+        if not sure and not ask("Use the new one? The other settings of the entry stay.", default=False):
+            print("Left as it is.")
+            return True
+        # Only the program changes: PARLENS_CONFIG and whatever else was set there stays.
+        entry = {"command": entry["command"], "args": ["-m", "parlens"], **({"env": old["env"]} if old.get("env") else {})}
+        _add(app, file, name, entry, old)
+    else:
+        if NAME in _servers(app, file):
+            raise ConfigError(f"{app.name} has an entry named `{NAME}` that doesn't start Parlens. Rename or remove it first: {file}")
+        if not sure:
+            print(f"{app.name}: adds `{NAME}` to {file}\n  it starts: {entry['command']} -m parlens")
+            if not ask("Go on?"):
+                print("Left as it is.")
+                return False
+        _add(app, file, NAME, _entry_for(app, entry))
+    print(f"{app.name}: Parlens is added. {app.restart}")
+    if app.id == "claude-desktop":
+        print(f"  Changed: {file}")
+        print("  If Parlens doesn't appear there, Settings > Developer > Edit Config shows the file the app uses; add it with --file.")
+    return True
+
+
+def disconnect(app: App, sure: bool = False, file: Path | None = None) -> None:
+    file = file or app.file()
+    there = connected_as(app, file) if file else None
+    if not (file and there):
+        print(f"{app.name} doesn't have Parlens.")
+        return
+    name = there[0]
+    if not sure and not ask(f"Remove `{name}` from {app.name}?"):
+        print("Left as it is.")
+        return
+    _remove(app, file, name)
+    print(f"{app.name}: Parlens is removed. {app.restart}")
+
+
+def _state(app: App) -> str:
+    try:
+        there = connected_as(app)
+    except ConfigError as e:
+        return str(e)
+    return "not connected" if not there else "connected" + (f" as `{there[0]}`" if there[0] != NAME else "")
+
+
+def _named(ids: list[str]) -> list[App]:
+    if unknown := [i for i in ids if i not in APPS]:
+        raise ConfigError(f"Not known: {', '.join(unknown)}. Choose from: {', '.join(APPS)}.")
+    return [APPS[i] for i in dict.fromkeys(ids)]
+
+
+def _choose(remove: bool) -> list[App]:
+    found = [app for app in APPS.values() if app.found()]
+    if not found:
+        print(f"None of these apps was found: {', '.join(a.name for a in APPS.values())}.")
+        return []
+    states = {app.id: _state(app) for app in found}
+    for app in found:
+        print(f"  {app.id:<15} {app.name}: {states[app.id]}")
+    open_ = [a.id for a in found if states[a.id].startswith("connected" if remove else "not connected")]
+    if not open_:
+        print("Nothing to do.")
+        return []
+    try:
+        answer = input(f"{'Remove Parlens from' if remove else 'Add Parlens to'} which ones? [{' '.join(open_)}]: ")
+    except EOFError:
+        print()
+        return []
+    chosen = re.split(r"[\s,]+", answer.strip().lower()) if answer.strip() else open_
+    if chosen in (["n"], ["no"], ["none"]):
+        return []
+    return _named(chosen)
+
+
+def connect_command(ids: list[str], remove: bool = False, sure: bool = False, file: str | None = None) -> int:
+    named = _named(ids)
+    path = Path(file).expanduser() if file else None
+    if path and (len(named) != 1 or named[0].program):
+        raise ConfigError("--file goes with one app: claude-desktop or cursor.")
+    config = find_config_file()
+    if not remove and config is None:
+        from .cli import _own_command
+
+        print(f"Parlens isn't set up yet. Run this first: {_own_command('init')}")
+        return 1
+    apps = named or _choose(remove)
+    failed = False
+    for app in apps:
+        try:
+            if remove:
+                disconnect(app, sure or not ids, path)
+            else:
+                connect(app, new_entry(config), sure or not ids, path)
+        except (ConfigError, OSError) as e:
+            print(f"{app.name}: {e}" if app.name not in str(e) else str(e))
+            failed = True
+    return int(failed)
+
+
+def offer(config: Path) -> bool:
+    """At the end of `parlens init`: whether Parlens was added to all apps that were found."""
+    try:
+        apps = [app for app in APPS.values() if app.found() and not connected_as(app)]
+    except ConfigError:
+        return False
+    if not apps:
+        return False
+    names = [a.name for a in apps]
+    listed = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
+    if not ask(f"Add Parlens to {listed}?"):
+        return False
+    done = True
+    for app in apps:
+        try:
+            connect(app, new_entry(config), sure=True)
+        except (ConfigError, OSError) as e:
+            print(f"{app.name}: {e}")
+            done = False
+    return done

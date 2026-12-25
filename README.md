@@ -125,7 +125,16 @@ How far an agent can reach from an allowed folder depends on the agent and its m
 
 ### 3. Add Parlens to your MCP client
 
-Copy the setup for your app from the output of `parlens init` and restart the app. The examples below show what it looks like; use the Python of the environment you installed Parlens in.
+`parlens init` offers to do this for the apps it finds. You can also do it later:
+
+```bash
+parlens connect                 # shows the apps it finds and asks which ones
+parlens connect claude codex    # or name them: claude, claude-desktop, codex, cursor, agy
+```
+
+Then restart the app. This gives the app the Parlens tools; the agents it can hand work to are found by themselves. An app that already has Parlens doesn't get it twice, and the rest of its settings stays. `parlens connect <app> --remove` takes Parlens out again.
+
+For any other MCP client, or to do it by hand, copy the setup from the output of `parlens init`. The examples below show what it looks like; use the Python of the environment you installed Parlens in.
 
 **Claude Code** (in a terminal):
 ```bash
@@ -157,7 +166,7 @@ agy mcp add parlens -- /path/to/.venv/bin/python -m parlens
 }
 ```
 
-**If an app doesn't find Claude or Codex** (macOS and Linux): apps started from the menu, like Claude Desktop, don't read `.bashrc` or `.zshrc`, where nvm and similar tools add their folder to the `PATH`. `parlens init` notices this and adds the `PATH` to the JSON it prints. In a setup you already have, add it yourself, with the output of `echo $PATH`:
+**If an app doesn't find Claude or Codex** (macOS and Linux): apps started from the menu, like Claude Desktop, don't read `.bashrc` or `.zshrc`, where nvm and similar tools add their folder to the `PATH`. `parlens init` and `parlens connect` notice this and add the `PATH` for Claude Desktop and Cursor. In a setup you already have, add it yourself, with the output of `echo $PATH`:
 
 ```json
 "env": { "PATH": "/home/you/.nvm/versions/node/v24.0.0/bin:/usr/local/bin:/usr/bin:/bin" }
@@ -418,11 +427,11 @@ Run these steps in order (if you used a virtual environment, replace `parlens` w
    parlens autostart --remove
    parlens shortcut --remove
    ```
-3. Remove Parlens from your MCP clients, then restart those apps:
-   - **Claude Code:** `claude mcp remove -s user parlens`
-   - **Antigravity CLI:** `agy mcp remove parlens`
-   - **Codex:** delete the `[mcp_servers.parlens]` block in `~/.codex/config.toml`
-   - **Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`~/.cursor/mcp.json`) and other JSON-configured clients: delete the `"parlens"` entry under `"mcpServers"`
+3. Remove Parlens from your apps, then restart them:
+   ```bash
+   parlens connect --remove
+   ```
+   In any other MCP client, delete the `"parlens"` entry from its MCP settings.
 4. Uninstall the package:
    - **Windows (`pip`):** `pip uninstall parlens` (or `py -m pip uninstall parlens`)
    - **Linux / macOS (`pipx`):** `pipx uninstall parlens`

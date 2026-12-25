@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- `parlens connect` adds Parlens to Claude Code, Claude Desktop, Codex, Cursor or Antigravity CLI, so you no longer edit their files yourself. `parlens connect <app> --remove` takes it out again. `parlens init` offers it for the apps it finds.
+
 ## 2.9.0
 
 ### New

@@ -683,7 +683,7 @@ class TestShortcut(unittest.TestCase):
         with mock.patch.dict(os.environ, env, clear=True), mock.patch("parlens.shortcut.sys.platform", platform), \
                 mock.patch("parlens.shortcut.sys.executable", python), \
                 mock.patch("parlens.shortcut.Path.home", return_value=self.root / "home"), \
-                contextlib.redirect_stdout(out):
+                mock.patch("parlens.connect.offer", return_value=False), contextlib.redirect_stdout(out):
             return main(list(argv)), out.getvalue()
 
     def _entry(self) -> dict[str, str]:
@@ -961,6 +961,267 @@ class TestAutostart(unittest.TestCase):
             self.assertEqual(main(["service", "start", "--config", str(self.cfg)]), 0)
             self.assertEqual(os.environ["PARLENS_CONFIG"], str(self.cfg))
         command.assert_called_once()
+
+
+class TestConnect(unittest.TestCase):
+    """`parlens connect`. The CLIs of the apps are stand-ins that change the files like the real ones."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve() / "h\u00f6me"
+        self.cfg = self.home / ".parlens" / "config.json"
+        self.cfg.parent.mkdir(parents=True)
+        self.cfg.write_text("{}", encoding="utf-8")
+        self.python = sys.executable
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PARLENS_", "AGY_", "CLAUDE", "CODEX", "XDG_"))}
+        env.update(LOCALAPPDATA=str(self.home / "L"), APPDATA=str(self.home / "R"))
+        self.installed = {"claude", "codex", "agy"}
+        self.calls: list[list[str]] = []
+        for patcher in (
+            mock.patch.dict("os.environ", env, clear=True),
+            mock.patch("pathlib.Path.home", return_value=self.home),
+            mock.patch("parlens.config._repo_root", return_value=None),
+            mock.patch("parlens.connect.subprocess.run", side_effect=self._program),
+            mock.patch("parlens.cli.path_for_apps", side_effect=lambda: self.app_path),
+            mock.patch("parlens.connect._claude", side_effect=lambda: self._which("claude")),
+            mock.patch("parlens.connect._codex", side_effect=lambda: self._which("codex")),
+            mock.patch("parlens.connect.discover_agy_path", side_effect=lambda _=None: self._which("agy")),
+        ):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.app_path: str | None = None
+        # APPS holds the functions themselves, so point it at the stand-ins too.
+        from dataclasses import replace
+
+        from parlens import connect
+
+        apps = {k: replace(a, program=lambda k=k: self._which(k)) if a.program else a for k, a in connect.APPS.items()}
+        patcher = mock.patch.dict(connect.APPS, apps)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        self.files = {
+            "claude": self.home / ".claude.json", "codex": self.home / ".codex" / "config.toml",
+            "agy": self.home / ".gemini" / "config" / "mcp_config.json", "cursor": self.home / ".cursor" / "mcp.json",
+        }
+
+    def _which(self, name: str) -> str | None:
+        return name if name in self.installed else None
+
+    def _program(self, cmd: list[str], **_kw: object) -> object:
+        """`claude|codex|agy mcp add|remove`, as seen with the real ones."""
+        self.calls.append(cmd)
+        app, action, rest = cmd[0], cmd[2], list(cmd[3:])
+        start = rest[rest.index("--") + 1:] if "--" in rest else []
+        rest = rest[:rest.index("--")] if "--" in rest else rest
+        env: dict[str, str] = {}
+        names = []
+        while rest:
+            arg = rest.pop(0)
+            if arg in ("-e", "--env"):
+                key, _, value = rest.pop(0).partition("=")
+                env[key] = value
+            elif arg == "-s":
+                self.assertEqual(rest.pop(0), "user")
+            else:
+                names.append(arg)
+        name, file = names[0], self.files[app]
+        file.parent.mkdir(parents=True, exist_ok=True)
+        if app == "codex":
+            text = file.read_text(encoding="utf-8") if file.exists() else ""
+            text = re.sub(rf"(?ms)^\[mcp_servers\.{name}[\].].*?(?=^\[(?!mcp_servers\.{name}[\].])|\Z)", "", text)
+            if action == "add":
+                text += f"[mcp_servers.{name}]\ncommand = {json.dumps(start[0])}\nargs = {json.dumps(start[1:])}\n"
+                if env:
+                    text += f"\n[mcp_servers.{name}.env]\n" + "".join(f"{k} = {json.dumps(v)}\n" for k, v in env.items())
+            file.write_text(text, encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        data = json.loads(file.read_text(encoding="utf-8")) if file.exists() else {}
+        servers = data.setdefault("mcpServers", {})
+        if action == "remove":
+            servers.pop(name)
+        elif app == "claude" and name in servers:
+            return subprocess.CompletedProcess(cmd, 1, "", f"MCP server {name} already exists in user config")
+        else:
+            servers[name] = {"command": start[0], "args": start[1:], **({"env": env} if env else {})}
+        file.write_text(json.dumps(data), encoding="utf-8")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def _run(self, *args: str, answers: tuple[object, ...] = ()) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        from parlens.cli import main
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out), \
+                mock.patch("builtins.input", side_effect=list(answers)) as self.asked:
+            rc = main(["connect", *args])
+        return rc, out.getvalue()
+
+    def _entries(self, app: str) -> dict:
+        import tomllib
+
+        text = self.files[app].read_text(encoding="utf-8")
+        return tomllib.loads(text)["mcp_servers"] if app == "codex" else json.loads(text)["mcpServers"]
+
+    def test_each_app_gets_parlens_once_and_loses_it_again(self) -> None:
+        self.files["cursor"].parent.mkdir()
+        self.files["cursor"].write_text("", encoding="utf-8")  # Cursor makes an empty file
+        for app, file in self.files.items():
+            with self.subTest(app):
+                rc, out = self._run(app, "--yes")
+                self.assertEqual(rc, 0, out)
+                entry = self._entries(app)["parlens"]
+                self.assertEqual((entry["command"], entry["args"]), (self.python, ["-m", "parlens"]))
+                self.assertNotIn("env", entry)  # Parlens finds the usual config by itself
+                before = file.read_bytes()
+                rc, out = self._run(app, "--yes")
+                self.assertEqual((rc, file.read_bytes()), (0, before), out)
+                self.assertIn("already has Parlens", out)
+                self.assertEqual(self._run(app, "--remove", "--yes")[0], 0)
+                self.assertNotIn("parlens", file.read_text(encoding="utf-8"))
+                self.assertIn("doesn't have Parlens", self._run(app, "--remove", "--yes")[1])
+        self.files["codex"].chmod(0o600)
+        self._run("codex", "--yes")
+        self.assertGreater(self._entries("codex")["parlens"]["tool_timeout_sec"], 600)  # its default is 60 s
+        if os.name == "posix":
+            self.assertEqual(self.files["codex"].stat().st_mode & 0o777, 0o600)
+
+    def test_another_config_is_passed_on(self) -> None:
+        other = self.home / "o ther.json"
+        other.write_text("{}", encoding="utf-8")
+        self.app_path = "/nvm/bin:/usr/bin"
+        self.files["cursor"].parent.mkdir()
+        with mock.patch.dict("os.environ", {"PARLENS_CONFIG": str(other)}):
+            self.assertEqual(self._run(*self.files, "--yes")[0], 0)
+        for app in ("claude", "codex", "agy"):
+            self.assertEqual(self._entries(app)["parlens"]["env"], {"PARLENS_CONFIG": str(other)}, app)
+        self.assertEqual(self._entries("cursor")["parlens"]["env"], {"PARLENS_CONFIG": str(other), "PATH": "/nvm/bin:/usr/bin"})
+
+    def test_what_the_user_has_there_stays(self) -> None:
+        cursor = self.files["cursor"]
+        cursor.parent.mkdir()
+        mine = {"theme": "\u00f6", "mcpServers": {
+            "x": {"url": "http://x"},
+            "agy": {"command": "/old/python", "args": ["-m", "parlens", "serve"], "env": {"PARLENS_CONFIG": "/mine.json"}, "disabled": True},
+        }}
+        cursor.write_text(json.dumps(mine), encoding="utf-8-sig")
+        rc, out = self._run("cursor", answers=("",))  # Enter leaves another installation alone
+        self.assertEqual(rc, 0, out)
+        self.assertIn("as `agy`", out)
+        self.assertIn("/old/python", out)
+        self.assertEqual(json.loads(cursor.read_text(encoding="utf-8-sig")), mine)
+        self.assertEqual(self._run("cursor", answers=("y",))[0], 0)
+        got = json.loads(cursor.read_text(encoding="utf-8"))
+        self.assertEqual(got["mcpServers"]["agy"]["command"], self.python)
+        got["mcpServers"]["agy"].update(command="/old/python", args=["-m", "parlens", "serve"])
+        self.assertEqual(got, mine)  # nothing else changed, and there is no second entry
+        self.assertEqual(json.loads(cursor.with_name("mcp.json.parlens-bak").read_text(encoding="utf-8-sig")), mine)
+
+        codex = self.files["codex"]
+        codex.parent.mkdir()
+        codex.write_text('model = "m"  # mine\n\n[mcp_servers.parlens]\ncommand = "/old/python"\nargs = ["-m", "parlens"]\n'
+                         'tool_timeout_sec = 99\nenabled = false\n\n[mcp_servers.parlens.env]\nA = "b"\n', encoding="utf-8")
+        self.assertEqual(self._run("codex", "--yes")[0], 0)
+        self.assertIn("# mine", codex.read_text(encoding="utf-8"))
+        self.assertEqual(self._entries("codex")["parlens"], {
+            "command": self.python, "args": ["-m", "parlens"], "tool_timeout_sec": 99, "enabled": False, "env": {"A": "b"},
+        })
+
+        self.files["claude"].write_text(json.dumps({"n": 1, "mcpServers": {
+            "parlens": {"command": "/old/python", "args": ["-m", "parlens"], "env": {"A": "b"}}}}), encoding="utf-8")
+        self.assertEqual(self._run("claude", "--yes")[0], 0)
+        self.assertEqual(self._entries("claude")["parlens"], {"command": self.python, "args": ["-m", "parlens"], "env": {"A": "b"}})
+
+    def test_nothing_is_changed_without_a_yes_or_when_unsure(self) -> None:
+        cursor = self.files["cursor"]
+        cursor.parent.mkdir()
+        for text, answers in (("{}", ("n",)), ("{}", (EOFError(),)), ("{ // mine\n}", ("y",)), ("[]", ("y",)),
+                              ('{"mcpServers": {"parlens": {"command": "other"}}}', ("y",))):
+            with self.subTest(text=text, answers=answers):
+                cursor.write_text(text, encoding="utf-8")
+                rc, out = self._run("cursor", answers=answers)
+                self.assertEqual(rc, 0 if text == "{}" else 1, out)
+                self.assertEqual(cursor.read_text(encoding="utf-8"), text)
+        self.cfg.unlink()
+        rc, out = self._run("cursor", "--yes")
+        self.assertEqual(rc, 1)
+        self.assertIn("init", out)
+
+    def test_an_app_that_is_missing_or_refuses(self) -> None:
+        self.installed = {"claude"}
+        with mock.patch("parlens.connect.subprocess.run", side_effect=lambda cmd, **_: subprocess.CompletedProcess(cmd, 1, "", "no way")):
+            rc, out = self._run("claude", "codex", "cursor", "--yes")
+        self.assertEqual(rc, 1)
+        self.assertIn("no way", out)
+        self.assertIn("Codex was not found", out)
+        self.assertIn("Cursor was not found", out)
+
+    def test_claude_gets_its_old_entry_back_if_the_new_one_fails(self) -> None:
+        old = {"parlens": {"command": "/old/python", "args": ["-m", "parlens"]}}
+        self.files["claude"].write_text(json.dumps({"mcpServers": old}), encoding="utf-8")
+
+        def fails(cmd: list[str], **kw: object) -> object:
+            return subprocess.CompletedProcess(cmd, 1, "", "no way") if self.python in cmd else self._program(cmd, **kw)
+
+        with mock.patch("parlens.connect.subprocess.run", side_effect=fails):
+            self.assertEqual(self._run("claude", "--yes")[0], 1)
+        self.assertEqual(self._entries("claude"), old)
+
+    def test_without_a_name_it_asks(self) -> None:
+        self._run("claude", "--yes")
+        rc, out = self._run(answers=("",))
+        self.assertEqual(rc, 0, out)
+        self.assertIn("[codex agy]", self.asked.call_args.args[0])
+        self.assertIn("parlens", self._entries("agy"))
+        self.assertIn("Nothing to do", self._run()[1])
+        self.assertEqual(self._run("--remove", answers=("codex, agy",))[0], 0)
+        self.assertEqual((self._entries("agy"), "parlens" in self._entries("claude")), ({}, True))
+        self.assertEqual(self._run("--remove", answers=("none",))[0], 0)
+        self.assertEqual(self._run("--remove", answers=("word",))[0], 2)
+
+    def test_claude_desktop_file(self) -> None:
+        from parlens.connect import _desktop_file
+
+        name = "claude_desktop_config.json"
+        with mock.patch("sys.platform", "win32"):
+            self.assertIsNone(_desktop_file())
+            left_behind, used = self.home / "R" / "Claude", self.home / "L" / "Claude-Data" / "claude_x"
+            for age, folder in ((1000, left_behind), (10, used)):
+                folder.mkdir(parents=True)
+                (folder / name).write_text("{}", encoding="utf-8")
+                os.utime(folder / name, (time.time() - age,) * 2)
+            self.assertEqual(_desktop_file(), used / name)
+            rc, out = self._run("claude-desktop", "--yes")
+            self.assertEqual(rc, 0, out)
+            self.assertIn(str(used / name), out)
+            self.assertIn("parlens", json.loads((used / name).read_text(encoding="utf-8"))["mcpServers"])
+            self.assertEqual(self._run("claude-desktop", "--yes", "--file", str(left_behind / name))[0], 0)
+            self.assertIn("parlens", (left_behind / name).read_text(encoding="utf-8"))
+        with mock.patch("sys.platform", "darwin"):
+            mac = self.home / "Library" / "Application Support" / "Claude"
+            mac.mkdir(parents=True)
+            self.assertEqual(_desktop_file(), mac / name)
+        self.assertEqual(self._run("codex", "--file", "x")[0], 2)
+
+    def test_init_offers_the_apps_it_finds(self) -> None:
+        import contextlib
+        import io
+
+        from parlens.cli import main
+
+        for answer, added in (("n", False), (EOFError(), False), ("", True)):
+            out = io.StringIO()
+            with self.subTest(answer=answer), contextlib.redirect_stdout(out), \
+                    mock.patch("parlens.shortcut.menu_to_offer", return_value=None), \
+                    mock.patch("builtins.input", side_effect=[str(self.home), "", "", answer]) as asked:
+                self.assertEqual(main(["init"]), 0)
+            self.assertIn("Claude Code, Codex and Antigravity CLI", asked.call_args.args[0])
+            self.assertEqual(self.files["claude"].exists(), added)
+            self.assertEqual("[mcp_servers.parlens]" in out.getvalue(), not added)
+            self.assertIn('"mcpServers"', out.getvalue())  # for any other app
+        self.assertIn("parlens", self._entries("codex"))
 
 
 class TestStartNotice(unittest.TestCase):
@@ -2834,6 +3095,7 @@ class TestConfigSafety(unittest.TestCase):
             mock.patch("pathlib.Path.home", return_value=self.home),
             mock.patch("parlens.config._repo_root", return_value=None),  # as if pip-installed
             mock.patch("parlens.shortcut.menu_to_offer", return_value=None),  # `init` must not touch the real menu
+            mock.patch("parlens.connect.offer", return_value=False),  # nor the real apps
         ):
             patcher.start()
             self.addCleanup(patcher.stop)
