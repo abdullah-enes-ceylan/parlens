@@ -2673,13 +2673,14 @@ document.addEventListener("click", (e) => {
 
 // Who sent a request: the MCP client's own name (see caller.py). Lines logged before callers
 // were recorded have no `caller` at all and were always shown as Claude.
+const isClaudeApp = ev => /^local-agent-mode-/i.test(ev.caller?.client || "");  // logged as unknown before 3.0.1
 function callerName(ev) {
-  if (!("caller" in ev)) return "Claude";
+  if (!("caller" in ev) || isClaudeApp(ev)) return "Claude";
   return ev.caller?.name || t("mcpClient");
 }
 
 function callerKind(ev) {
-  if (!("caller" in ev)) return "claude";
+  if (!("caller" in ev) || isClaudeApp(ev)) return "claude";
   return ["claude", "codex", "cursor", "antigravity"].includes(ev.caller?.kind) ? ev.caller.kind : "other";
 }
 

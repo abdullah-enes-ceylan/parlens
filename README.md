@@ -4,9 +4,9 @@
 
 Parlens connects the AI agents on your computer. Claude, Codex and Google Antigravity can hand work to each other, you can talk with all of them in one room, and you see every step live in your browser. It is an MCP server, so Cursor and other MCP clients can hand out work too.
 
-![The live viewer: Claude Code asked Antigravity for a review, got an answer, and asked again; the second task is still running](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/viewer.png)
+![The live viewer: Claude asked Antigravity for a review, got an answer, and asked again; the second task is still running](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/viewer.png)
 
-*Claude Code asked Antigravity to review a change, and Antigravity is checking the fix. (Sample data)*
+*Claude asked Antigravity to review a change, and Antigravity is checking the fix. (Sample data)*
 
 ## What you can do with it
 

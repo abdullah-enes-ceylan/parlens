@@ -3883,6 +3883,24 @@ class TestCaller(unittest.TestCase):
     def _events(self) -> list[dict]:
         return ViewerStore(self.cfg.log_dir).read_all_events()
 
+    def test_the_claude_app_is_claude(self) -> None:
+        from parlens.caller import caller_name, describe_client
+
+        # The desktop app names itself after the server's entry in its settings.
+        got = describe_client("local-agent-mode-parlens", None, "1.0.0")
+        self.assertEqual((got["kind"], got["name"]), ("claude", "Claude"))
+        # Logged by a version that did not know this name yet:
+        old = {"caller": {"kind": "other", "name": "local-agent-mode-agy", "client": "local-agent-mode-agy"}}
+        self.assertEqual(caller_name(old), "Claude")
+        if shutil.which("node"):
+            from parlens.viewer import HTML_PAGE
+
+            start = HTML_PAGE.index("const isClaudeApp")
+            code = HTML_PAGE[start:HTML_PAGE.index("// The mark next to a name", start)]
+            js = f'const t = k => k;\n{code}\nconst e = {json.dumps(old)};\nconsole.log(callerName(e), callerKind(e), callerName({{caller: {{name: "Codex", kind: "codex", client: "codex"}}}}))'
+            out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+            self.assertEqual(out.split(), ["Claude", "claude", "Codex"])
+
     def test_every_delegation_tool_records_the_client(self) -> None:
         f = str(self.root)
         calls = {

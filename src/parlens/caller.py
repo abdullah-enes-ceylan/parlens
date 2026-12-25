@@ -15,7 +15,8 @@ if TYPE_CHECKING:  # the viewer uses this module too and doesn't need the MCP SD
 
 # clientInfo.name prefix -> (kind, shown name). The kind picks the colour in the viewer.
 _KNOWN = (
-    (re.compile(r"claude", re.I), "claude", "Claude"),
+    # The desktop app calls itself "local-agent-mode-" and the name of the server's entry in its settings.
+    (re.compile(r"claude|local-agent-mode-", re.I), "claude", "Claude"),
     (re.compile(r"codex", re.I), "codex", "Codex"),
     (re.compile(r"cursor", re.I), "cursor", "Cursor"),
     (re.compile(r"antigravity", re.I), "antigravity", "Antigravity"),
@@ -72,4 +73,8 @@ def caller_name(event: dict[str, Any]) -> str:
     if "caller" not in event:
         return LEGACY_NAME
     caller = event["caller"]
-    return str(caller.get("name") or UNKNOWN_NAME) if isinstance(caller, dict) else UNKNOWN_NAME
+    if not isinstance(caller, dict):
+        return UNKNOWN_NAME
+    # Looked up again: older versions logged some known clients as unknown ones.
+    known = describe_client(caller.get("client"))
+    return known["name"] if known and known["kind"] != "other" else str(caller.get("name") or UNKNOWN_NAME)

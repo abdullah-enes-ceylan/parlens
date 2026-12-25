@@ -7,6 +7,10 @@
 - Viewer: in the theme Plain, every message now has a box of its own. Whoever asks (an app, or you in a room) is on the right in blue, the answers are on the left.
 - Viewer: in the theme Chat, the sign of the agent is at the top of its message, beside the name.
 
+### Fixed
+
+- The Claude desktop app was shown as "local-agent-mode-…" without its logo, also in earlier conversations. It is Claude now. Without this, `ask_agents` also asked Claude when Claude itself was asking, and Claude's messages in a room counted as a guest's.
+
 ## 3.0.0
 
 Nothing you have set up needs a change. The viewer looks different, which is why this is 3.0.0.
