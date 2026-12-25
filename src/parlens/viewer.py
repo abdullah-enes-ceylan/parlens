@@ -796,7 +796,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
 <link rel="icon" type="image/svg+xml" href="/icons/parlens.svg">
 <link rel="preload" href="/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
 <style>
-  /* Geist fonts ship with Parlens and are served by this viewer: no request leaves the machine. */
+  /* The fonts ship with Parlens and are served by this viewer: no request leaves the machine. */
   @font-face {
     font-family: "Geist"; src: url("/fonts/Geist-Variable.woff2") format("woff2");
     font-weight: 100 900; font-style: normal; font-display: swap;
@@ -805,14 +805,35 @@ HTML_PAGE = r"""<!DOCTYPE html>
     font-family: "Geist Mono"; src: url("/fonts/GeistMono-Variable.woff2") format("woff2");
     font-weight: 100 900; font-style: normal; font-display: swap;
   }
+  /* The fonts of the themes Soft and Chat, in two parts each; other scripts are shown in Geist. */
+  @font-face {
+    font-family: "Figtree"; src: url("/fonts/Figtree-Latin.woff2") format("woff2");
+    font-weight: 300 900; font-style: normal; font-display: swap;
+    unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+  }
+  @font-face {
+    font-family: "Figtree"; src: url("/fonts/Figtree-LatinExt.woff2") format("woff2");
+    font-weight: 300 900; font-style: normal; font-display: swap;
+    unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+  }
+  @font-face {
+    font-family: "Rubik"; src: url("/fonts/Rubik-Latin.woff2") format("woff2");
+    font-weight: 300 900; font-style: normal; font-display: swap;
+    unicode-range: U+0000-00FF, U+0131, U+0152-0153, U+02BB-02BC, U+02C6, U+02DA, U+02DC, U+0304, U+0308, U+0329, U+2000-206F, U+20AC, U+2122, U+2191, U+2193, U+2212, U+2215, U+FEFF, U+FFFD;
+  }
+  @font-face {
+    font-family: "Rubik"; src: url("/fonts/Rubik-LatinExt.woff2") format("woff2");
+    font-weight: 300 900; font-style: normal; font-display: swap;
+    unicode-range: U+0100-02BA, U+02BD-02C5, U+02C7-02CC, U+02CE-02D7, U+02DD-02FF, U+0304, U+0308, U+0329, U+1D00-1DBF, U+1E00-1E9F, U+1EF2-1EFF, U+2020, U+20A0-20AB, U+20AD-20C4, U+2113, U+2C60-2C7F, U+A720-A7FF;
+  }
   :root {
-    --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --font-mono: "Geist Mono", ui-monospace, SFMono-Regular, Consolas, monospace;
     --pad: 28px;  /* left and right of everything in the main area */
   }
   /* A theme is a set of colours here and its own layout further down. Every theme sets the same names. */
   :root, [data-theme="plain"] {
     color-scheme: dark;
+    --font-sans: "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --bg: #0c0d0f;
     --main: #0c0d0f;
     --sidebar: #0c0d0f;
@@ -859,6 +880,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   [data-theme="soft"] {
     color-scheme: light;
+    --font-sans: "Figtree", "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --bg: #ececea;
     --main: #ffffff;
     --sidebar: #ececea;
@@ -905,6 +927,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   [data-theme="chat"] {
     color-scheme: dark;
+    --font-sans: "Rubik", "Geist", ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
     --bg: #0e1517;
     --main: #0e1517;
     --sidebar: #142023;
@@ -4153,6 +4176,10 @@ pollJobs();
 _ASSETS = {
     "/fonts/Geist-Variable.woff2": "font/woff2",
     "/fonts/GeistMono-Variable.woff2": "font/woff2",
+    "/fonts/Figtree-Latin.woff2": "font/woff2",
+    "/fonts/Figtree-LatinExt.woff2": "font/woff2",
+    "/fonts/Rubik-Latin.woff2": "font/woff2",
+    "/fonts/Rubik-LatinExt.woff2": "font/woff2",
     "/icons/claude.svg": "image/svg+xml",
     "/icons/codex.svg": "image/svg+xml",
     "/icons/antigravity.svg": "image/svg+xml",

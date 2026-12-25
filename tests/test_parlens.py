@@ -7410,11 +7410,19 @@ class TestService(unittest.TestCase):
         self.assertIsNone(re.search(r'(?:src|href)=["\']https?://', HTML_PAGE))
         self._service("tok")
         base = f"http://127.0.0.1:{self.cfg.viewer_port}/fonts/"
-        for name in ("Geist-Variable.woff2", "GeistMono-Variable.woff2"):
+        used = set(re.findall(r'url\("/fonts/([^"]+)"\)', HTML_PAGE))
+        self.assertEqual({n.split("-")[0] for n in used}, {"Geist", "GeistMono", "Figtree", "Rubik"})
+        import parlens
+
+        folder = Path(parlens.__file__).parent / "fonts"
+        self.assertEqual({p.name for p in folder.glob("*.woff2")}, used)
+        for family in ("Figtree", "Rubik"):
+            self.assertIn(f"The {family} Project Authors", (folder / f"OFL-{family}.txt").read_text(encoding="utf-8"))
+        for name in used:
             with urllib.request.urlopen(base + name, timeout=5) as r:
                 self.assertEqual(r.headers["Content-Type"], "font/woff2")
                 self.assertEqual(r.read(4), b"wOF2")
-        for bad in ("OFL.txt", "..%2Fviewer.py", "nope.woff2"):
+        for bad in ("OFL.txt", "OFL-Rubik.txt", "..%2Fviewer.py", "nope.woff2"):
             with self.assertRaises(urllib.error.HTTPError) as ctx:
                 urllib.request.urlopen(base + bad, timeout=5)
             self.assertEqual(ctx.exception.code, 404)

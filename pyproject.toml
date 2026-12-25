@@ -8,7 +8,7 @@ dynamic = ["version"]
 description = "Let Claude, Codex and Google Antigravity hand work to each other over MCP, talk with all of them in one room, and watch every step in a live local viewer."
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE", "src/parlens/fonts/OFL.txt", "src/parlens/icons/LICENSE.txt"]
+license-files = ["LICENSE", "src/parlens/fonts/OFL*.txt", "src/parlens/icons/LICENSE.txt"]
 authors = [
     { name = "Abdullah Enes Ceylan" },
 ]
@@ -53,9 +53,9 @@ version = { attr = "parlens.__version__" }
 where = ["src"]
 
 [tool.setuptools.package-data]
-# Files the viewer serves locally: Geist fonts (SIL OFL, see fonts/OFL.txt) and agent logos
+# Files the viewer serves locally: the fonts Geist, Figtree and Rubik (SIL OFL, see fonts/OFL*.txt) and agent logos
 # (SVG files from lobehub/lobe-icons 1.107.0, MIT, see icons/LICENSE.txt).
-parlens = ["fonts/*.woff2", "fonts/OFL.txt", "icons/*.svg", "icons/*.ico", "icons/*.icns", "icons/LICENSE.txt"]
+parlens = ["fonts/*.woff2", "fonts/OFL*.txt", "icons/*.svg", "icons/*.ico", "icons/*.icns", "icons/LICENSE.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
