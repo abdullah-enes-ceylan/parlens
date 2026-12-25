@@ -18,6 +18,10 @@
 - Viewer: text you had typed in a room but not sent moved along to the next room you opened. It now stays with its room.
 - Rooms: after stopping one agent, the next one was told that it "went first but did not finish", also for a message it had never begun, and could start while the stopped one was still ending.
 - `npm_run`: cancelling the call now stops npm. It went on for up to ten minutes, and the same task could not be started again.
+- `parlens connect`: moving an app to another installation of Parlens dropped settings of the entry, such as `timeout`, for Claude Code and Antigravity CLI, although it said they stay.
+- `parlens connect claude`: if the change failed, the old entry could be gone. It is put back, and there is a copy of the file (`.claude.json.parlens-bak`).
+- `parlens connect codex` stopped with a Python error if `config.toml` had been saved with a byte order mark, as some Windows editors do, or if the entry had unusual settings.
+- `parlens init` offered no app at all if the settings file of one of them could not be read. It now names that file and offers the others.
 
 ## 3.0.1
 

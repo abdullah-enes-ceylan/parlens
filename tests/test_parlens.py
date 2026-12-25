@@ -1044,6 +1044,7 @@ class TestConnect(unittest.TestCase):
             patcher.start()
             self.addCleanup(patcher.stop)
         self.app_path: str | None = None
+        self.old_claude = False  # one that doesn't read the entry from stdin
         # APPS holds the functions themselves, so point it at the stand-ins too.
         from dataclasses import replace
 
@@ -1062,8 +1063,18 @@ class TestConnect(unittest.TestCase):
         return name if name in self.installed else None
 
     def _program(self, cmd: list[str], **_kw: object) -> object:
-        """`claude|codex|agy mcp add|remove`, as seen with the real ones."""
+        """`claude|codex|agy mcp add|remove` and `claude mcp add-json`, as seen with the real ones."""
         self.calls.append(cmd)
+        if cmd[2] == "add-json":
+            self.assertEqual((cmd[0], cmd[3:5], cmd[6]), ("claude", ["-s", "user"], "-"))
+            if self.old_claude:
+                return subprocess.CompletedProcess(cmd, 1, "", "Invalid JSON")
+            data = json.loads(self.files["claude"].read_text(encoding="utf-8"))
+            if cmd[5] in data["mcpServers"]:
+                return subprocess.CompletedProcess(cmd, 1, "", "already exists")
+            data["mcpServers"][cmd[5]] = json.loads(str(_kw["input"]))
+            self.files["claude"].write_text(json.dumps(data), encoding="utf-8")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
         app, action, rest = cmd[0], cmd[2], list(cmd[3:])
         start = rest[rest.index("--") + 1:] if "--" in rest else []
         rest = rest[:rest.index("--")] if "--" in rest else rest
@@ -1216,11 +1227,79 @@ class TestConnect(unittest.TestCase):
         self.files["claude"].write_text(json.dumps({"mcpServers": old}), encoding="utf-8")
 
         def fails(cmd: list[str], **kw: object) -> object:
-            return subprocess.CompletedProcess(cmd, 1, "", "no way") if self.python in cmd else self._program(cmd, **kw)
+            new = self.python in cmd or json.dumps(self.python) in str(kw.get("input"))
+            return subprocess.CompletedProcess(cmd, 1, "", "no way") if new else self._program(cmd, **kw)
+
+        for entry in (old["parlens"], {"command": "/old/parlens"}, {"command": "/old/parlens", "args": None}):
+            with self.subTest(entry=entry), mock.patch("parlens.connect.subprocess.run", side_effect=fails):
+                self.files["claude"].write_text(json.dumps({"mcpServers": {"parlens": entry}}), encoding="utf-8")
+                rc, out = self._run("claude", "--yes")
+                self.assertEqual(rc, 1)
+                self.assertIn("no way", out)
+                self.assertEqual(self._entries("claude"), {"parlens": entry})
+
+    def test_the_old_entry_is_never_just_gone(self) -> None:
+        entry = {"mcpServers": {"parlens": {"command": "/old/parlens"}}}
+        self.files["claude"].write_text(json.dumps(entry), encoding="utf-8")
+
+        def fails(cmd: list[str], **kw: object) -> object:
+            return self._program(cmd, **kw) if cmd[2] == "remove" else subprocess.CompletedProcess(cmd, 1, "", "no way")
 
         with mock.patch("parlens.connect.subprocess.run", side_effect=fails):
-            self.assertEqual(self._run("claude", "--yes")[0], 1)
-        self.assertEqual(self._entries("claude"), old)
+            rc, out = self._run("claude", "--yes")
+        saved = self.home / ".claude.json.parlens-bak"
+        self.assertEqual((rc, json.loads(saved.read_text(encoding="utf-8"))), (1, entry))
+        self.assertIn(str(saved), out)
+
+    def test_the_other_settings_of_an_entry_stay(self) -> None:
+        old = {"command": "/old/python", "args": ["-m", "parlens"], "env": {"A": "b"}, "timeout": 600000}
+        for app in ("claude", "agy", "cursor"):
+            with self.subTest(app):
+                self.files[app].parent.mkdir(parents=True, exist_ok=True)
+                self.files[app].write_text(json.dumps({"mcpServers": {"parlens": old, "x": {"url": "u"}}}), encoding="utf-8")
+                rc, out = self._run(app, "--yes")
+                self.assertEqual(rc, 0, out)
+                self.assertEqual(self._entries(app), {"parlens": {**old, "command": self.python}, "x": {"url": "u"}})
+                self.assertNotIn("not kept", out)
+        self.old_claude = True  # then it says what is missing
+        self.files["claude"].write_text(json.dumps({"mcpServers": {"parlens": old}}), encoding="utf-8")
+        rc, out = self._run("claude", "--yes")
+        self.assertEqual((rc, self._entries("claude")["parlens"]["command"]), (0, self.python))
+        self.assertIn("not kept: timeout", out)
+
+    def test_codex_files_that_are_harder_to_change(self) -> None:
+        codex = self.files["codex"]
+        codex.parent.mkdir()
+        head = f"[mcp_servers.parlens]\ncommand = {json.dumps(self.python)}\nargs = ['-m', 'parlens']\n"
+        codex.write_text(head, encoding="utf-8-sig")  # as some Windows editors save it
+        rc, out = self._run("codex", "--yes")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(codex.read_bytes().startswith(b"\xef\xbb\xbf"))
+        self.assertIn("tool_timeout_sec", codex.read_text(encoding="utf-8-sig"))
+        for more in ("since = 2026-01-01\n", "'odd key' = 1\n", "list = [{a = 1}]\n"):  # can't be written back
+            with self.subTest(more):
+                text = head.replace(json.dumps(self.python), "'/old/python'") + more
+                codex.write_text(text, encoding="utf-8")
+                rc, out = self._run("codex", "--yes")
+                self.assertEqual((rc, codex.read_text(encoding="utf-8")), (1, text), out)
+                self.assertIn("change `command` there", out)
+
+    def test_one_broken_file_does_not_hide_the_other_apps(self) -> None:
+        import contextlib
+        import io
+
+        from parlens import connect
+
+        self.installed = {"claude"}
+        self.files["cursor"].parent.mkdir()
+        self.files["cursor"].write_text("{ // mine\n}", encoding="utf-8")
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch("builtins.input", return_value="y") as asked:
+            self.assertFalse(connect.offer(self.cfg))  # not all of them have it
+        self.assertIn("Claude Code", asked.call_args.args[0])
+        self.assertNotIn("Cursor", asked.call_args.args[0])
+        self.assertIn(str(self.files["cursor"]), out.getvalue())
+        self.assertIn("parlens", self._entries("claude"))
 
     def test_without_a_name_it_asks(self) -> None:
         self._run("claude", "--yes")

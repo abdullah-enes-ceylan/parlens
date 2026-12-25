@@ -135,14 +135,14 @@ def connected_as(app: App, file: Path | None = None) -> tuple[str, dict[str, Any
 
 # --- Changing it ---------------------------------------------------------------------------
 
-def _call(app: App, *args: str) -> None:
+def _call(app: App, *args: str, stdin: str | None = None) -> None:
     program = app.program() if app.program else None
     if not program:
         raise ConfigError(f"{app.name} was not found on this computer.")
     try:
         done = subprocess.run(
             [program, "mcp", *args], capture_output=True, text=True, encoding="utf-8", errors="replace",
-            timeout=60, stdin=subprocess.DEVNULL, cwd=Path.home(),
+            timeout=60, cwd=Path.home(), **({"stdin": subprocess.DEVNULL} if stdin is None else {"input": stdin}),
         )
     except (OSError, subprocess.SubprocessError) as e:
         raise ConfigError(f"{app.name} could not be changed: {e}") from e
@@ -150,9 +150,11 @@ def _call(app: App, *args: str) -> None:
         raise ConfigError(f"{app.name} could not be changed: {(done.stderr.strip() or done.stdout.strip())[-600:]}")
 
 
-def _backup(file: Path) -> None:
+def _backup(file: Path) -> Path:
+    copy = file.with_name(file.name + ".parlens-bak")
     if file.is_file():
-        shutil.copy2(file, file.with_name(file.name + ".parlens-bak"))
+        shutil.copy2(file, copy)
+    return copy
 
 
 def _change_json(file: Path, name: str, entry: dict[str, Any] | None) -> None:
@@ -167,44 +169,76 @@ def _change_json(file: Path, name: str, entry: dict[str, Any] | None) -> None:
     write_config_file(file, {**data, "mcpServers": servers})
 
 
+def _toml_lines(options: dict[str, Any], line_end: str = "\n") -> str | None:
+    """The options as lines of a TOML table; None if they can't be written that simply."""
+    try:
+        lines = "".join(f"{key} = {json.dumps(value, ensure_ascii=False)}{line_end}" for key, value in options.items())
+        return lines if tomllib.loads(lines) == options else None
+    except (TypeError, ValueError):
+        return None
+
+
 def _codex_options(name: str, options: dict[str, Any]) -> None:
     """Set what `codex mcp add` has no option for. The rest of the file, comments too, stays."""
     file = _codex_file().resolve()
     text = file.read_bytes().decode("utf-8")
-    line_end = "\r\n" if "\r\n" in text else "\n"
-    lines = "".join(f"{key} = {json.dumps(value, ensure_ascii=False)}{line_end}" for key, value in options.items())
+    mark, text = text[:text.startswith("\ufeff")], text.removeprefix("\ufeff")  # some Windows editors put it there
+    lines = _toml_lines(options, "\r\n" if "\r\n" in text else "\n") or ""
     new, count = re.subn(rf"(?m)^\[mcp_servers\.\"?{re.escape(name)}\"?\][^\n]*\n", lambda m: m.group() + lines, text)
-    wanted = tomllib.loads(text)
-    wanted["mcp_servers"][name].update(options)
-    if count != 1 or tomllib.loads(new) != wanted:
+    try:
+        wanted = tomllib.loads(text)
+        wanted["mcp_servers"][name].update(options)
+        right = count == 1 and tomllib.loads(new) == wanted
+    except (ValueError, KeyError):
+        right = False
+    if not right:
         raise ConfigError(f"Add this to [mcp_servers.{name}] in {file} yourself:\n{lines}")
     tmp = file.with_name(file.name + ".parlens-tmp")
     tmp.touch()
     shutil.copymode(file, tmp)  # it may hold keys
-    tmp.write_bytes(new.encode("utf-8"))
+    tmp.write_bytes((mark + new).encode("utf-8"))
     os.replace(tmp, file)
+
+
+def _replace_in_claude(app: App, file: Path, name: str, entry: dict[str, Any], old: dict[str, Any]) -> None:
+    """Claude Code refuses a name that is taken, so the old entry has to go first."""
+
+    def put(what: dict[str, Any]) -> None:
+        try:
+            _call(app, "add-json", "-s", "user", name, "-", stdin=json.dumps(what))
+        except ConfigError:  # an older version, or inside a session of Claude Code, which refuses stdin there
+            env = [a for k, v in (what.get("env") or {}).items() for a in ("-e", f"{k}={v}")]
+            _call(app, "add", "-s", "user", name, *env, "--", str(what["command"]), *map(str, what.get("args") or []))
+
+    saved = _backup(file)
+    _call(app, "remove", "-s", "user", name)
+    try:
+        put({**old, **entry})
+    except ConfigError as e:
+        try:
+            put(old)
+        except ConfigError:
+            raise ConfigError(f"{e}\nThe old entry could not be put back either. It is in mcpServers in {saved}") from e
+        raise
+    if lost := old.keys() - _servers(app, file).get(name, {}).keys():
+        print(f"{app.name}: these settings of the entry were not kept: {', '.join(sorted(lost))}")
 
 
 def _add(app: App, file: Path, name: str, entry: dict[str, Any], old: dict[str, Any] | None = None) -> None:
     env = [f"{k}={v}" for k, v in (entry.get("env") or {}).items()]
     start = ["--", entry["command"], *entry["args"]]
-    if app.id == "claude":
-        if old:  # it refuses a name that is taken
-            _call(app, "remove", "-s", "user", name)
-        try:
-            _call(app, "add", "-s", "user", name, *(a for e in env for a in ("-e", e)), *start)
-        except ConfigError:
-            if old:
-                _add(app, file, name, old)
-            raise
+    if app.id == "claude" and old:
+        _replace_in_claude(app, file, name, entry, old)
+    elif app.id == "claude":
+        _call(app, "add", "-s", "user", name, *(a for e in env for a in ("-e", e)), *start)
     elif app.id == "codex":
         kept = {k: v for k, v in (old or {}).items() if k not in ("command", "args", "env")}
-        if any(isinstance(v, dict) for v in kept.values()):
+        if _toml_lines(kept) is None or any(isinstance(v, dict) for v in kept.values()):
             raise ConfigError(f"Its entry in {file} has settings of its own; change `command` there to:\n{json.dumps(entry['command'])}")
         _backup(file)
         _call(app, "add", name, *(a for e in env for a in ("--env", e)), *start)
         _codex_options(name, {"tool_timeout_sec": CODEX_TOOL_TIMEOUT_S, **kept})
-    elif app.id == "agy":
+    elif app.id == "agy" and not old:  # it would drop what else an old entry has
         _backup(file)
         _call(app, "add", *(a for e in env for a in ("--env", e)), name, *start)
     else:
@@ -356,17 +390,20 @@ def connect_command(ids: list[str], remove: bool = False, sure: bool = False, fi
 
 def offer(config: Path) -> bool:
     """At the end of `parlens init`: whether Parlens was added to all apps that were found."""
-    try:
-        apps = [app for app in APPS.values() if app.found() and not connected_as(app)]
-    except ConfigError:
-        return False
+    apps, done = [], True
+    for app in APPS.values():
+        try:
+            if app.found() and not connected_as(app):
+                apps.append(app)
+        except ConfigError as e:  # the others can still be added
+            print(f"{app.name}: {e}")
+            done = False
     if not apps:
         return False
     names = [a.name for a in apps]
     listed = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
     if not ask(f"Add Parlens to {listed}?"):
         return False
-    done = True
     for app in apps:
         try:
             connect(app, new_entry(config), sure=True)
