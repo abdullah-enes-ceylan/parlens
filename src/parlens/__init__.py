@@ -1,3 +1,3 @@
 """Parlens: an MCP server through which Claude, Codex and Antigravity hand work to each other."""
 
-__version__ = "2.7.1"
+__version__ = "2.8.0"
