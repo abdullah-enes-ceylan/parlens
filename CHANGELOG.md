@@ -9,6 +9,10 @@
 - Rooms: while several agents work, each one has its own Stop button. The others go on.
 - After a task in `accept-edits` or `auto` mode, the answer, the room and the viewer list the files that changed meanwhile, also if the agent was stopped or failed.
 
+### Changed
+
+- Viewer: the conversation list no longer shows the beginning of the first message. It appears when you point at a conversation.
+
 ## 2.9.0
 
 ### New

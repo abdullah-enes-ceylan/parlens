@@ -991,10 +991,6 @@ HTML_PAGE = r"""<!DOCTYPE html>
     white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
   .conv-time { font-size: 11px; color: var(--muted); font-variant-numeric: tabular-nums; flex-shrink: 0; }
-  .conv-sub {
-    font-size: 11.5px; color: var(--muted); margin-top: 2px;
-    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
-  }
 
   .sidebar-foot {
     padding: 10px 12px; border-top: 1px solid var(--border);
@@ -2596,12 +2592,11 @@ function renderSidebar() {
     if (sel) selectedLabel = `${folder} · ${shortId}`;
     const errBadge = g.errors ? ` <span class="badge err" style="height:16px;padding:0 5px">${g.errors}</span>` : "";
     parts.push(`
-      <div class="conv-item ${sel}" data-conv="${escHtml(g.key)}" role="button" tabindex="0"${sel ? ' aria-current="true"' : ""}>
+      <div class="conv-item ${sel}" data-conv="${escHtml(g.key)}" title="${escHtml(g.preview || "")}" role="button" tabindex="0"${sel ? ' aria-current="true"' : ""}>
         <div class="conv-row">
           <span class="conv-name">${escHtml(folder)} · ${escHtml(shortId)}</span>
           <span class="conv-time">${g.count} · ${escHtml(fmtConvDate(g.last_ts))}${errBadge}</span>
         </div>
-        <div class="conv-sub">${escHtml(g.preview || "-")}</div>
       </div>
     `);
   }
