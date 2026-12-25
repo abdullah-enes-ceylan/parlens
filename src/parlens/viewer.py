@@ -1615,6 +1615,8 @@ const I18N = {
     create: "Create",
     send: "Send",
     stop: "Stop",
+    stopAll: "Stop all",
+    stopAgent: "Stop {a}",
     you: "You",
     roomEmpty: "Create or select a room to chat with your agents: they are on the left, you are on the right.",
     roomAgents: "Agents",
@@ -1785,6 +1787,8 @@ const I18N = {
     create: "Oluştur",
     send: "Gönder",
     stop: "Durdur",
+    stopAll: "Hepsini durdur",
+    stopAgent: "Durdur: {a}",
     you: "Sen",
     roomEmpty: "Ajanlarınla konuşmak için bir oda oluştur veya seç: solda onlar, sağda sen.",
     roomAgents: "Ajanlar",
@@ -2338,6 +2342,7 @@ const CARD_ACTIONS = {
   "collapse": btn => toggleCollapse(Number(btn.dataset.seq)),
   "cancel-job": btn => cancelJob(btn, btn.dataset.job),
   "permission": btn => answerPermission(btn),
+  "stop-agent": btn => stopRoom(btn, { agent: btn.dataset.agent }),
 };
 
 function copyMessage(btn, messages) {
@@ -3314,6 +3319,7 @@ function renderRoomFeedDom() {
   const working = Object.keys(state.roomBusy).filter(id => state.roomBusy[id]);
   const anyBusy = working.length > 0;
   els.roomStopBtn.style.display = anyBusy ? "inline-flex" : "none";
+  els.roomStopBtn.textContent = t(working.length > 1 ? "stopAll" : "stop");
   for (const btn of [els.roomRenameBtn, els.roomDeleteBtn]) btn.style.display = state.selectedRoom ? "" : "none";
   els.roomFolder.textContent = (state.selectedRoom && state.roomMeta && state.roomMeta.folder) || "";
   if (!state.selectedRoom || (!state.roomMessages.length && !anyBusy)) {
@@ -3369,7 +3375,7 @@ function renderRoomFeedDom() {
   const liveLine = (agent) =>
     `<div class="card-body room-live" translate="no" aria-live="off" data-agent="${agent}" style="padding:6px 12px;font-size:12px;color:var(--muted)"></div>`;
   for (const id of working) {
-    parts.push(`<article class="card pending ${agentCard(id)}"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${escHtml(ta("working", agentName(id)))}</span></div>${liveLine(id)}</article>`);
+    parts.push(`<article class="card pending ${agentCard(id)}"><div class="card-head" translate="no"><span class="spinner"></span><span class="role">${escHtml(ta("working", agentName(id)))}</span>${working.length > 1 ? `<span class="card-actions"><button class="btn sm destructive" data-act="stop-agent" data-agent="${escHtml(id)}" aria-label="${escHtml(ta("stopAgent", agentName(id)))}">${t("stop")}</button></span>` : ""}</div>${liveLine(id)}</article>`);
   }
   patchList(els.roomFeed, parts);
   updateRoomLive();
@@ -3604,12 +3610,15 @@ els.roomInput.addEventListener("keydown", (e) => {
     sendRoomMessage();
   }
 });
-els.roomStopBtn.onclick = async () => {
+async function stopRoom(btn, who = {}) {
   if (!state.selectedRoom) return;
-  const { error } = await post(roomPath(state.selectedRoom, "cancel"));
+  btn.disabled = true;
+  const { error } = await post(roomPath(state.selectedRoom, "cancel"), who);
+  btn.disabled = false;
   if (error) notify(error);
   await loadRoomMessages();
-};
+}
+els.roomStopBtn.onclick = () => stopRoom(els.roomStopBtn);
 
 function setFilterOpen(open) {
   els.filterPopover.classList.toggle("open", open);
@@ -4282,7 +4291,12 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
                 return
             room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/cancel")])
-            rm.cancel_room(room_id)
+            agent = self._read_json_body().get("agent")
+            try:
+                rm.cancel_room(room_id, None if agent is None else str(agent))
+            except Exception as e:
+                self._send_error(e, 400)
+                return
             self._send_json({"ok": True, "room_id": room_id})
             return
         if path.startswith("/api/rooms/") and path.endswith("/rename"):

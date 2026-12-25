@@ -6443,6 +6443,55 @@ class TestRoomTurnOrder(RoomSettingsCase):
         ctx, _ = self.rm._build_room_context(rid, for_agent="Antigravity", own_sender="antigravity")
         self.assertNotIn("is working right now", ctx)
 
+    def test_one_agent_can_be_stopped_alone(self) -> None:
+        rid = self._writers_room()
+        started = self._record_starts()
+        # Both work on their own message, and both have another one waiting.
+        for text in ("@agy a", "@claude b", "@agy c", "@claude d"):
+            self.rm.post_user_message(rid, text)
+        self.assertEqual(started, ["agy", "claude"])
+        signals = dict(self.rm._turn_cancel)
+        self.rm._jobs.update({(rid, "agy"): "j1", (rid, "claude"): "j2"})
+        with mock.patch.object(self.runner, "cancel_job") as cancel:
+            self.rm.cancel_room(rid, "agy")
+        cancel.assert_called_once_with("j1")
+        self.assertEqual([signals[rid, a].is_set() for a in ("agy", "claude")], [True, False])
+        queued = self.rm.get_room(rid)["queued"]
+        self.assertEqual((queued["agy"], len(queued["claude"])), ([], 1))
+        self.rm._finish_turn(rid, "agy", failed=True)
+        self.assertEqual(started, ["agy", "claude"])  # what waited for it is dropped, not started
+        self.rm._finish_turn(rid, "claude")
+        self.assertEqual(started, ["agy", "claude", "claude"])
+        self.rm.post_user_message(rid, "@agy again")
+        self.assertEqual(started[-1], "agy")
+        with self.assertRaises(BridgeError):
+            self.rm.cancel_room(rid, "codex")  # not in this room
+
+    def test_stopping_the_first_writer_lets_the_next_one_go_on(self) -> None:
+        for waiting_only in (False, True):
+            with self.subTest(waiting_only=waiting_only):
+                rid = self._writers_room()
+                started = self._record_starts()
+                if waiting_only:  # agy hasn't come to the shared message yet, Claude waits for it
+                    self.rm.post_user_message(rid, "@agy first")
+                self.rm.post_user_message(rid, "@all go")
+                self.assertEqual(started, ["agy"])
+                self.rm.cancel_room(rid, "agy")
+                self.rm._finish_turn(rid, "agy", failed=True)
+                self.assertEqual(started, ["agy", "claude"])
+                self.rm._finish_turn(rid, "claude")
+                self.assertEqual(started, ["agy", "claude"])
+
+    def test_stopping_one_that_only_waits_leaves_the_first_alone(self) -> None:
+        rid = self._writers_room()
+        started = self._record_starts()
+        self.rm.post_user_message(rid, "@all go")
+        self.rm.cancel_room(rid, "claude")
+        self.assertFalse(self.rm._turn_cancel[rid, "agy"].is_set())
+        self.rm._finish_turn(rid, "agy")
+        self.assertEqual(started, ["agy"])
+        self.assertEqual(self.rm.get_room(rid)["busy"], {"agy": False, "claude": False})
+
     def test_stop_drops_a_waiting_sequential_turn(self) -> None:
         rid = self._writers_room()
         started = self._record_starts()
@@ -6694,6 +6743,12 @@ class TestErrorCodes(RoomSettingsCase):
         self.assertIn("Invalid mode", res["error"])
         self.assertEqual((res["code"], res["values"]), ("mode_invalid", {"mode": "yolo"}))
 
+        with mock.patch.object(RoomManager, "cancel_room", autospec=True, side_effect=RoomManager.cancel_room) as stop:
+            self.assertEqual(call("POST", f"/api/rooms/{rid}/cancel", {"agent": "agy"})[0], 200)
+            self.assertEqual(call("POST", f"/api/rooms/{rid}/cancel", {})[0], 200)
+            self.assertEqual([c.args[1:] for c in stop.call_args_list], [(rid, "agy"), (rid, None)])
+            for agent in ("gpt", 5, ""):  # must not turn into a stop for everybody
+                self.assertEqual(call("POST", f"/api/rooms/{rid}/cancel", {"agent": agent})[0], 400, agent)
         status, res = call("GET", "/api/rooms/missing99/messages")
         self.assertEqual(status, 404)
         self.assertIn("Room not found", res["error"])

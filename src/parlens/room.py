@@ -1263,17 +1263,30 @@ class RoomManager:
         finally:
             self._finish_turn(room_id, agent, failed)
 
-    def cancel_room(self, room_id: str) -> None:
-        """Stop the room's running turns and drop queued ones (Stop means stop)."""
+    def cancel_room(self, room_id: str, agent: str | None = None) -> None:
+        """Stop the room's running turns and drop queued ones (Stop means stop); with `agent`, only its own."""
+        if agent is not None and agent not in self.get_room(room_id)["members"]:
+            raise BridgeError(f"{agent!r} is not in this room.")
         with self._lock:
-            self._queued.pop(room_id, None)
-            self._shared.pop(room_id, None)
-            job_ids = [job for (rid, _agent), job in self._jobs.items() if rid == room_id]
-            for agent, busy in self._busy.get(room_id, {}).items():
-                if busy:
-                    self._turn_cancel.setdefault((room_id, agent), threading.Event()).set()
+            if agent is None:
+                self._queued.pop(room_id, None)
+                self._shared.pop(room_id, None)
+            else:
+                self._queued.get(room_id, {}).pop(agent, None)
+                run = self._running.get(room_id, {}).get(agent)
+                for msg in self._shared.get(room_id, []):
+                    # What its running turn covers is settled when that turn ends (_finish_turn).
+                    if agent in msg.pending and (run is None or msg.seq > int(run["upto"])):
+                        msg.pending.remove(agent)
+                        msg.done.append((agent, True))
+            job_ids = [job for (rid, a), job in self._jobs.items() if rid == room_id and agent in (None, a)]
+            for a, busy in self._busy.get(room_id, {}).items():
+                if busy and agent in (None, a):
+                    self._turn_cancel.setdefault((room_id, a), threading.Event()).set()
         for job_id in job_ids:
             self.runner.cancel_job(job_id)
+        if agent is not None:
+            self._start_ready(room_id)  # somebody may have waited for it
 
     def live_snapshot(self, room_id: str, members: Iterable[str]) -> dict[str, Any]:
         """Live progress of the room's running turns, for the room view."""
