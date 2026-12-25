@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 3.0.0
 
 Nothing you have set up needs a change. The viewer looks different, which is why this is 3.0.0.
 
