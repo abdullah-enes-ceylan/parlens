@@ -3981,6 +3981,297 @@ class TestViewerStoreAndHTTP(unittest.TestCase):
             svc.server_close()
 
 
+class TestViewerSearch(unittest.TestCase):
+    """Full-text message search, error counts, follow-latest behavior and room layout."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.store = ViewerStore(self.root / "logs")
+
+    def test_search_finds_messages_and_handles_json_escapes(self) -> None:
+        conv_a = "aaaaaaaa-0000-0000-0000-000000000001"
+        conv_b = "bbbbbbbb-0000-0000-0000-000000000002"
+        conv_room = "cccccccc-0000-0000-0000-000000000003"
+
+        self.store.append_event({
+            "event": "request", "turn_id": "t1", "folder": "C:/p/alpha",
+            "text": ("x" * 150) + " NeedleBeyondPreview",
+        })
+        self.store.append_event({
+            "event": "response", "turn_id": "t1", "conversation_id": conv_a,
+            "folder": "C:/p/alpha", "status": "SUCCESS",
+            "text": 'ResponseSecret say "quoted_hi" C:\\Users\\Dev\\app.py first_line\nsecond_line \u00d6zel\u015eehir',
+        })
+        self.store.append_event({
+            "event": "request", "conversation_id": conv_b, "folder": "C:/p/b",
+            "text": "foo\nbar",
+        })
+        # Also test \uXXXX escapes produced by ensure_ascii=True writers.
+        ascii_line = json.dumps({
+            "event": "response", "conversation_id": conv_b, "folder": "C:/p/b",
+            "status": "SUCCESS", "text": "\u00fcber_ascii_escape",
+        }, ensure_ascii=True) + "\n"
+        with self.store.chat_jsonl.open("ab") as f:
+            f.write(ascii_line.encode("ascii"))
+        self.store.append_event({
+            "event": "response", "tool": "room_agy", "conversation_id": conv_room,
+            "folder": "C:/p/room", "status": "SUCCESS", "text": "ResponseSecret",
+        })
+
+        def keys(**kw: object) -> list[str]:
+            return [c["key"] for c in self.store.conversation_page(**kw)["items"]]
+
+        self.assertEqual(keys(query="needlebeyondpreview"), [conv_a])
+        self.assertEqual(keys(query="responsesecret"), [conv_a])
+        self.assertEqual(keys(query='say "quoted_hi"'), [conv_a])
+        self.assertEqual(keys(query="users\\dev\\app.py"), [conv_a])
+        self.assertEqual(keys(query="first_line\nsecond_line"), [conv_a])
+        self.assertEqual(keys(query="\u00f6zel\u015fehir"), [conv_a])
+        self.assertEqual(keys(query="foo\nbar"), [conv_b])
+        self.assertEqual(keys(query="foo\\nbar"), [])  # escaped \n in JSON is not literal backslash-n
+        self.assertEqual(keys(query="n"), [conv_a])  # escaped \n in conv_b must not match "n"
+        self.assertEqual(keys(query="request"), [])  # JSON event/key names must not match
+        self.assertEqual(keys(query="\u00fcber"), [conv_b])
+        self.assertEqual(keys(query="u00fc"), [])
+        self.assertEqual(keys(query="responsesecret", folder="alpha"), [conv_a])
+        self.assertEqual(keys(query="responsesecret", folder="b"), [])
+
+        srv = start_viewer_in_background(self.store, host="127.0.0.1", port=0)
+        assert srv is not None
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        url = f"http://127.0.0.1:{srv.server_address[1]}/api/conversations?q=responsesecret"
+        with urllib.request.urlopen(url, timeout=3) as r:
+            page = json.loads(r.read().decode("utf-8"))
+        self.assertEqual([c["key"] for c in page["items"]], [conv_a])
+
+    def test_search_cache_is_incremental_narrows_and_survives_rotation(self) -> None:
+        conv_a = "11111111-0000-0000-0000-000000000001"
+        conv_b = "22222222-0000-0000-0000-000000000002"
+        conv_c = "33333333-0000-0000-0000-000000000003"
+        conv_m = "44444444-0000-0000-0000-000000000004"
+
+        for conv, reply in ((conv_a, "nothing here"), (conv_b, "beta_token only"), (conv_c, "beta_token_extra")):
+            self.store.append_event({"event": "request", "conversation_id": conv, "folder": "C:/p/a", "text": "q"})
+            self.store.append_event({
+                "event": "response", "conversation_id": conv, "folder": "C:/p/a", "status": "SUCCESS", "text": reply,
+            })
+
+        self.assertEqual([c["key"] for c in self.store.conversation_page(query="beta_token")["items"]], [conv_c, conv_b])
+
+        # Exact cache hit reads nothing from disk.
+        with mock.patch.object(Path, "open", side_effect=AssertionError("unexpected disk read")):
+            self.assertEqual([c["key"] for c in self.store.conversation_page(query="beta_token")["items"]], [conv_c, conv_b])
+
+        # Narrowing a cached query scans only previously matching conversations (not conv_a).
+        scanned_groups: list[set[str]] = []
+        real_scan = self.store._scan_spans
+
+        def spy_scan(spans, q, already_matched):
+            scanned_groups.append({gkey for _, _, gkey in spans})
+            return real_scan(spans, q, already_matched)
+
+        with mock.patch.object(self.store, "_scan_spans", side_effect=spy_scan):
+            res = self.store.conversation_page(query="beta_token_extra")
+        self.assertEqual([c["key"] for c in res["items"]], [conv_c])
+        self.assertEqual(scanned_groups[-1], {conv_b, conv_c})
+
+        # Appending an event to conv_a rescans only conv_a on the next cached query.
+        self.store.append_event({
+            "event": "response", "conversation_id": conv_a, "folder": "C:/p/a",
+            "status": "SUCCESS", "text": "beta_token added later",
+        })
+        with mock.patch.object(self.store, "_scan_spans", side_effect=spy_scan):
+            res = self.store.conversation_page(query="beta_token")
+        self.assertEqual([c["key"] for c in res["items"]], [conv_a, conv_c, conv_b])
+        self.assertEqual(scanned_groups[-1], {conv_a})
+
+        # A cached "turn:<id>" hit follows the conversation after it merges into a real id.
+        self.store.append_event({
+            "event": "request", "turn_id": "t_merge", "folder": "C:/p/a", "text": ("x" * 130) + " merge_needle",
+        })
+        self.assertEqual([c["key"] for c in self.store.conversation_page(query="merge_needle")["items"]], ["turn:t_merge"])
+        self.store.append_event({
+            "event": "response", "turn_id": "t_merge", "conversation_id": conv_m,
+            "folder": "C:/p/a", "status": "SUCCESS", "text": "done",
+        })
+        self.assertEqual([c["key"] for c in self.store.conversation_page(query="merge_needle")["items"]], [conv_m])
+
+        # Truncation / rotation invalidates cached results.
+        self.store.chat_jsonl.write_text("", encoding="utf-8")
+        self.store.append_event({
+            "event": "response", "conversation_id": conv_a, "folder": "C:/p/a",
+            "status": "SUCCESS", "text": "fresh_after_rotate",
+        })
+        self.assertEqual(self.store.conversation_page(query="beta_token")["items"], [])
+        self.assertEqual([c["key"] for c in self.store.conversation_page(query="fresh_after_rotate")["items"]], [conv_a])
+
+    def test_search_does_not_hold_index_lock_while_reading_file(self) -> None:
+        conv_a = "aaaaaaaa-0000-0000-0000-000000000001"
+        self.store.append_event({"event": "request", "conversation_id": conv_a, "folder": "C:/p/a", "text": "q"})
+        self.store.append_event({
+            "event": "response", "conversation_id": conv_a, "folder": "C:/p/a",
+            "status": "SUCCESS", "text": "hidden_lock_target",
+        })
+        self.store.refresh_index()
+
+        real_open = Path.open
+        lock_states: list[bool] = []
+
+        def tracked_open(p, *args, **kwargs):
+            if p == self.store.chat_jsonl:
+                lock_states.append(self.store._index_lock.locked())
+            return real_open(p, *args, **kwargs)
+
+        with mock.patch.object(Path, "open", tracked_open):
+            page = self.store.conversation_page(query="hidden_lock_target")
+        self.assertEqual([c["key"] for c in page["items"]], [conv_a])
+        self.assertEqual(lock_states, [False])
+
+    def test_failed_responses_count_as_errors_and_cancelled_stays_separate(self) -> None:
+        c_ok = "11111111-0000-0000-0000-000000000001"
+        c_err = "22222222-0000-0000-0000-000000000002"
+        c_nr = "33333333-0000-0000-0000-000000000003"
+        events = [
+            {"event": "request", "turn_id": "t1", "text": "q1"},
+            {"event": "response", "turn_id": "t1", "conversation_id": c_ok, "status": "SUCCESS",
+             "tokens": 100, "cache_tokens": 20, "elapsed_s": 1.0, "model": "m1", "text": "ok"},
+            {"event": "request", "turn_id": "t2", "text": "q2"},
+            {"event": "response", "turn_id": "t2", "conversation_id": c_err, "status": "ERROR",
+             "tokens": 50, "cache_tokens": 10, "elapsed_s": 2.0, "model": "m1", "text": "failed"},
+            {"event": "request", "turn_id": "t3", "text": "q3"},
+            {"event": "response", "turn_id": "t3", "conversation_id": c_nr, "status": "NO_REPLY",
+             "tokens": 30, "elapsed_s": 3.0, "model": "m1", "text": "no reply"},
+            {"event": "request", "turn_id": "t4", "text": "q4"},
+            {"event": "error", "turn_id": "t4", "status": "WATCHDOG", "text": "stuck"},
+            {"event": "request", "turn_id": "t5", "text": "q5"},
+            {"event": "cancelled", "turn_id": "t5", "status": "CANCELLED", "text": "stopped"},
+        ]
+        for ev in events:
+            self.store.append_event(ev)
+
+        stats = self.store.compute_stats()
+        self.assertEqual(stats["requests"], 5)
+        self.assertEqual(stats["responses"], 1)
+        self.assertEqual(stats["errors"], 3)
+        self.assertEqual(stats["cancelled"], 1)
+        self.assertEqual(stats["total_tokens"], 180)
+        self.assertEqual(stats["cache_tokens"], 30)
+        self.assertEqual(stats["by_model"]["m1"]["count"], 3)
+
+        err_page = self.store.conversation_page(kind="ERRORS")
+        self.assertEqual(err_page["total"], 4)
+        self.assertNotIn(c_ok, [c["key"] for c in err_page["items"]])
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_page_search_kpi_and_follow_logic(self) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        script = HTML_PAGE[HTML_PAGE.index("<script"):HTML_PAGE.rindex("</script>")].split(">", 1)[1]
+
+        def slice_between(start_marker: str, end_marker: str) -> str:
+            s = script.index(start_marker)
+            return script[s:script.index(end_marker, s)]
+
+        kpi_code = slice_between("function isErrorEvent(", "// state.events holds only")
+        follow_code = slice_between("function nextAutoConversation(", "let convRefreshSeq = 0;")
+        cache_code = slice_between("const mdCache = new WeakMap();", "// A question or message in the page.")
+        search_code = slice_between("let searchTimer = null;", "els.searchInput.oninput =")
+
+        runner_js = "\n".join([
+            "const state = { lang: 'en', tab: 'stream', search: '', find: { room: '', logs: '' } };",
+            "let convRefreshTimer = null;",
+            "let mdCalls = 0;",
+            "const renderMarkdown = (s) => { mdCalls++; return '<p>' + s + '</p>'; };",
+            "let renders = 0, refreshes = 0, roomRenders = 0, logRenders = 0;",
+            "const render = () => { renders++; };",
+            "const refreshConversations = () => { refreshes++; };",
+            "const renderRoomFeed = () => { roomRenders++; };",
+            "const renderNpmLog = () => { logRenders++; };",
+            "const timers = new Map(); let nextId = 1;",
+            "const setTimeout = (fn, ms) => { const id = nextId++; timers.set(id, { fn, ms }); return id; };",
+            "const clearTimeout = (id) => { timers.delete(id); };",
+            kpi_code,
+            follow_code,
+            cache_code,
+            search_code,
+            """
+const kpi = countKPIs([
+  { event: 'response', status: 'SUCCESS', tokens: 100, elapsed_s: 1 },
+  { event: 'response', status: 'ERROR', tokens: 50, elapsed_s: 2 },
+  { event: 'response', status: 'NO_REPLY', tokens: 30, elapsed_s: 3 },
+  { event: 'error', status: 'WATCHDOG' },
+  { event: 'cancelled', status: 'CANCELLED' },
+]);
+const convs = [{ key: 'c2' }, { key: 'c1' }];
+const follow = {
+  whileFiltered: nextAutoConversation(convs, 'c1', true, true),
+  afterClear: nextAutoConversation(convs, 'c1', true, false),
+  nothingSelectedFiltered: nextAutoConversation(convs, null, true, true),
+  nothingSelectedEmpty: nextAutoConversation([], null, true, true),
+  notFollowing: nextAutoConversation(convs, 'c1', false, false),
+};
+for (const q of ['a', 'ab', 'abc', 'abcd', 'abcde']) search(q);
+const whileTyping = { renders, refreshes, pending: timers.size, search: state.search };
+const firstTimer = [...timers.values()][0];
+timers.clear();
+firstTimer.fn();
+const afterPause = { renders, refreshes };
+search('', 0);
+const afterEscape = { renders, refreshes, search: state.search };
+
+const ev = { _seq: 1 };
+cachedMarkdown(ev, 'hello');
+cachedMarkdown(ev, 'hello');
+const mdSame = mdCalls;
+state.lang = 'tr';
+cachedMarkdown(ev, 'hello');
+const mdLang = mdCalls;
+cachedMarkdown(ev, 'changed');
+const mdText = mdCalls;
+
+console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, md: [mdSame, mdLang, mdText] }));
+""",
+        ])
+        js_file = self.root / "viewer_logic.js"
+        js_file.write_text(runner_js, encoding="utf-8")
+        out = subprocess.run(["node", str(js_file)], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        got = json.loads(out)
+
+        self.assertEqual((got["kpi"]["errs"], got["kpi"]["cancelled"], got["kpi"]["tokens"]), (3, 1, 180))
+        self.assertEqual(got["follow"], {
+            "whileFiltered": None,
+            "afterClear": "c2",
+            "nothingSelectedFiltered": "c2",
+            "nothingSelectedEmpty": None,
+            "notFollowing": None,
+        })
+        self.assertEqual(got["whileTyping"], {"renders": 0, "refreshes": 0, "pending": 1, "search": "abcde"})
+        self.assertEqual(got["afterPause"], {"renders": 1, "refreshes": 1})
+        self.assertEqual(got["afterEscape"], {"renders": 2, "refreshes": 2, "search": ""})
+        self.assertEqual(got["md"], [1, 2, 3])
+
+    def test_room_layout_css_uses_flex_and_full_width_cards_on_narrow_screens(self) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        css = HTML_PAGE[HTML_PAGE.index("<style"):HTML_PAGE.index("</style>")]
+        self.assertNotIn("calc(100vh - 104px)", css)
+        self.assertIn("height: 100dvh", css)
+        room_rule = re.search(r"\.room-panel\s*\{([^}]*)\}", css)
+        self.assertIsNotNone(room_rule)
+        self.assertIn("flex: 1", room_rule[1])
+        self.assertIn("min-height: 0", room_rule[1])
+        self.assertIn(".content.room-mode", css)
+        self.assertIn('els.contentScroll.classList.toggle("room-mode", tab === "room")', HTML_PAGE)
+
+        narrow = css[css.index("@media (max-width: 900px)"):css.index("@media (max-width: 600px)")]
+        card_rule = re.search(r"([^{};]*\.card[^{};]*)\{\s*max-width:\s*100%", narrow)
+        self.assertIsNotNone(card_rule)
+        for sel in (".room-feed .card.msg-agy", ".room-feed .card.msg-caller", ".card.msg-user", ".card.pending"):
+            self.assertIn(sel, card_rule[1])
+
+
 class TestRoomManager(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()

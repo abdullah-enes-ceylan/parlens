@@ -15,6 +15,7 @@ import sys
 import threading
 import time
 import urllib.parse
+from collections import OrderedDict
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable
@@ -98,9 +99,11 @@ class _ConvIndex:
     """
 
     def __init__(self) -> None:
+        self.generation = 0
         self.reset()
 
     def reset(self) -> None:
+        self.generation += 1
         self.offset = 0
         self.seq = 0
         self.line_ends: list[int] = []  # line_ends[i] = byte offset right after line i+1
@@ -198,7 +201,10 @@ class _ConvIndex:
         if kind == "request":
             self.requests += 1
         elif kind == "response":
-            self.responses += 1
+            if _is_error_event(ev):
+                self.errors += 1
+            else:
+                self.responses += 1
             model = str(ev.get("model") or "default")
             entry = self.by_model.setdefault(model, {"count": 0, "tokens": 0, "el_sum": 0.0, "el_n": 0})
             entry["count"] += 1
@@ -253,6 +259,47 @@ def _folder_basename(path: str) -> str:
     return parts[-1] if parts else ""
 
 
+_SEARCH_FIELDS = ("text", "folder", "model", "tool", "conversation_id")
+_SEARCH_CACHE_MAX = 32
+
+
+def _group_meta_matches(g: dict[str, Any], q: str) -> bool:
+    return q in f"{g['preview']} {g['folder']} {g['conversation_id'] or ''}".lower()
+
+
+def _event_matches_query(ev: dict[str, Any], q: str) -> bool:
+    for field in _SEARCH_FIELDS:
+        val = ev.get(field)
+        if val and q in str(val).lower():
+            return True
+    return False
+
+
+def _raw_line_matches(raw: bytes, q: str, q_ascii_bytes: bytes | None, q_safe: bool) -> bool:
+    r"""Case-insensitive substring match against one JSONL line.
+
+    Skips JSON parsing on lines that cannot match when `q` has no JSON-escaped characters
+    and the line has no \u escapes; candidate lines are always parsed so escapes (\", \\, \n)
+    and JSON keys never cause missed or false matches.
+    """
+    if q_safe and b"\\u" not in raw:
+        if q_ascii_bytes is not None and raw.isascii():
+            if q_ascii_bytes not in raw.lower():
+                return False
+            text = raw.decode("ascii")
+        else:
+            text = raw.decode("utf-8", errors="replace")
+            if q not in text.lower():
+                return False
+    else:
+        text = raw.decode("utf-8", errors="replace")
+    try:
+        obj = json.loads(text)
+    except json.JSONDecodeError:
+        return False
+    return isinstance(obj, dict) and _event_matches_query(obj, q)
+
+
 class ViewerStore:
     """Thread-safe JSONL event store with instant in-process SSE notifications.
 
@@ -270,6 +317,7 @@ class ViewerStore:
         self._version = 0
         self._index = _ConvIndex()
         self._index_lock = threading.Lock()
+        self._search_cache: OrderedDict[tuple[str, str | None, str | None], tuple[int, int, frozenset[str]]] = OrderedDict()
 
     # --- Incremental conversation index ------------------------------------
 
@@ -280,9 +328,11 @@ class ViewerStore:
         except OSError:
             if idx.seq:
                 idx.reset()
+                self._search_cache.clear()
             return
         if size < idx.offset:  # truncated / rotated: rebuild
             idx.reset()
+            self._search_cache.clear()
         if size == idx.offset:
             return
         with self.chat_jsonl.open("rb") as f:
@@ -332,6 +382,104 @@ class ViewerStore:
                 return None
             return self._index.line_ends[seq - 1]
 
+    def _plan_search_locked(
+        self,
+        groups: list[dict[str, Any]],
+        q: str,
+        folder_scope: str | None,
+        kind_scope: str | None,
+        gen: int,
+        alias: dict[str, str],
+    ) -> tuple[set[str], list[tuple[int, int, str]], bool]:
+        """Use cached search results (exact or shorter substring) to decide which spans to read."""
+        exact: tuple[int, frozenset[str]] | None = None
+        exact_key_hit = False
+        for (q_prev, f_prev, k_prev), (c_gen, c_seq, c_keys) in self._search_cache.items():
+            if c_gen != gen or q_prev != q:
+                continue
+            if f_prev not in (None, folder_scope) or k_prev not in (None, kind_scope):
+                continue
+            same_scope = f_prev == folder_scope and k_prev == kind_scope
+            if exact is None or c_seq > exact[0] or (c_seq == exact[0] and same_scope):
+                exact = (c_seq, c_keys)
+                exact_key_hit = same_scope
+
+        matched: set[str] = set()
+        spans_to_scan: list[tuple[int, int, str]] = []
+
+        if exact is not None:
+            prev_seq, prev_matched = exact
+            resolved = {alias.get(k, k) for k in prev_matched}
+            for g in groups:
+                key = g["key"]
+                if key in resolved:
+                    matched.add(key)
+                elif g["last_seq"] > prev_seq:
+                    if _group_meta_matches(g, q):
+                        matched.add(key)
+                    else:
+                        spans_to_scan.extend((start, length, key) for _, start, length in g["spans"])
+            return matched, spans_to_scan, exact_key_hit and prev_seq == self._index.seq
+
+        # Narrow from the tightest cached substring query (q_prev in q) of a covering scope.
+        narrow: tuple[int, frozenset[str]] | None = None
+        for (q_prev, f_prev, k_prev), (c_gen, c_seq, c_keys) in self._search_cache.items():
+            if c_gen != gen or q_prev not in q:
+                continue
+            if f_prev not in (None, folder_scope) or k_prev not in (None, kind_scope):
+                continue
+            if narrow is None or len(c_keys) < len(narrow[1]):
+                narrow = (c_seq, c_keys)
+
+        resolved_narrow = {alias.get(k, k) for k in narrow[1]} if narrow is not None else None
+        narrow_seq = narrow[0] if narrow is not None else -1
+
+        for g in groups:
+            key = g["key"]
+            if resolved_narrow is not None and key not in resolved_narrow and g["last_seq"] <= narrow_seq:
+                continue
+            if _group_meta_matches(g, q):
+                matched.add(key)
+            else:
+                spans_to_scan.extend((start, length, key) for _, start, length in g["spans"])
+        return matched, spans_to_scan, False
+
+    def _store_search_cache_locked(
+        self, cache_key: tuple[str, str | None, str | None], gen: int, seq: int, matched: set[str]
+    ) -> None:
+        if self._index.generation != gen:
+            return
+        self._search_cache[cache_key] = (gen, seq, frozenset(matched))
+        self._search_cache.move_to_end(cache_key)
+        while len(self._search_cache) > _SEARCH_CACHE_MAX:
+            self._search_cache.popitem(last=False)
+
+    def _scan_spans(
+        self,
+        spans: list[tuple[int, int, str]],
+        q: str,
+        already_matched: set[str],
+    ) -> tuple[set[str], bool]:
+        """Read candidate line spans in file order, skipping a conversation once it matches."""
+        q_safe = all(ord(c) >= 0x20 and c not in '"\\/σς' for c in q)
+        q_ascii_bytes = q.encode("ascii") if (q_safe and q.isascii()) else None
+        found: set[str] = set()
+        spans.sort(key=lambda item: item[0])
+        try:
+            with self.chat_jsonl.open("rb", buffering=65536) as f:
+                for start, length, gkey in spans:
+                    if gkey in already_matched or gkey in found:
+                        continue
+                    f.seek(start)
+                    raw = f.read(length)
+                    if len(raw) < length:
+                        return found, True
+                    if _raw_line_matches(raw, q, q_ascii_bytes, q_safe):
+                        found.add(gkey)
+        except OSError:
+            return found, True
+        return found, False
+
     def conversation_page(
         self,
         limit: int = 10,
@@ -340,31 +488,65 @@ class ViewerStore:
         kind: str | None = None,
         query: str | None = None,
     ) -> dict[str, Any]:
-        """Lightweight conversation summaries, newest first, without loading any message text."""
+        """Lightweight conversation summaries, newest first; searches message text on demand."""
         q = (query or "").strip().lower()
+        folder_scope = folder if folder and folder != "ALL" else None
+        kind_scope = kind if kind in ("ERRORS", "FALLBACKS") else None
+
         with self._index_lock:
             self._refresh_index_locked()
             idx = self._index
-            groups = [g for g in idx.groups.values() if not g.get("room")]
-            folders = sorted({_folder_basename(g["folder"]) for g in groups if _folder_basename(g["folder"])})
+            all_non_room = [g for g in idx.groups.values() if not g.get("room")]
+            folders = sorted({_folder_basename(g["folder"]) for g in all_non_room if _folder_basename(g["folder"])})
             last = idx.seq
-        if folder and folder != "ALL":
-            groups = [g for g in groups if _folder_basename(g["folder"]) == folder]
-        if kind == "ERRORS":
-            groups = [g for g in groups if g["errors"]]
-        elif kind == "FALLBACKS":
-            groups = [g for g in groups if g["fallbacks"]]
-        if q:
-            groups = [
-                g for g in groups
-                if q in f"{g['preview']} {g['folder']} {g['conversation_id'] or ''}".lower()
-            ]
-        groups.sort(key=lambda g: g["last_seq"], reverse=True)
+            gen = idx.generation
+
+            groups = all_non_room
+            if folder_scope:
+                groups = [g for g in groups if _folder_basename(g["folder"]) == folder_scope]
+            if kind_scope == "ERRORS":
+                groups = [g for g in groups if g["errors"]]
+            elif kind_scope == "FALLBACKS":
+                groups = [g for g in groups if g["fallbacks"]]
+
+            if not q:
+                groups.sort(key=lambda g: g["last_seq"], reverse=True)
+                lim = max(1, min(int(limit), 500))
+                off = max(0, int(offset))
+                return {
+                    "total": len(groups),
+                    "items": [_ConvIndex.summary(g) for g in groups[off : off + lim]],
+                    "folders": folders,
+                    "last_seq": last,
+                }
+
+            # Snapshot summaries + only the spans that need a disk scan, then release _index_lock.
+            summaries = {g["key"]: _ConvIndex.summary(g) for g in groups}
+            matched, spans_to_scan, cache_fresh = self._plan_search_locked(
+                groups, q, folder_scope, kind_scope, gen, idx.alias
+            )
+            cache_key = (q, folder_scope, kind_scope)
+            if not spans_to_scan:
+                if cache_fresh:
+                    self._search_cache.move_to_end(cache_key)
+                else:
+                    self._store_search_cache_locked(cache_key, gen, last, matched)
+
+        # Scan message lines outside _index_lock so writers and other requests are never blocked.
+        if spans_to_scan:
+            scanned, truncated = self._scan_spans(spans_to_scan, q, matched)
+            matched |= scanned
+            if not truncated:
+                with self._index_lock:
+                    self._store_search_cache_locked(cache_key, gen, last, matched)
+
+        hit_items = [summaries[k] for k in matched if k in summaries]
+        hit_items.sort(key=lambda g: g["last_seq"], reverse=True)
         lim = max(1, min(int(limit), 500))
         off = max(0, int(offset))
         return {
-            "total": len(groups),
-            "items": [_ConvIndex.summary(g) for g in groups[off : off + lim]],
+            "total": len(hit_items),
+            "items": hit_items[off : off + lim],
             "folders": folders,
             "last_seq": last,
         }
@@ -730,7 +912,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     *, *::before, *::after { transition-duration: 0.01ms !important; }
   }
 
-  .shell { display: flex; height: 100vh; overflow: hidden; }
+  .shell { display: flex; height: 100vh; height: 100dvh; overflow: hidden; }
 
   /* Sidebar */
   .sidebar {
@@ -817,7 +999,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
 
   /* Main area */
-  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; background: var(--bg); }
+  .main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg); }
   .topbar {
     height: 56px; padding: 0 20px; flex-shrink: 0;
     background: var(--bg);
@@ -896,8 +1078,10 @@ HTML_PAGE = r"""<!DOCTYPE html>
   select option:checked, select option:hover { background-color: var(--muted-bg); color: var(--text); }
 
   /* Content scroll */
-  .content { flex: 1; overflow-y: auto; padding: 20px 24px 48px; }
+  .content { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px 48px; }
+  .content.room-mode { display: flex; flex-direction: column; padding: 16px 24px; }
   .container { width: 100%; display: flex; flex-direction: column; gap: 16px; }
+  .content.room-mode .container { flex: 1; min-height: 0; }
 
   /* KPI Grid (shadcn Bento Cards) */
   .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
@@ -916,11 +1100,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .kpi-sub { font-size: 12px; color: var(--muted); margin-top: 4px; font-variant-numeric: tabular-nums; }
   .kpi-val.err { color: var(--err-text); }
 
-  .offline-bar { padding: 8px 24px; border-bottom: 1px solid var(--border); font-size: 12.5px; color: var(--warn-text); }
+  .offline-bar { padding: 8px 24px; border-bottom: 1px solid var(--border); font-size: 12.5px; color: var(--warn-text); flex-shrink: 0; }
   .offline-bar:empty { display: none; }
 
   /* Folder permission requests: above every tab, until answered */
-  .perm-bar { display: flex; flex-direction: column; gap: 8px; max-height: 45vh; overflow-y: auto; flex-shrink: 0; }
+  .perm-bar { display: flex; flex-direction: column; gap: 8px; max-height: 45vh; max-height: 45dvh; overflow-y: auto; flex-shrink: 0; }
   .perm-bar:not(:empty) { padding: 12px 24px; border-bottom: 1px solid var(--border); }
   .perm {
     flex-shrink: 0;
@@ -1013,9 +1197,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .room-form .field.folder, .room-form .field.agents { grid-column: span 2; }
   .room-form .field.agents .note { color: var(--muted); font-size: 11.5px; }
   .role-dot.user { background: #a855f7; }
-  .room-panel { display: none; flex-direction: column; gap: 14px; height: calc(100vh - 104px); }
+  .room-panel { display: none; flex-direction: column; gap: 14px; flex: 1; min-height: 0; }
   .room-panel.active { display: flex; }
-  .room-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .room-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0; }
   .room-bar #roomSelect { flex: 1 1 150px; min-width: 0; max-width: 240px; }
   .room-folder { flex-basis: 100%; font-size: 11.5px; color: var(--muted); overflow-wrap: anywhere; }
   .room-folder:empty { display: none; }
@@ -1030,6 +1214,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .room-form {
     display: none; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 10px; align-items: end;
     padding: 16px; border: 1px solid var(--border); border-radius: var(--radius-xl); background: var(--card);
+    flex-shrink: 0;
   }
   .room-form.open { display: grid; }
   .room-input {
@@ -1047,7 +1232,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   }
   .composer {
     border: 1px solid var(--border); border-radius: var(--radius-2xl); background: var(--card);
-    padding: 12px 14px; display: flex; flex-direction: column; gap: 10px;
+    padding: 12px 14px; display: flex; flex-direction: column; gap: 10px; flex-shrink: 0;
     transition: border-color 0.15s, box-shadow 0.15s;
   }
   .composer:focus-within {
@@ -1186,7 +1371,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .resizer { display: none; }
     .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .search { width: 150px; }
-    .card, .card.msg-caller, .card.msg-agy, .card.msg-bridge { max-width: 100%; min-width: 0; width: 100%; }
+    .card, .card.msg-caller, .card.msg-agy, .card.msg-bridge, .card.msg-user, .card.pending,
+    .room-feed .card.msg-agy, .room-feed .card.msg-caller { max-width: 100%; min-width: 0; width: 100%; }
     .room-form { grid-template-columns: minmax(0, 1fr); }
     .room-form .field.folder, .room-form .field.agents { grid-column: auto; }
   }
@@ -1198,6 +1384,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .topbar .spacer { display: none; }
     .crumb { flex: 1 1 0; }
     .content { padding: 14px 12px 32px; }
+    .content.room-mode { padding: 10px 12px 12px; }
     .kpi-grid { gap: 8px; }
     .kpi { padding: 12px; }
     .room-bar #roomSelect, .log-bar .select { min-width: 0 !important; max-width: none; flex: 1 1 100%; }
@@ -2062,6 +2249,18 @@ function patchParts(box, parts) {
   return true;
 }
 
+// Cache rendered Markdown per message object so re-renders (filters, live polls, collapse)
+// don't re-parse every message; WeakMap drops entries as soon as another conversation loads.
+const mdCache = new WeakMap();
+function cachedMarkdown(item, rawText) {
+  const text = String(rawText ?? "");
+  const hit = mdCache.get(item);
+  if (hit && hit.text === text && hit.lang === state.lang) return hit.html;
+  const html = renderMarkdown(text);
+  mdCache.set(item, { text, lang: state.lang, html });
+  return html;
+}
+
 // A question or message in the page. `value` given: asks for a text and returns it. Otherwise
 // true for OK; with `notice` there is nothing to cancel. null: cancelled.
 function ask(text, { value, ok, notice } = {}) {
@@ -2194,12 +2393,30 @@ function fmtTime(iso) {
   });
 }
 
+function isErrorEvent(ev) {
+  return ev.event === "error" || (ev.event === "response" && Boolean(ev.status) && ev.status !== "SUCCESS");
+}
+
+function countKPIs(eventsForStats) {
+  let tokens = 0, cache = 0, errs = 0, cancelled = 0, elapsedSum = 0, elapsedN = 0;
+  for (const ev of eventsForStats) {
+    if (ev.event === "response") {
+      if (typeof ev.tokens === "number") tokens += ev.tokens;
+      if (typeof ev.cache_tokens === "number") cache += ev.cache_tokens;
+      if (typeof ev.elapsed_s === "number") { elapsedSum += ev.elapsed_s; elapsedN += 1; }
+    }
+    if (isErrorEvent(ev)) errs += 1;
+    else if (ev.event === "cancelled") cancelled += 1;
+  }
+  return { tokens, cache, errs, cancelled, elapsedSum, elapsedN };
+}
+
 // state.events holds only the selected conversation (loaded on demand), so the folder
 // filter is applied server-side to the conversation list, not here.
 function getFilteredEvents() {
   const q = state.search.trim().toLowerCase();
   return state.events.filter(ev => {
-    if (state.kindFilter === "ERRORS" && !(ev.event === "error" || ev.event === "cancelled" || (ev.status && ev.status !== "SUCCESS"))) return false;
+    if (state.kindFilter === "ERRORS" && !(isErrorEvent(ev) || ev.event === "cancelled")) return false;
     if (state.kindFilter === "FALLBACKS" && ev.event !== "fallback") return false;
     if (q) {
       const hay = `${ev.text || ""} ${ev.folder || ""} ${ev.model || ""} ${ev.tool || ""} ${ev.conversation_id || ""}`.toLowerCase();
@@ -2294,15 +2511,7 @@ function renderFolderFilter() {
 
 function renderKPIs(eventsForStats) {
   const sessionsCount = state.convTotal;
-  let tokens = 0, cache = 0, errs = 0, cancelled = 0, elapsedSum = 0, elapsedN = 0;
-  for (const ev of eventsForStats) {
-    if (ev.event === "response") {
-      if (typeof ev.tokens === "number") tokens += ev.tokens;
-      if (typeof ev.cache_tokens === "number") cache += ev.cache_tokens;
-      if (typeof ev.elapsed_s === "number") { elapsedSum += ev.elapsed_s; elapsedN += 1; }
-    } else if (ev.event === "error") errs += 1;
-    else if (ev.event === "cancelled") cancelled += 1;
-  }
+  const { tokens, cache, errs, cancelled, elapsedSum, elapsedN } = countKPIs(eventsForStats);
   const denom = tokens + cache;
   const cachePct = denom > 0 ? ((cache / denom) * 100).toFixed(1) : "0.0";
   const avgS = elapsedN > 0 ? (elapsedSum / elapsedN).toFixed(1) : "0.0";
@@ -2377,7 +2586,7 @@ function renderSidebar() {
   patchList(els.convList, parts);
   els.convList.querySelectorAll(".conv-item").forEach(el => {
     el.onclick = () => {
-      const isTop = state.convs.length && state.convs[0].key === el.dataset.conv;
+      const isTop = !state.search.trim() && state.convs.length && state.convs[0].key === el.dataset.conv;
       selectConversation(el.dataset.conv, Boolean(isTop));
       if (state.tab !== "stream") switchTab("stream");
       setNavOpen(false);
@@ -2418,7 +2627,7 @@ function render() {
     const isReq = ev.event === "request";
     const isFallback = ev.event === "fallback";
     const isCancel = ev.event === "cancelled";
-    const isErr = ev.event === "error" || (ev.event === "response" && ev.status && ev.status !== "SUCCESS");
+    const isErr = isErrorEvent(ev);
     const agent = agentOf(ev);
     const cls = isReq ? "caller" : (isFallback ? "fallback" : ((isErr || isCancel) ? "error" : "agent"));
     const senderLabel = isReq ? escHtml(callerName(ev))
@@ -2466,7 +2675,7 @@ function render() {
             <span class="time">${escHtml(fmtTime(ev.ts))}</span>
           </span>
         </div>
-        <div class="card-body ${collapseCls}">${renderMarkdown(rawText)}</div>
+        <div class="card-body ${collapseCls}">${cachedMarkdown(ev, rawText)}</div>
       </article>
     `);
 
@@ -2696,6 +2905,7 @@ function switchTab(tab) {
   els.tabLogs.classList.toggle("active", tab === "logs");
   els.streamSection.style.display = tab === "stream" ? "block" : "none";
   els.roomSection.classList.toggle("active", tab === "room");
+  els.contentScroll.classList.toggle("room-mode", tab === "room");
   els.logsSection.classList.toggle("active", tab === "logs");
   els.filterWrap.style.display = tab === "stream" ? "" : "none";
   setFilterOpen(false);
@@ -3108,7 +3318,7 @@ function renderRoomFeedDom() {
     if (sender === "system") {
       parts.push(`
         <article class="card msg-bridge">
-          <div class="card-body" style="padding:8px 12px;font-size:12px;color:var(--muted)">${renderMarkdown(roomNoteText(m))}</div>
+          <div class="card-body" style="padding:8px 12px;font-size:12px;color:var(--muted)">${cachedMarkdown(m, roomNoteText(m))}</div>
         </article>
       `);
       continue;
@@ -3141,7 +3351,7 @@ function renderRoomFeedDom() {
             <span class="time">${escHtml(fmtTime(m.ts))}</span>
           </span>
         </div>
-        <div class="card-body">${renderMarkdown(m.text)}</div>
+        <div class="card-body">${cachedMarkdown(m, m.text)}</div>
       </article>
     `);
   }
@@ -3178,24 +3388,37 @@ setInterval(() => {
 
 // --- Lazy conversation loading ---------------------------------------------
 
+// Which conversation to open by itself, if any. Not while searching: the results change with every
+// letter, and the open one is being read. A filter is chosen once; the newest one in it is followed.
+function nextAutoConversation(convs, selectedConv, followLatest, searching) {
+  const top = convs[0];
+  if (!top) return null;
+  if (!selectedConv) return top.key;
+  if (!searching && followLatest && top.key !== selectedConv) return top.key;
+  return null;
+}
+
+let convRefreshSeq = 0;
 async function refreshConversations() {
+  const reqId = ++convRefreshSeq;
   const params = new URLSearchParams({ limit: String(state.convLimit), offset: "0" });
   if (state.folderFilter !== "ALL") params.set("folder", state.folderFilter);
   if (state.kindFilter !== "ALL") params.set("kind", state.kindFilter);
   if (state.search.trim()) params.set("q", state.search.trim());
   try {
     const r = await fetch(`/api/conversations?${params}`);
-    if (!r.ok) return;
+    if (!r.ok || reqId !== convRefreshSeq) return;
     const data = await r.json();
+    if (reqId !== convRefreshSeq) return;
     state.convs = data.items || [];
     state.convTotal = data.total || 0;
     state.convFolders = data.folders || [];
     state.lastSeq = Math.max(state.lastSeq, data.last_seq || 0);
   } catch (_) { return; }
 
-  const top = state.convs[0];
-  if (top && (!state.selectedConv || (state.followLatest && top.key !== state.selectedConv))) {
-    await selectConversation(top.key, true);
+  const nextKey = nextAutoConversation(state.convs, state.selectedConv, state.followLatest, Boolean(state.search.trim()));
+  if (nextKey) {
+    await selectConversation(nextKey, state.followLatest);
     return;
   }
   render();
@@ -3391,12 +3614,27 @@ els.resetFiltersBtn.onclick = () => {
   render();
   refreshConversations();
 };
+let searchTimer = null;
 function search(text, delay = 250) {
-  if (state.tab === "stream") { state.search = text; render(); scheduleConvRefresh(delay); return; }
-  state.find[state.tab] = text;
-  if (state.tab === "room") renderRoomFeed(); else renderNpmLog();
+  clearTimeout(searchTimer);
+  if (state.tab === "stream") {
+    state.search = text;
+    clearTimeout(convRefreshTimer);
+    const run = () => { if (state.tab === "stream") render(); refreshConversations(); };
+    if (delay <= 0) run();
+    else searchTimer = setTimeout(run, delay);
+    return;
+  }
+  const tab = state.tab;
+  state.find[tab] = text;
+  const run = () => {
+    if (state.tab !== tab) return;
+    if (tab === "room") renderRoomFeed(); else renderNpmLog();
+  };
+  if (delay <= 0) run();
+  else searchTimer = setTimeout(run, delay);
 }
-els.searchInput.oninput = (e) => search(e.target.value);
+els.searchInput.oninput = (e) => search(e.target.value, e.target.value ? 250 : 0);
 
 els.autoScrollBtn.onclick = () => {
   state.autoScroll = !state.autoScroll;
