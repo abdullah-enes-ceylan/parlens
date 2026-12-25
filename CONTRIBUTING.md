@@ -57,6 +57,9 @@ parlens service stop
 | `room.py` | Rooms: messages, whose turn it is, what each agent gets to read. |
 | `service.py` | The background service with the viewer and the rooms. |
 | `viewer.py` | The log of all calls, the web server, and the page with its CSS and JavaScript. |
+| `diff.py` | The git changes for a review, and git itself in a folder that may be somebody else's. |
+| `agy_git.py` | Git for read-only Antigravity: the list of commands and options that may run. |
+| `project_trust.py` | Files of a project that start programs, and whether the user trusts it. |
 | `connect.py`, `cli.py` | `parlens connect` and the other commands. |
 
 Most files begin with a few lines on why they work the way they do.
@@ -66,6 +69,7 @@ Most files begin with a few lines on why they work the way they do.
 - **Windows, macOS and Linux.** If your change depends on the system, say on which one you tried it.
 - **Few dependencies.** Parlens needs only the MCP SDK. The page is plain HTML, CSS and JavaScript, without a build step.
 - **Read-only stays read-only.** In `plan` mode no agent may change files, and work starts only in allowed folders. A change must not loosen that.
+- **The project may be a stranger's.** Its files and its git settings must not start a program, and nothing from outside the folder may reach an agent. Run git only through the class `Git` in `diff.py`.
 - **Text from agents is not trusted.** On the page it goes through `escHtml()`.
 - **The page** has three themes (Plain, Soft, Chat) and two languages. Try a change to it in all three themes and on a narrow window, and add new texts in English and Turkish. If you don't speak Turkish, say so in the pull request.
 - **A test for every fix**, one that fails without it.
