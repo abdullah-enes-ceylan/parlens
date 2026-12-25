@@ -2,8 +2,12 @@
 
 ## Unreleased
 
+Nothing you have set up needs a change. The viewer looks different, which is why this is 3.0.0.
+
 ### New
 
+- Viewer: a new look, and three themes to choose from under "Themes": Plain (dark, dense rows), Soft (light, wide cards) and Chat (dark green, bubbles). If you had chosen the light theme, you now get Soft; the dark one is now Plain.
+- Viewer: the rooms are a list on the left, like the conversations. Beside a room you see its agents with their settings, the files they changed, and how many tokens and how much time they used.
 - `parlens connect` adds Parlens to Claude Code, Claude Desktop, Codex, Cursor or Antigravity CLI, so you no longer edit their files yourself. `parlens connect <app> --remove` takes it out again. `parlens init` offers it for the apps it finds.
 - `ask_agents` puts one question to several agents at the same time and returns all their answers. They can't change files, and if one of them fails, the others' answers still come.
 - Rooms: while several agents work, each one has its own Stop button. The others go on.
@@ -11,6 +15,8 @@
 
 ### Changed
 
+- Viewer: a message shows who wrote it, the time, the duration and the tokens. Model, tool, effort and the like are under "Details", which appears with "Copy" when you point at the message.
+- Viewer: up to five npm logs are buttons instead of a menu, and warnings and errors in them are coloured.
 - Viewer: the conversation list no longer shows the beginning of the first message. It appears when you point at a conversation.
 
 ## 2.9.0

@@ -2125,7 +2125,7 @@ class TestChangedFiles(unittest.TestCase):
         out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
         none, empty, one, many, text = json.loads(out)
         self.assertEqual((none, empty), ("", ""))
-        self.assertIn("1 file<", one)
+        self.assertNotIn("<details>", one)  # a short list is simply there
         self.assertIn('<li class="new">+ &lt;b>', one)
         self.assertIn('<li>~ a</li><li class="gone">', many)
         self.assertIn("9 files<", many)
@@ -3967,9 +3967,9 @@ class TestCaller(unittest.TestCase):
         self.assertNotIn('"Claude -> Antigravity"', HTML_PAGE)
         self.assertIn("document.documentElement.lang = state.lang", HTML_PAGE)
         for part in ('<aside class="sidebar" translate="no"', '<header class="topbar" translate="no"',
-                     '<div class="card-head" translate="no"', '<code translate="no"'):
+                     '<span class="role" translate="no"', '<span class="meta" translate="no"', '<code translate="no"'):
             self.assertIn(part, HTML_PAGE)
-        self.assertNotIn('<div class="card-head">', HTML_PAGE)
+        self.assertNotIn('<span class="role">', HTML_PAGE)
 
 
 class TestViewerPage(unittest.TestCase):
@@ -3996,15 +3996,51 @@ class TestViewerPage(unittest.TestCase):
         hi, lo = sorted((light(a), light(b)), reverse=True)
         return (hi + 0.05) / (lo + 0.05)
 
-    def test_text_is_readable_in_both_themes(self) -> None:
-        for theme in ("dark", "light"):
+    THEMES = ("plain", "soft", "chat")
+
+    def test_text_is_readable_in_every_theme(self) -> None:
+        names = [f"name-{k}" for k in ("claude", "codex", "cursor", "antigravity", "other")]
+        for theme in self.THEMES:
             c = self._colours(theme)
-            for back in ("bg", "sidebar", "card", "muted-bg"):
-                for text in ("text", "text-secondary", "muted", "ok-text", "err-text", "warn-text"):
-                    with self.subTest(theme=theme, text=text, back=back):
-                        self.assertGreaterEqual(self._contrast(c[text], c[back]), 4.5)
-                with self.subTest(theme=theme, text="focus", back=back):
-                    self.assertGreaterEqual(self._contrast(c["focus"], c[back]), 3)
+            pairs = [(text, back, 4.5) for back in ("bg", "main", "sidebar", "card", "popover", "muted-bg")
+                     for text in ("text", "text-secondary", "muted", "ok-text", "err-text", "warn-text")]
+            pairs += [("focus", back, 3) for back in ("bg", "main", "sidebar", "card", "popover", "muted-bg")]
+            pairs += [(text, back, 4.5) for text in names for back in ("card", "mine")]
+            pairs += [("text", "mine", 4.5), ("mine-meta", "mine", 4.5), ("primary-fg", "primary", 4.5), ("nav-fg", "nav-bg", 4.5),
+                      ("seg-fg", "seg-bg", 4.5), ("stop-fg", "stop-bg", 4.5), ("text", "btn", 4.5), ("text", "input", 4.5),
+                      ("muted", "input", 4.5), ("text-secondary", "code-bg", 4.5)]
+            for text, back, least in pairs:
+                with self.subTest(theme=theme, text=text, back=back):
+                    self.assertGreaterEqual(self._contrast(c[text], c[back]), least)
+
+    def test_every_theme_sets_the_same_things(self) -> None:
+        sets = {theme: set(re.findall(r"--([\w-]+):", re.search(rf'\[data-theme="{theme}"\] \{{(.*?)\n  \}}', self.css, re.S)[1]))
+                for theme in self.THEMES}
+        self.assertGreater(len(sets["plain"]), 30)
+        for theme in self.THEMES:
+            self.assertEqual(sets[theme], sets["plain"], theme)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_themes_can_be_chosen_and_old_choices_still_count(self) -> None:
+        start = self.page.index("const THEMES = ")
+        code = self.page[start:self.page.index("\n}\n", self.page.index("function themeFrom(", start)) + 3]
+        saved = [*self.THEMES, "dark", "light", None, "nonsense", "constructor"]
+        out = subprocess.run(
+            ["node", "-e", f"{code}\nconsole.log(JSON.stringify([THEMES, {json.dumps(saved)}.map(themeFrom)]))"],
+            capture_output=True, text=True, encoding="utf-8", check=True,
+        ).stdout
+        self.assertEqual(json.loads(out), [list(self.THEMES), [*self.THEMES, "plain", "soft", "plain", "plain", "plain"]])
+        for lang in ("en", "tr"):
+            block = re.search(r"themeNames: \{(.*?)\}", self._texts_block(lang))[1]
+            self.assertEqual(re.findall(r"(\w+):", block), list(self.THEMES))
+        self.assertIn('id="themeDialog"', self.page)
+
+    def test_a_message_names_only_who_wrote_it(self) -> None:
+        # Not "Claude -> Antigravity": whom it is for is in the details.
+        block = self.page[self.page.index("function messageHtml("):]
+        head = block[:block.index("\n}\n")]
+        self.assertRegex(head, r'<span class="role" translate="no"[^\n]*\$\{name\}</span>')
+        self.assertNotIn("target", head)
 
     def test_text_colours_come_from_the_theme(self) -> None:
         # A fixed colour, or a --dot-* one, is only right for one of the two themes.
@@ -4014,8 +4050,11 @@ class TestViewerPage(unittest.TestCase):
         self.assertIn(":focus-visible { outline: 2px solid var(--focus)", self.css)
         self.assertNotIn("outline: none", self.css)
 
+    def _texts_block(self, lang: str) -> str:
+        return re.search(rf"\n  {lang}: \{{\n(.*?)\n  \}},", self.page, re.S)[1]
+
     def _texts(self, lang: str) -> dict[str, str]:
-        block = re.search(rf"\n  {lang}: \{{\n(.*?)\n  \}},", self.page, re.S)[1]
+        block = self._texts_block(lang)
         out = dict(re.findall(r"^    (\w+): (.*),$", block, re.M))
         errors = re.search(r"\n    errors: \{\n(.*?)\n    \},", block, re.S)[1]
         out.update({f"errors.{k}": v for k, v in re.findall(r"^      (\w+): (.*),$", errors, re.M)})
@@ -5015,11 +5054,11 @@ console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, 
         self.assertIn(".content.fill", css)
         self.assertIn('els.contentScroll.classList.toggle("fill", tab !== "stream")', HTML_PAGE)
 
-        narrow = css[css.index("@media (max-width: 900px)"):css.index("@media (max-width: 600px)")]
-        card_rule = re.search(r"([^{};]*\.card[^{};]*)\{\s*max-width:\s*100%", narrow)
-        self.assertIsNotNone(card_rule)
-        for sel in (".room-feed .card.msg-agy", ".room-feed .card.msg-caller", ".card.msg-user", ".card.pending"):
-            self.assertIn(sel, card_rule[1])
+        # Messages never get wider than the page, however narrow it is.
+        for theme, width in (("soft", "min(680px, 100%)"), ("chat", "min(640px, calc(100% - 44px))")):
+            self.assertIn(f'[data-theme="{theme}"] .card {{', css)
+            rule = css[css.index(f'[data-theme="{theme}"] .card {{'):]
+            self.assertIn(f"max-width: {width}", rule[:rule.index("}")])
 
 
 class TestRoomManager(unittest.TestCase):
@@ -5817,6 +5856,16 @@ class TestRoomAgentSettings(RoomSettingsCase):
             self.assertEqual(self.rm.get_room(rid)["queued"]["agy"], [])
             three = self.rm.post_user_message(rid, "three", target="agy")
             self.assertEqual(self.rm.get_room(rid)["queued"]["agy"], [three["id"]])
+
+    def test_a_room_keeps_the_tokens_of_an_answer(self) -> None:
+        # The viewer adds them up beside the room.
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        for tokens in (1234, None):
+            with mock.patch.object(self.runner, "start_job", return_value="j"), \
+                    mock.patch.object(self.runner, "wait_job", return_value=AgentOutcome("SUCCESS", "done", tokens=tokens)):
+                self.rm.post_user_message(rid, "x", target="claude")
+                self.assertTrue(_wait_for(lambda: not self.rm.get_room(rid)["busy"]["claude"]))
+            self.assertEqual(self.rm.get_messages(rid)[-1].get("tokens"), tokens)
 
     def test_a_room_shows_which_files_changed(self) -> None:
         rid = self.rm.create_room("r", str(self.root))["room_id"]
@@ -7315,8 +7364,10 @@ class TestService(unittest.TestCase):
         # the Copy button and a crafted message ran as code. Buttons now carry only data-*
         # attributes, handled by one listener.
         self.assertEqual(re.findall(r"""<[^<>]*\son[a-z]+\s*=\s*["'][^"']*""", HTML_PAGE), [])
-        self.assertIn('data-act="copy-event"', HTML_PAGE)
-        self.assertIn('data-act="copy-room"', HTML_PAGE)
+        self.assertIn('data-act="${copy}" data-seq=', HTML_PAGE)
+        for action in ("copy-event", "copy-room"):
+            self.assertIn(f'copy: "{action}"', HTML_PAGE)
+            self.assertIn(f'"{action}": btn =>', HTML_PAGE)
 
     def test_page_policy_only_allows_the_pages_own_script(self) -> None:
         self._service("tok")

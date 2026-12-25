@@ -1226,6 +1226,7 @@ class RoomManager:
                 "model": end.model or "default",
                 "elapsed_s": round(time.monotonic() - started, 1),
                 "text": end.text or "(empty output)",
+                **({"tokens": end.tokens} if end.tokens else {}),
                 **({"files": end.files} if end.files else {}),
             })
             if end.note:
