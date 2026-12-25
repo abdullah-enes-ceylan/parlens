@@ -71,6 +71,18 @@ jobs:
           parlens service status
           parlens service stop
 
+      - name: Click the macOS shortcut
+        if: runner.os == 'macOS'
+        run: |
+          export PARLENS_CONFIG="$HOME/.parlens/config.json"
+          parlens shortcut
+          open "$HOME/Applications/Parlens.app"
+          for _ in $(seq 30); do parlens service status && break; sleep 1; done
+          parlens service status
+          parlens service stop
+          parlens shortcut --remove
+          test ! -e "$HOME/Applications/Parlens.app"
+
       - name: Show the service log
         if: failure()
         run: cat ~/.parlens/logs/service.log || true

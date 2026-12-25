@@ -385,7 +385,7 @@ def main(argv: list[str] | None = None) -> int:
     p_viewer.add_argument("--host", default=None, help="Bind host (default from config: 127.0.0.1).")
     p_viewer.add_argument("--port", type=int, default=None, help="Bind port (default from config: 8765).")
 
-    p_shortcut = sub.add_parser("shortcut", help="Add Parlens to the application menu (Linux).")
+    p_shortcut = sub.add_parser("shortcut", help="Add Parlens to the Start menu (Windows), Applications (macOS) or application menu (Linux).")
     p_shortcut.add_argument("--remove", action="store_true", help="Remove it from the menu instead.")
 
     p_autostart = sub.add_parser("autostart", help="Start the Parlens service when you log in.")

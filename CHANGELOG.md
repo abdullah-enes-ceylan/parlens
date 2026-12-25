@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### New
+
+- `parlens shortcut` also works on Windows (Start menu) and macOS (`Applications` in your home folder), not only on Linux.
+- macOS: if the service can't start after a click on the shortcut, a message says why.
+
 ### Fixed
 
 - Viewer: the label at the top left said "Live" while the Parlens service was off, because an MCP server then keeps the page open. It now says "Service off".

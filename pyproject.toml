@@ -54,7 +54,7 @@ where = ["src"]
 [tool.setuptools.package-data]
 # Files the viewer serves locally: Geist fonts (SIL OFL, see fonts/OFL.txt) and agent logos
 # (SVG files from lobehub/lobe-icons 1.107.0, MIT, see icons/LICENSE.txt).
-parlens = ["fonts/*.woff2", "fonts/OFL.txt", "icons/*.svg", "icons/LICENSE.txt"]
+parlens = ["fonts/*.woff2", "fonts/OFL.txt", "icons/*.svg", "icons/*.ico", "icons/*.icns", "icons/LICENSE.txt"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

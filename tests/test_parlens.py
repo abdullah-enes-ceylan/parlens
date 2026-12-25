@@ -618,7 +618,7 @@ class TestDefaultAgent(unittest.TestCase):
 
 
 class TestShortcut(unittest.TestCase):
-    """`parlens shortcut`: an entry in the application menu on Linux."""
+    """`parlens shortcut`: Parlens in the application menu."""
 
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
@@ -689,12 +689,89 @@ class TestShortcut(unittest.TestCase):
         self.assertIn("no Parlens shortcut", out)
 
     def test_other_systems(self) -> None:
-        for platform in ("win32", "darwin"):
-            with self.subTest(platform=platform):
-                rc, out = self._run(platform=platform)
-                self.assertEqual(rc, 1)
-                self.assertIn("only on Linux", out)
-                self.assertFalse(self.entry.exists())
+        rc, out = self._run(platform="freebsd14")
+        self.assertEqual(rc, 1)
+        self.assertIn("parlens service start --open", out)
+        self.assertFalse(self.entry.exists())
+
+    def test_macos(self) -> None:
+        import plistlib
+
+        python = "/Users/u/my 'odd' $dir/python"
+        cfg = self.root / "my config.json"
+        cfg.write_text("{}", encoding="utf-8")
+        rc, out = self._run(platform="darwin", python=python, PARLENS_CONFIG=str(cfg))
+        self.assertEqual(rc, 0, out)
+        app = self.root / "home" / "Applications" / "Parlens.app"
+        self.assertIn(str(app), out)
+        info = plistlib.loads((app / "Contents" / "Info.plist").read_bytes())
+        self.assertEqual((info["CFBundleName"], info["CFBundlePackageType"]), ("Parlens", "APPL"))
+        program = app / "Contents" / "MacOS" / info["CFBundleExecutable"]
+        icon = app / "Contents" / "Resources" / info["CFBundleIconFile"]
+        self.assertEqual(icon.read_bytes()[:4], b"icns")
+        text = program.read_bytes().decode("utf-8")
+        self.assertTrue(text.startswith("#!/bin/sh\n"))
+        self.assertNotIn("\r", text)
+        import shlex
+
+        self.assertEqual(shlex.split(text.splitlines()[-1]), [
+            "exec", "env", "PATH=/home/u/.nvm/bin:/usr/bin", f"PARLENS_CONFIG={cfg}",
+            python, "-m", "parlens", "service", "start", "--open", "--notify"])
+        if os.name != "nt":
+            self.assertTrue(os.access(program, os.X_OK))
+        if shutil.which("plutil"):
+            subprocess.run(["plutil", "-lint", str(app / "Contents" / "Info.plist")], check=True, capture_output=True)
+
+        self.assertEqual(self._run(platform="darwin")[0], 0)  # once more, over the old one
+        self.assertEqual(self._run("--remove", platform="darwin")[0], 0)
+        self.assertFalse(app.exists())
+        self.assertIn("no Parlens shortcut", self._run("--remove", platform="darwin")[1])
+
+    def test_macos_leaves_another_app_of_that_name_alone(self) -> None:
+        other = self.root / "home" / "Applications" / "Parlens.app" / "Contents"
+        other.mkdir(parents=True)
+        (other / "keep.txt").write_text("x", encoding="utf-8")
+        for args in ((), ("--remove",)):
+            rc, out = self._run(*args, platform="darwin")
+            self.assertEqual(rc, 1, out)
+            self.assertEqual([f.name for f in other.iterdir()], ["keep.txt"])
+
+    @unittest.skipUnless(sys.platform == "win32", "needs Windows")
+    def test_windows(self) -> None:
+        menu = self.root / "Roaming \u015f\u4e16"  # a name that the system's code page doesn't have
+        link = menu / "Microsoft" / "Windows" / "Start Menu" / "Programs" / "Parlens.lnk"
+        cfg = self.root / "my \u015f\u4e16 config.json"
+        cfg.write_text("{}", encoding="utf-8")
+        rc, out = self._run(platform="win32", python=sys.executable, APPDATA=str(menu), PARLENS_CONFIG=str(cfg))
+        self.assertEqual(rc, 0, out)
+        # Read from the file itself: WScript.Shell replaces such letters when it reads them.
+        arguments = f'-m parlens service start --open --notify --config "{cfg}"'
+        self.assertIn(arguments.encode("utf-16-le"), link.read_bytes())
+        copy = self.root / "copy.lnk"
+        shutil.copyfile(link, copy)
+        script = (
+            "[Console]::OutputEncoding=[Text.Encoding]::UTF8; $l=(New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK);"
+            "ConvertTo-Json @($l.TargetPath,$l.IconLocation)"
+        )
+        got = subprocess.run(
+            ["powershell", "-NoProfile", "-Command", script], env={**os.environ, "LNK": str(copy)},
+            capture_output=True, check=True,
+        ).stdout.decode("utf-8")
+        target, icon = json.loads(got)
+        self.assertTrue(Path(target).samefile(Path(sys.executable).with_name("pythonw.exe")))
+        self.assertTrue(Path(icon.rsplit(",", 1)[0]).is_file(), icon)
+        self.assertEqual(self._run("--remove", platform="win32", APPDATA=str(menu))[0], 0)
+        self.assertFalse(link.exists())
+        self.assertIn("no Parlens shortcut", self._run("--remove", platform="win32", APPDATA=str(menu))[1])
+
+    @unittest.skipUnless(sys.platform == "win32", "needs Windows")
+    def test_windows_says_when_a_store_app_would_hide_it(self) -> None:
+        # Windows keeps what a Microsoft Store app adds to the Start menu in a private copy.
+        with mock.patch("parlens.shortcut._in_store_app", return_value=True):
+            rc, out = self._run(platform="win32", python=sys.executable, APPDATA=str(self.root))
+        self.assertEqual(rc, 1)
+        self.assertIn("Microsoft Store", out)
+        self.assertEqual(list(self.root.rglob("*.lnk")), [])
 
 
 class TestAutostart(unittest.TestCase):
@@ -835,6 +912,15 @@ class TestStartNotice(unittest.TestCase):
         self.assertEqual([c[0] for c in ran], ["/usr/bin/notify-send", "/usr/bin/kdialog"])
         self.assertEqual(ran[0][-1], "a &lt; b &amp; c")  # notifications read it as markup
         self.assertEqual(ran[1][-1], "a < b & c")
+
+    def test_macos(self) -> None:
+        from parlens import notice
+
+        with mock.patch("sys.platform", "darwin"), mock.patch.object(notice.subprocess, "run") as run:
+            notice.show_notice("Parlens", 'a "quoted" text')
+        cmd = run.call_args.args[0]
+        self.assertEqual((cmd[0], cmd[-2:]), ("osascript", ["Parlens", 'a "quoted" text']))
+        self.assertNotIn("quoted", cmd[2])  # the text is an argument, never part of the script
 
 
 class TestStoppingCalls(unittest.TestCase):

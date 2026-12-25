@@ -223,7 +223,7 @@ Run these steps in order (if you used a virtual environment, replace `parlens` w
 2. Remove autostart and the menu shortcut (if you set them up):
    ```bash
    parlens autostart --remove
-   parlens shortcut --remove    # Linux only
+   parlens shortcut --remove
    ```
 3. Remove Parlens from your MCP clients, then restart those apps:
    - **Claude Code:** `claude mcp remove -s user parlens`
@@ -257,7 +257,7 @@ parlens service run            # run it in this console instead (same as `parlen
 
 If you installed via `pip install parlens`, you can run `parlens service start --open` directly on **Windows, macOS, and Linux** — no script required.
 
-On Linux, `parlens shortcut` adds Parlens to your application menu; clicking it does the same as that command. It remembers the `PATH` and `PARLENS_CONFIG` of the terminal you run it in, so run it again if you move Parlens or if it no longer finds `codex` or `claude`. If the service can't start, a desktop notification says why. `parlens shortcut --remove` removes it (do this before uninstalling Parlens).
+To start it with a click instead, run `parlens shortcut` once. It adds Parlens to the Start menu on Windows, to `Applications` in your home folder on macOS (Spotlight and Launchpad find it) and to the application menu on Linux. The shortcut remembers the `PARLENS_CONFIG` of the terminal you run it in, and on macOS and Linux the `PATH`, so run it again if you move Parlens or if it no longer finds `codex` or `claude`. If the service can't start, a message on the desktop says why. `parlens shortcut --remove` removes it (do this before uninstalling Parlens). It doesn't work with the Python from the Microsoft Store, because Windows hides what that adds to the Start menu.
 
 To start the service at every login, on Windows, macOS or Linux with a desktop (it is off unless you turn it on):
 
