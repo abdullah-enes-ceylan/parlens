@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Viewer: the label at the top left said "Live" while the Parlens service was off, because an MCP server then keeps the page open. It now says "Service off".
+
 ## 2.7.1
 
 ### Security

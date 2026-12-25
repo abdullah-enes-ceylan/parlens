@@ -1393,6 +1393,8 @@ const I18N = {
     live: "Live",
     connecting: "Connecting",
     reconnecting: "Reconnecting",
+    serviceOff: "Service off",
+    serviceOffHint: "The Parlens service is not running. This page comes from your MCP client and shows only the live stream, without rooms. Start the service with `parlens service start --open` (or Parlens-Service.bat on Windows).",
     tabStream: "Live Stream",
     tabRoom: "Group Room",
     tabLogs: "npm Logs",
@@ -1559,6 +1561,8 @@ const I18N = {
     live: "Canlı",
     connecting: "Bağlanıyor",
     reconnecting: "Bağlanıyor",
+    serviceOff: "Servis kapalı",
+    serviceOffHint: "Parlens servisi çalışmıyor. Bu sayfayı MCP istemcin açık tutuyor; yalnızca canlı akış görünür, odalar yoktur. Servisi `parlens service start --open` (veya Windows'ta Parlens-Service.bat) ile başlat.",
     tabStream: "Canlı Akış",
     tabRoom: "Ortak Sohbet",
     tabLogs: "npm Logları",
@@ -1748,6 +1752,7 @@ const state = {
   collapsedCards: new Set(),
   runningJobsCount: 0,
   live: { available: false, byTurn: new Map(), fetchedAt: 0 },  // /api/live snapshot
+  service: null,  // does the Parlens service answer, or an MCP server's viewer?
   liveSeen: new Map(),  // turn_id -> last time /api/live reported it running
   npmLogs: [],
   selectedLog: null,
@@ -2204,11 +2209,21 @@ function getFilteredEvents() {
   });
 }
 
+// An MCP server also answers while the service is off (`service` is null until known).
+function connectionState(online, service) {
+  if (online === false) return "reconnecting";
+  if (!online || service === null) return "connecting";
+  return service ? "live" : "serviceOff";
+}
+
 function updateLabels() {
   // Browsers offer to translate by this; it must match the language actually shown.
   document.documentElement.lang = state.lang;
   updateTitle();
-  els.statusText.textContent = t(state.online === null ? "connecting" : state.online ? "live" : "reconnecting");
+  const connection = connectionState(state.online, state.service);
+  els.statusText.textContent = t(connection);
+  els.statusPill.classList.toggle("offline", connection !== "live");
+  els.statusPill.title = connection === "serviceOff" ? t("serviceOffHint") : "";
   if (els.offlineBar.textContent) els.offlineBar.textContent = t("offline");
   if (state.tab !== "stream") els.crumbText.textContent = t(state.tab === "room" ? "tabRoom" : "tabLogs");
   els.tabStreamLbl.textContent = t("tabStream");
@@ -2544,6 +2559,10 @@ async function pollLive() {
       byTurn: new Map((data.runs || []).map(x => [x.turn_id, x])),
       fetchedAt: Date.now(),
     };
+    if (state.service !== data.service) {
+      state.service = data.service;
+      updateLabels();
+    }
     for (const id of state.live.byTurn.keys()) state.liveSeen.set(id, state.live.fetchedAt);
     if (state.liveSeen.size > 500) state.liveSeen = new Map([...state.liveSeen].slice(-200));
     // The set of running calls changed (compare ids, not counts: one may end as another starts).
@@ -3246,6 +3265,7 @@ function connectSSE() {
   es.onopen = () => {
     const back = state.online === false;
     setOnline(true);
+    pollLive();
     if (!back) return;
     // Fetch what could not be loaded meanwhile.
     refreshConversations();
@@ -3267,7 +3287,7 @@ let offlineTimer = null;
 function setOnline(on) {
   if (state.online === on) return;
   state.online = on;
-  els.statusPill.classList.toggle("offline", !on);
+  if (!on) state.service = null;  // something else may answer next
   clearTimeout(offlineTimer);
   // Not at once: a restart of the service takes a moment.
   if (on) els.offlineBar.textContent = "";
@@ -3783,7 +3803,9 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             # Running agy calls of every bridge process (current step, seconds since last signal).
             self.server.live_board.prune_cancel_markers()
             runs = [r for r in self.server.merged_live() if not _is_room_item(r)]
-            self._send_json({"available": bool(self.server.runner), "runs": runs})
+            self._send_json({
+                "available": bool(self.server.runner), "runs": runs, "service": bool(self.server.is_service),
+            })
             return
         if path == "/api/models":
             runner = self.server.runner

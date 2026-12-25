@@ -5895,6 +5895,35 @@ class TestService(unittest.TestCase):
         out = subprocess.run(["node", str(self.root / "md.js")], capture_output=True, text=True, encoding="utf-8", check=True).stdout
         self.assertEqual([h.replace(' translate="no"', "") for h in json.loads(out)], list(cases.values()))
 
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_the_page_says_live_only_when_the_service_runs(self) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        # The viewer of an MCP server also answers while the service is off.
+        start = HTML_PAGE.index("function connectionState(")
+        code = HTML_PAGE[start:HTML_PAGE.index("\n}\n", start) + 3]
+        cases = {
+            (None, None): "connecting", (True, None): "connecting", (True, True): "live",
+            (True, False): "serviceOff", (False, None): "reconnecting", (False, True): "reconnecting",
+        }
+        (self.root / "state.js").write_text(
+            f"{code}\nconsole.log(JSON.stringify({json.dumps(list(cases))}.map(c => connectionState(...c))));", encoding="utf-8",
+        )
+        out = subprocess.run(["node", str(self.root / "state.js")], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        self.assertEqual(json.loads(out), list(cases.values()))
+
+    def test_live_state_says_whether_the_service_answers(self) -> None:
+        from parlens.viewer import _BridgeHTTPServer, _ViewerHandler
+
+        for is_service in (True, False):
+            srv = _BridgeHTTPServer(
+                ("127.0.0.1", 0), _ViewerHandler, store=ViewerStore(self.cfg.log_dir), token="tok", is_service=is_service,
+            )
+            self.servers.append(srv)
+            threading.Thread(target=srv.serve_forever, daemon=True).start()
+            with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/api/live", timeout=5) as r:
+                self.assertIs(json.loads(r.read())["service"], is_service)
+
     def test_message_text_never_reaches_an_inline_event_handler(self) -> None:
         from parlens.viewer import HTML_PAGE
 
