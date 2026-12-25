@@ -399,6 +399,11 @@ def _reported(stdout: str) -> str:
     return "\n".join(kept)
 
 
+def _plain_lines(stdout: str) -> str:
+    """The end of the output without the CLI's events, which are of no use to a reader."""
+    return "\n".join(line for line in stdout.splitlines() if not line.lstrip().startswith("{")).strip()[-800:]
+
+
 def _add(a: int | None, b: int | None) -> int | None:
     return b if a is None else a if b is None else a + b
 
@@ -935,28 +940,6 @@ class AgyRunner:
             self._cooldowns[model] = until
         log.warning("model %s placed on quota cooldown for %ss", model, self.config.quota_cooldown_s)
 
-    def _build_model_chain(self, requested_model: str | None) -> list[str | None]:
-        """Build ordered list of candidate models respecting cooldowns and blocklist."""
-        primary = requested_model or self.config.default_model
-        chain: list[str | None] = []
-
-        if primary is not None:
-            if not self._is_cooling_down(primary):
-                chain.append(primary)
-        else:
-            chain.append(None)
-
-        for fb in self.config.fallback_models:
-            if fb == primary or self.is_model_blocked(fb) or self._is_cooling_down(fb):
-                continue
-            if MODEL_RE.fullmatch(fb):
-                chain.append(fb)
-
-        # If every model is on cooldown, still try primary so the user gets a clear error
-        if not chain:
-            chain.append(primary)
-        return chain
-
     # --- Subprocess execution -----------------------------------------------
 
     def _exec_process(
@@ -1159,16 +1142,22 @@ class AgyRunner:
             self._live_end(turn_id)
 
     def _agy_candidates(self, model: str | None, effort: str | None) -> list[tuple[str | None, str | None]]:
-        """(model, --effort value) to try in turn: the requested one, then the fallbacks."""
-        # Effort is applied to the requested model first (so cooldowns see the real id),
-        # then best-effort to fallback models (each keeps its own level if unavailable).
+        """(model, --effort value) to try in turn: the requested one, then the fallbacks, without
+        those that are blocked or whose quota was just used up."""
+        # Effort comes first, because it can change the id; a fallback keeps its own level if it
+        # doesn't have the wanted one.
         primary, primary_flag = self._apply_effort(model or self.config.default_model, effort, strict=True)
         if primary and self.is_model_blocked(primary):
             raise BridgeError(f"Model is blocked by bridge policy (quota protection): {primary}.")
-        return [
-            (cand, primary_flag) if idx == 0 and cand == primary else self._apply_effort(cand, effort, strict=False)
-            for idx, cand in enumerate(self._build_model_chain(primary))
-        ]
+        chain = [] if primary and self._is_cooling_down(primary) else [(primary, primary_flag)]
+        seen = {primary}
+        for fallback in filter(MODEL_RE.fullmatch, self.config.fallback_models):
+            cand, flag = self._apply_effort(fallback, effort, strict=False)
+            if cand and cand not in seen and not self.is_model_blocked(cand) and not self._is_cooling_down(cand):
+                chain.append((cand, flag))
+                seen.add(cand)
+        # If every model is on cooldown, still try the requested one so the user gets a clear error.
+        return chain or [(primary, primary_flag)]
 
     def _ask_candidates(
         self,
@@ -1346,7 +1335,9 @@ class AgyRunner:
             _record("error", status, err_text)
             exc_cls = QuotaError if is_quota_error(f"{stderr}\n{_reported(stdout)}\n{getattr(stream, 'last_error', None) or ''}") else BridgeError
             exc = exc_cls(err_text)
-            said = truncate((stderr.strip() or stdout[-800:].strip()), 1500)
+            said = stderr.strip() or getattr(stream, "last_error", None) or _plain_lines(stdout) or "no error message"
+            said = truncate(said, 1500, tail=True)
+            exc.partial, exc.model = stream.partial_text, getattr(stream, "model", None) or req.model
             exc.reason = f"{hint + ' ' if hint else ''}{backend.cli} exited {returncode} without a result: {said}"
             raise exc
         if end.status != "SUCCESS" and not end.text:
@@ -1400,6 +1391,9 @@ class AgyRunner:
             exc_cls = QuotaError if is_quota_error(reported) else BridgeError
             exc = exc_cls(f"{header}\n{body}")
             exc.reason = f"{backend.cli} reported {end.status}: {truncate(end.error or end.text or 'no details', 1500)}"
+            # Claude also writes an error of its service as if it were its reply.
+            exc.partial = "" if stream.partial_text == (end.error or end.text) else stream.partial_text
+            exc.model = end.model or req.model
             raise exc
 
         end.model = end.model or req.model
@@ -1644,6 +1638,7 @@ class AgyRunner:
         return True
 
     def list_jobs(self) -> list[dict[str, Any]]:
+        self._prune_jobs()
         now = time.monotonic()
         with self._jobs_lock:
             items = list(self._jobs.values())

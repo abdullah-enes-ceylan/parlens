@@ -19,7 +19,17 @@
 - Windows: Parlens could take itself for a part of an agent it had started, and refuse to work, when Windows gave the id of an ended program to that agent.
 - Viewer: the search now finds text anywhere in your conversations, not only at the start of the first request, and the conversation you are reading stays open while you type.
 - Viewer and `agy_stats`: answers that failed count as errors, no longer as responses.
-- Viewer: the room page fits the window without a second scrollbar, and its messages use the whole width on a phone.
+- Viewer: the room and npm log pages fit the window without a second scrollbar, and room messages use the whole width on a phone.
+- `deep_search` and `adversarial_review` sent Antigravity into the git history, which it can't read in read-only mode. Their descriptions now say to choose Claude or Codex for that.
+- Without Antigravity (or with it turned off), `ask_agy`, `ask_agy_start`, `agy_models` and `agy_compact` are no longer offered.
+- Rooms: an agent that had missed more than about 1,000 messages could not answer there any more.
+- Rooms: if an agent fails in the middle of a reply, what it had written stays, and the error no longer shows raw program output.
+- Rooms: a message that the running turn already reads is no longer shown as waiting, or answered twice after an error.
+- When Antigravity's quota is used up, the same model is no longer tried again, and `blocked_model_patterns` also holds for fallback models with another effort.
+- An allowed folder that is created or connected after the start works without a restart.
+- Claude's replies no longer contain text of its subagents when a task is stopped, and no longer name a subagent's model.
+- `agy_conversations` no longer lists the sessions of rooms.
+- Finished tasks leave the list after an hour even if no new one starts.
 
 ## 2.8.0
 

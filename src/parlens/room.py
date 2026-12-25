@@ -57,6 +57,7 @@ SYSTEM_NOTE_CHARS = 300
 HISTORY_CHARS = 2500  # per message, for older history an agent gets on its first turn
 MAX_MESSAGE_BYTES = 120_000  # one posted message
 CONTEXT_BYTES = 150_000  # all messages in one prompt; agy takes 180,000 bytes in total
+MIN_PART_BYTES = 1_000  # a shorter beginning of a message is of no use
 
 
 @dataclass(frozen=True)
@@ -896,6 +897,9 @@ class RoomManager:
             msgs = self.get_messages(room_id)
             blocked = self._blocked_seq(room_id, agent, agents, run["settings"].get("mode"), after=run["upto"])
             run["upto"] = blocked - 1 if blocked is not None else (msgs[-1]["_seq"] if msgs else 0)
+            if waiting := self._queued.get(room_id, {}).get(agent):  # those it reads now wait no longer
+                read = {m.get("id") for m in msgs if m["_seq"] <= run["upto"]}
+                self._queued[room_id][agent] = [i for i in waiting if i not in read]
             cancel = self._turn_cancel.setdefault((room_id, agent), threading.Event())
             result = dict(run["settings"]), int(run["upto"]), cancel
         self._notify()
@@ -996,17 +1000,23 @@ class RoomManager:
         )
         left = CONTEXT_BYTES
         shown: list[str] = []
-        for m in reversed(msgs):
+        for i, m in enumerate(reversed(msgs)):
             text = quote_labels(str(m.get("text") or ""))
             if m.get("sender") == "system":
                 text = truncate(text, SYSTEM_NOTE_CHARS)
             elif m["_seq"] < asked:
                 text = truncate(text, HISTORY_CHARS)
-            raw = text.encode("utf-8", "replace")
+            raw = f"[{speaker_label(m, members)}]: {text}".encode("utf-8", "replace")
             if len(raw) > left:
-                text = raw[:left].decode("utf-8", "ignore") + "\n...[truncated]"
-            left = max(0, left - len(raw))
-            shown.append(f"[{speaker_label(m, members)}]: {text}")
+                older = len(msgs) - i
+                if left > MIN_PART_BYTES:
+                    shown.append(raw[:left].decode("utf-8", "ignore") + "\n...[truncated]")
+                    older -= 1
+                if older:
+                    shown.append(f"({older} older message{'s are' if older > 1 else ' is'} left out: too long in total)")
+                break
+            left -= len(raw) + 1
+            shown.append(raw.decode("utf-8"))
         lines.extend(reversed(shown))
         lines.extend(self._coordination_notes(room_id, own_sender, all_msgs, last_seq))
         return "\n".join(lines), last_seq

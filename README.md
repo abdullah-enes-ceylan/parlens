@@ -302,6 +302,8 @@ Features included in the viewer:
 
 ## MCP Tools
 
+`ask_agy`, `ask_agy_start`, `agy_models` and `agy_compact` are only there when `agy` is installed and not turned off.
+
 | Tool | Description |
 | --- | --- |
 | `ask_agy` | Run a synchronous Antigravity task (`plan`, `accept-edits`, or `auto`). |
@@ -314,7 +316,7 @@ Features included in the viewer:
 | `agy_models` | List available `agy` models (cached, optional `refresh=True`). |
 | `analyze_files` | Offload large file/log/codebase analysis (read-only `plan` mode). |
 | `adversarial_review` | Request an independent second-opinion review of code, diffs, or plans. |
-| `deep_search` | Delegate repository-wide search and git history archaeology. Like the two above it, it takes an optional `agent` (default `agy`). |
+| `deep_search` | Delegate repository-wide search and git history archaeology. Like the two above it, it takes an optional `agent` (default `agy`). `agy` can't run git in read-only mode, so choose `claude` or `codex` for the history. |
 | `agy_compact` | Compact a long Antigravity conversation before continuing it (saves input tokens). |
 | `agy_conversations` | List recent sessions so your agent can resume one with `conversation_id`. |
 | `agy_stats` | Aggregated token, cache hit, latency, and per-model usage stats. |

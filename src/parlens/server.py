@@ -34,6 +34,13 @@ from .viewer import ViewerStore, start_viewer_in_background
 
 log = logging.getLogger("parlens")
 
+# Read-only agy refuses every command (PLAN_MODE_DENY in runner.py). Sent out for the history, it
+# tried, was refused, and needed another turn to say so.
+AGY_NO_GIT = (
+    "You cannot run commands, not even git: work from the files. If the answer needs the project's "
+    "history or a diff you were not given, say so.\n\n"
+)
+
 
 def _configure_logging() -> None:
     # stdout belongs exclusively to the MCP stdio protocol; logs go to stderr only.
@@ -145,23 +152,30 @@ def create_server(
     room_mgr = None
     service = ServiceClient(cfg)
 
+    agents = runner.available_agents()
+    default_agent = "agy" if not agents or "agy" in agents else agents[0]
+    has_agy = default_agent == "agy"  # also with no agent at all: the error then says what to install
+    ways = ["ask_agy (or ask_agy_start + ask_agy_result for long tasks)"] if has_agy else []
+    if any(a != "agy" for a in agents):
+        ways.append("ask_agent (or ask_agent_start + ask_agy_result)")
+
     mcp = ParlensServer(
         "parlens",
         version=__version__,
         instructions=(
-            "Cross-platform bridge to Google Antigravity CLI (agy). "
-            "Use ask_agy (or ask_agy_start + ask_agy_result for long tasks) to delegate work, "
+            f"Hands work to other AI agents on this computer: {', '.join(AGENT_NAMES[a] for a in agents or ['agy'])}. "
+            f"Use {' or '.join(ways)} to delegate work, "
             "analyze_files / deep_search to offload heavy context, and adversarial_review for "
-            "independent second opinions. With other agent CLIs installed (Claude, Codex), ask_agent hands work "
-            "to them too. Every task needs a folder inside allowed_roots; how far an agent can reach "
+            "independent second opinions. Every task needs a folder inside allowed_roots; how far an agent can reach "
             "from there depends on the agent and its mode, and in `auto` mode agy and Claude are not limited to it."
         ),
     )
 
     mcp.runner, mcp.service = runner, service
 
-    agents = runner.available_agents()
-    default_agent = "agy" if not agents or "agy" in agents else agents[0]
+    def _agy_tool(fn: Any) -> Any:
+        """Register a tool that only works with agy."""
+        return mcp.tool()(fn) if has_agy else fn
 
     def _agent_tool(fn: Any) -> Any:
         """Register a tool whose `agent` can only be one that is installed and turned on."""
@@ -193,7 +207,7 @@ def create_server(
 
     # --- Core Antigravity tools ---------------------------------------------
 
-    @mcp.tool()
+    @_agy_tool
     async def ask_agy(
         prompt: str,
         folder: str,
@@ -238,7 +252,7 @@ def create_server(
             effort=effort,
         )
 
-    @mcp.tool()
+    @_agy_tool
     def ask_agy_start(
         prompt: str,
         folder: str,
@@ -369,12 +383,12 @@ def create_server(
         ]
         return "\n".join(lines)
 
-    @mcp.tool()
+    @_agy_tool
     def agy_models(refresh: bool = False) -> str:
         """List available Antigravity models (cached; pass refresh=True to re-query)."""
         return _wrap(runner.list_models, refresh=refresh)
 
-    @mcp.tool()
+    @_agy_tool
     async def agy_compact(
         conversation_id: str, folder: str, access: FolderAccess,
         caller_model: str | None = None, ctx: Context | None = None,
@@ -412,13 +426,13 @@ def create_server(
         agent: str = default_agent,
         ctx: Context | None = None,
     ) -> str:
-        """Offload large file, log, or codebase analysis to Antigravity (read-only plan mode) to save context tokens.
+        """Offload large file, log, or codebase analysis to another agent (read-only plan mode) to save context tokens.
 
         Args:
             folder: Project directory inside allowed_roots.
             question: What to analyze, summarize, or extract.
             paths: Relative file/directory paths to focus on. Pass them whenever you know the relevant files:
-                without paths agy explores the repository itself, which costs far more tokens and time.
+                without paths the agent explores the repository itself, which costs far more tokens and time.
             model: Optional model override (a model of the chosen agent).
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
@@ -466,7 +480,8 @@ def create_server(
         Args:
             folder: Project directory inside allowed_roots.
             focus: What to critique (e.g., security, edge cases, race conditions, architecture).
-            target: Optional file path, branch/diff description, or inline plan snippet.
+            target: Optional file path, diff, branch, or inline plan snippet. 'agy' can't run git: give it
+                the diff itself, or choose another agent for a branch.
             model: Optional model override (a model of the chosen agent).
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
@@ -478,7 +493,7 @@ def create_server(
             "Perform an adversarial, independent technical review (read-only). "
             "Prioritize real bugs, security risks, edge cases, race conditions, and architectural flaws. "
             "Group findings by severity (Critical / High / Medium / Low) with concrete fixes.\n\n"
-            f"{target_block}Review focus:\n{focus}"
+            f"{AGY_NO_GIT if agent == 'agy' else ''}{target_block}Review focus:\n{focus}"
         )
         return await _ask(
             ctx,
@@ -506,11 +521,12 @@ def create_server(
         agent: str = default_agent,
         ctx: Context | None = None,
     ) -> str:
-        """Delegate broad repository search, call-graph tracing, or git history archaeology to Antigravity (read-only).
+        """Delegate broad repository search, call-graph tracing, or git history archaeology to another agent (read-only).
 
         Args:
             folder: Project directory inside allowed_roots.
-            query: What to trace or investigate across the repository or git history.
+            query: What to trace or investigate across the repository or git history. 'agy' can't run git:
+                choose another agent for the history.
             model: Optional model override (a model of the chosen agent).
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
@@ -518,10 +534,11 @@ def create_server(
             agent: Who does it: an installed agent (default: 'agy' when available, otherwise the first available).
         """
         prompt = (
-            "Perform a thorough read-only search and investigation across this repository "
-            "(including git history/diff/blame if relevant). Return a concise, evidence-backed summary "
-            "with exact file paths, symbols, and commits.\n\n"
-            f"Investigation query:\n{query}"
+            "Perform a thorough read-only search and investigation across this repository"
+            f"{'' if agent == 'agy' else ' (including git history/diff/blame if relevant)'}. "
+            "Return a concise, evidence-backed summary with exact file paths and symbols"
+            f"{'' if agent == 'agy' else ', and commits'}.\n\n"
+            f"{AGY_NO_GIT if agent == 'agy' else ''}Investigation query:\n{query}"
         )
         return await _ask(
             ctx,

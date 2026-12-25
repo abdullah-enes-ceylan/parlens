@@ -390,7 +390,8 @@ class ClaudeStream:
             self.current = "thinking"
         elif kind == "assistant":
             msg = ev.get("message") or {}
-            if msg.get("model"):
+            helper = bool(ev.get("parent_tool_use_id"))  # a subagent of Claude's, maybe on another model
+            if msg.get("model") and not helper:
                 self.model = str(msg["model"])  # the model that actually wrote this
             for block in msg.get("content") or []:
                 if not isinstance(block, dict):
@@ -401,7 +402,7 @@ class ClaudeStream:
                 elif btype == "tool_use":
                     self.steps += 1
                     self.current = describe_claude_tool(str(block.get("name") or "tool"), block.get("input"))
-                elif btype == "text" and block.get("text"):
+                elif btype == "text" and block.get("text") and not helper:
                     self.texts.append(str(block["text"]))
                     self.current = "writing the reply"
         elif kind == "user":

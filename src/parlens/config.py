@@ -285,10 +285,12 @@ class BridgeConfig:
     # first folder is saved and a config file appears.
     _start_roots: list[Path] = field(default_factory=list, repr=False, compare=False)
     _roots_stamp: tuple[str, int, int] | None = field(default=None, repr=False, compare=False)
+    _roots_missing: bool = field(default=False, repr=False, compare=False)  # one of them didn't exist then
 
     def refresh_allowed_roots(self) -> list[Path]:
         """allowed_roots, re-read when the config file changed, so `parlens allow` (or an edit)
-        applies to running bridges. A file broken meanwhile keeps the last good list."""
+        applies to running bridges, and while a folder in it is missing (a drive that is not
+        connected). A file broken meanwhile keeps the last good list."""
         if not self.follow_config_roots:
             return self.allowed_roots
         try:
@@ -297,8 +299,11 @@ class BridgeConfig:
                 return self.allowed_roots
             st = path.stat()
             stamp = (str(path), st.st_mtime_ns, st.st_size)
-            if stamp != self._roots_stamp:
-                roots = _resolve_roots(read_config_file(path))
+            if stamp != self._roots_stamp or self._roots_missing:
+                raw = read_config_file(path)
+                roots = _resolve_roots(raw)
+                wanted = [str(r) for r in raw.get("allowed_roots") or [] if str(r).strip()]
+                self._roots_missing = not all(Path(r).expanduser().is_dir() for r in wanted)
                 self.allowed_roots = roots + [r for r in self._start_roots if r not in roots]
                 self.config_file, self._roots_stamp = path, stamp
         except (ConfigError, OSError) as e:

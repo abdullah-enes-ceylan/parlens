@@ -576,6 +576,46 @@ class TestDefaultAgent(unittest.TestCase):
                     self.assertEqual(schema.get("enum") or [schema["const"]], allowed, name)
                     self.assertNotIn("agent", found[name].input_schema.get("required") or [], name)
 
+    def test_agys_own_tools_are_only_there_with_agy(self) -> None:
+        import asyncio
+
+        own = {"ask_agy", "ask_agy_start", "agy_models", "agy_compact"}
+        for opts, there in (
+            ({"claude": True}, False), ({"agy": True, "codex": True, "disabled": ["agy"]}, False),
+            ({"agy": True, "claude": True}, True),
+            ({}, True),  # nothing is installed: their error says what is missing
+        ):
+            with self.subTest(**opts):
+                mcp, _ = self._server(**opts)
+                names = {t.name for t in asyncio.run(mcp.list_tools())}
+                self.assertEqual(own & names, own if there else set())
+                self.assertLessEqual({"ask_agy_result", "ask_agy_cancel", "ask_agy_list", "deep_search"}, names)
+                self.assertEqual("ask_agy (" in mcp.instructions, there)
+                self.assertEqual("ask_agent" in mcp.instructions, bool(opts))
+
+    def test_only_agents_that_can_run_git_are_sent_into_the_history(self) -> None:
+        import asyncio
+
+        from mcp import Client
+
+        mcp, runner = self._server(agy=True, claude=True)
+
+        async def call(tool: str, args: dict) -> None:
+            async with Client(mcp) as client:
+                await client.call_tool(tool, args)
+
+        for agent, git in (("agy", False), ("claude", True)):
+            for tool, extra in (("deep_search", {"query": "q"}), ("adversarial_review", {"focus": "f", "target": "main...HEAD"})):
+                with self.subTest(agent=agent, tool=tool), mock.patch.object(runner, "ask_sync", return_value="ok") as ask:
+                    asyncio.run(call(tool, {"folder": str(self.root), "agent": agent, **extra}))
+                    prompt = ask.call_args.kwargs["prompt"]
+                    self.assertEqual("cannot run commands, not even git" in prompt, not git)
+                    if tool == "deep_search":
+                        self.assertEqual("git history" in prompt, git)
+        for tool in asyncio.run(mcp.list_tools()):
+            if tool.name in ("deep_search", "adversarial_review"):
+                self.assertIn("'agy' can't run git", tool.description)
+
     def test_omitted_agent_reaches_first_available_agent(self) -> None:
         import asyncio
 
@@ -2419,6 +2459,26 @@ class TestConfigAndValidation(unittest.TestCase):
         )
         self.assertEqual(cwd, self.proj)
 
+    def test_the_effort_does_not_bring_back_a_used_up_model(self) -> None:
+        cfg = BridgeConfig(
+            agy_path=str(self.fake_agy), allowed_roots=[self.proj], log_dir=self.root / "logs",
+            default_model="gemini-4-carbon-high", blocked_model_patterns=["neon-low"],
+            fallback_models=["gemini-4-carbon-medium", "gemini-4-neon-xhigh", "gemini-helium-high"],
+        )
+        runner = AgyRunner(cfg)
+        self.addCleanup(runner.cleanup_all)
+        ids = {f"gemini-{m}-{e}" for m in ("4-carbon", "4-neon", "helium") for e in ("low", "medium", "high", "xhigh")}
+        with mock.patch.object(runner, "_available_model_ids", return_value=ids):
+            def models(effort: str | None) -> list[str | None]:
+                return [m for m, _ in runner._agy_candidates(None, effort)]
+
+            self.assertEqual(models("low"), ["gemini-4-carbon-low", "gemini-helium-low"])
+            runner._mark_cooldown("gemini-4-carbon-low")
+            self.assertEqual(models("low"), ["gemini-helium-low"])
+            runner._mark_cooldown("gemini-helium-low")
+            self.assertEqual(models("low"), ["gemini-4-carbon-low"])  # nothing left: a clear error
+            self.assertEqual(models(None), ["gemini-4-carbon-high", *cfg.fallback_models])
+
     def test_quota_fallback_retries_next_model(self) -> None:
         events: list[dict] = []
         runner = AgyRunner(self.cfg, on_event=events.append)
@@ -2485,6 +2545,19 @@ class TestConfigAndValidation(unittest.TestCase):
         self.addCleanup(old.cleanup_all)
         with mock.patch.object(old, "_exec_process", return_value=(2, "", "  --print\n  --mode")):
             self.assertNotIn("--settings", old.agy.command(AgentRequest("x", folder=self.proj)).cmd)
+
+    def test_old_jobs_go_without_a_new_one(self) -> None:
+        # While one is listed, the live file is written again every few seconds.
+        from parlens.runner import JOB_RETENTION_S
+
+        with mock.patch.object(self.runner, "ask_sync", side_effect=lambda **kw: "RESULT"):
+            job = self.runner._jobs[self.runner.start_job("x", str(self.proj))]
+            job.future.result(timeout=5)
+            self.assertTrue(_wait_for(lambda: job.finished_monotonic))
+        self.assertEqual(len(self.runner.list_jobs()), 1)
+        job.finished_monotonic -= JOB_RETENTION_S + 60
+        self.assertEqual(self.runner.list_jobs(), [])
+        self.assertFalse(self.runner._publish())
 
     def test_a_long_jobs_result_waits_for_the_caller(self) -> None:
         from parlens.runner import JOB_RETENTION_S
@@ -2852,6 +2925,17 @@ class TestConfigSafety(unittest.TestCase):
         self.assertIn("parlens allow", str(ctx.exception))
         self.assertEqual(self._cli("allow", str(self.other))[0], 0)
         self.assertEqual(runner.check_folder(str(self.other)), self.other)
+
+    def test_an_allowed_folder_may_appear_later(self) -> None:
+        # Made after the start, or on a drive that was not connected.
+        later = self.root / "later"
+        self._write(self.home_cfg, {"allowed_roots": [str(self.proj), str(later)]})
+        runner = self._runner()
+        self.assertEqual(runner.config.refresh_allowed_roots(), [self.proj])
+        later.mkdir()
+        self.assertEqual(runner.check_folder(str(later)), later)
+        with mock.patch("parlens.config.read_config_file", side_effect=AssertionError("read again")):
+            runner.check_folder(str(later))  # all there: the file is only read when it changes
 
     def test_a_config_broken_while_running_keeps_the_last_good_folders(self) -> None:
         self._write(self.home_cfg, {"allowed_roots": [str(self.proj)]})
@@ -4071,6 +4155,20 @@ class TestViewerSearch(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.store = ViewerStore(self.root / "logs")
 
+    def test_room_sessions_are_not_offered_to_resume(self) -> None:
+        # Another client that goes on in one would mix into the room.
+        base = {"folder": "/p", "agent": "claude"}
+        self.store.append_event({**base, "event": "request", "tool": "ask_agent", "turn_id": "a", "conversation_id": "own", "text": "x"})
+        self.store.append_event({**base, "event": "request", "tool": "room_claude", "turn_id": "b", "conversation_id": "rooms", "text": "x"})
+        self.assertEqual([c["conversation_id"] for c in self.store.list_conversations()], ["own"])
+
+    def test_a_log_that_is_gone_is_no_error(self) -> None:
+        self.store.append_event({"event": "request", "turn_id": "a", "conversation_id": "c", "text": "x"})
+        self.assertEqual(len(self.store.conversation_events("c")), 1)
+        with mock.patch.object(self.store, "_refresh_index_locked"):  # it goes right after the index was read
+            self.store.chat_jsonl.unlink()
+            self.assertEqual(self.store.conversation_events("c"), [])
+
     def test_search_finds_messages_and_handles_json_escapes(self) -> None:
         conv_a = "aaaaaaaa-0000-0000-0000-000000000001"
         conv_b = "bbbbbbbb-0000-0000-0000-000000000002"
@@ -4343,8 +4441,8 @@ console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, 
         self.assertIsNotNone(room_rule)
         self.assertIn("flex: 1", room_rule[1])
         self.assertIn("min-height: 0", room_rule[1])
-        self.assertIn(".content.room-mode", css)
-        self.assertIn('els.contentScroll.classList.toggle("room-mode", tab === "room")', HTML_PAGE)
+        self.assertIn(".content.fill", css)
+        self.assertIn('els.contentScroll.classList.toggle("fill", tab !== "stream")', HTML_PAGE)
 
         narrow = css[css.index("@media (max-width: 900px)"):css.index("@media (max-width: 600px)")]
         card_rule = re.search(r"([^{};]*\.card[^{};]*)\{\s*max-width:\s*100%", narrow)
@@ -5086,6 +5184,68 @@ class TestRoomAgentSettings(RoomSettingsCase):
             self.rm._run_turn(rid, "claude")
         self.assertEqual(ex.call_count, 1)
         self.assertEqual(self.rm.get_room(rid)["claude_session_id"], "1b23deb8-cf70-48fb-bf55-05698d5bdc8a")
+
+    def test_a_failed_turn_keeps_what_was_written(self) -> None:
+        said = {"type": "assistant", "message": {"model": "claude-sonnet-5-6", "content": [{"type": "text", "text": "First half"}]}}
+        limit = {"type": "assistant", "message": {"model": "claude-sonnet-5-6", "content": [{"type": "text", "text": "Usage limit"}]}}
+        cases = {  # events, exit code -> what the room keeps of the reply
+            "crash": ([said], 1, "First half"),
+            "error at the end": ([said, claude_events("Too many turns", subtype="error_max_turns", is_error=True)[-1]], 1, "First half"),
+            "only the error": ([limit, claude_events("Usage limit", is_error=True)[-1]], 1, None),
+        }
+        for what, (events, rc, kept) in cases.items():
+            with self.subTest(what):
+                rid = self.rm.create_room("r", str(self.root))["room_id"]
+                with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(events, rc=rc)):
+                    self.rm.post_user_message(rid, "x", target="claude")
+                    self.assertTrue(_wait_for(lambda: not self.rm.get_room(rid)["busy"]["claude"]))
+                msgs = self.rm.get_messages(rid)
+                self.assertEqual([m["text"] for m in msgs if m["sender"] == "claude"], [kept] if kept else [])
+                self.assertEqual(msgs[-1]["status"], "ERROR")
+                self.assertNotIn('"type"', msgs[-1]["text"])  # no raw events for people and other agents to read
+
+    def test_what_a_subagent_says_is_not_claudes_reply(self) -> None:
+        from parlens.backends import AgentRequest, ClaudeStream
+
+        def says(model: str, text: str, parent: str | None) -> str:
+            return json.dumps({"type": "assistant", "parent_tool_use_id": parent,
+                               "message": {"model": model, "content": [{"type": "text", "text": text}]}})
+
+        st = ClaudeStream()
+        st.feed(says("claude-opus-5-6", "I ask a helper.", None))
+        st.feed(says("claude-haiku-5-5", "helper text", "toolu_1"))
+        self.assertEqual(st.partial_text, "I ask a helper.")
+        st.feed(json.dumps(claude_events("done")[-1]))
+        end = ClaudeBackend("claude").outcome(st, 0, "", AgentRequest("x", model="opus"))
+        self.assertEqual((end.model, end.note), ("claude-opus-5-6", ""))
+
+    def test_a_long_absence_does_not_make_the_prompt_too_long(self) -> None:
+        from parlens.room import CONTEXT_BYTES
+
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        with self.rm._room_file(rid).open("w", encoding="utf-8") as f:
+            for i in range(3000):
+                f.write(json.dumps({"sender": "user", "text": f"m{i} " + "\u015f" * 60, "targets": ["claude"], "id": str(i)}) + "\n")
+        prompt, last = self.rm._build_room_context(rid, "Antigravity", "antigravity", since_seq=2)
+        self.assertLess(len(prompt.encode("utf-8")), CONTEXT_BYTES + 2_000)
+        self.assertEqual(last, 3000)
+        self.assertIn("m2999 ", prompt)
+        self.assertNotIn("m3 ", prompt)
+        self.assertEqual(prompt.count("[truncated]"), 0)
+        self.assertRegex(prompt, r"\(\d+ older messages are left out")
+        order = [int(n) for n in re.findall(r"]: m(\d+) ", prompt)]
+        self.assertEqual(order, list(range(order[0], 3000)))
+
+    def test_a_message_the_turn_already_reads_no_longer_waits(self) -> None:
+        rid = self.rm.create_room("r", str(self.root))["room_id"]
+        with mock.patch.object(self.rm, "_submit_turn"):
+            self.rm.post_user_message(rid, "one", target="agy")
+            self.rm.post_user_message(rid, "two", target="agy")  # before the turn has begun
+            self.assertEqual(len(self.rm.get_room(rid)["queued"]["agy"]), 1)
+            self.assertEqual(self.rm._begin_turn(rid, "agy")[1], 2)
+            self.assertEqual(self.rm.get_room(rid)["queued"]["agy"], [])
+            three = self.rm.post_user_message(rid, "three", target="agy")
+            self.assertEqual(self.rm.get_room(rid)["queued"]["agy"], [three["id"]])
 
     def test_agy_keeps_its_partial_reply_like_claude(self) -> None:
         rid = self.rm.create_room("r", str(self.root))["room_id"]

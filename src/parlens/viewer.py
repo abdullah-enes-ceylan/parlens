@@ -565,18 +565,20 @@ class ViewerStore:
         events: list[dict[str, Any]] = []
         if not spans:
             return events
-        with self.chat_jsonl.open("rb") as f:
-            for seq, start, length in spans:
-                f.seek(start)
-                raw = f.read(length).decode("utf-8", errors="replace").strip()
-                try:
-                    obj = json.loads(raw)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(obj, dict):
-                    obj["_seq"] = seq
-                    obj["_conv"] = final_key
-                    events.append(obj)
+        try:
+            with self.chat_jsonl.open("rb") as f:
+                lines = [(seq, f.seek(start), f.read(length)) for seq, start, length in spans]
+        except OSError:  # deleted since the index was read
+            return events
+        for seq, _, data in lines:
+            try:
+                obj = json.loads(data.decode("utf-8", errors="replace"))
+            except json.JSONDecodeError:
+                continue
+            if isinstance(obj, dict):
+                obj["_seq"] = seq
+                obj["_conv"] = final_key
+                events.append(obj)
         return events
 
     def append_event(self, event: dict[str, Any]) -> dict[str, Any]:
@@ -717,7 +719,8 @@ class ViewerStore:
         ff = (folder_filter or "").lower()
         with self._index_lock:
             self._refresh_index_locked()
-            groups = [g for g in self._index.groups.values() if g["conversation_id"]]
+            # Not those of a room: whoever goes on in one would mix into the room.
+            groups = [g for g in self._index.groups.values() if g["conversation_id"] and not g["room"]]
         if ff:
             groups = [g for g in groups if ff in g["folder"].lower()]
         groups.sort(key=lambda g: g["last_seq"], reverse=True)
@@ -1079,9 +1082,9 @@ HTML_PAGE = r"""<!DOCTYPE html>
 
   /* Content scroll */
   .content { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 24px 48px; }
-  .content.room-mode { display: flex; flex-direction: column; padding: 16px 24px; }
+  .content.fill { display: flex; flex-direction: column; padding: 16px 24px; }
   .container { width: 100%; display: flex; flex-direction: column; gap: 16px; }
-  .content.room-mode .container { flex: 1; min-height: 0; }
+  .content.fill .container { flex: 1; min-height: 0; }
 
   /* KPI Grid (shadcn Bento Cards) */
   .kpi-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 14px; }
@@ -1342,11 +1345,11 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .code-wrap pre code { background: none; border: none; padding: 0; color: var(--text-secondary); }
 
   /* npm Logs view */
-  .logs-panel { display: none; flex-direction: column; gap: 12px; }
+  .logs-panel { display: none; flex-direction: column; gap: 12px; flex: 1; min-height: 0; }
   .logs-panel.active { display: flex; }
-  .log-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .log-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; flex-shrink: 0; }
   .log-pre {
-    margin: 0; padding: 16px 18px; min-height: 460px; max-height: calc(100vh - 180px);
+    margin: 0; padding: 16px 18px; flex: 1; min-height: 160px;
     background: var(--code-bg); border: 1px solid var(--border); border-radius: var(--radius-xl);
     overflow: auto; font-family: var(--font-mono);
     font-size: 12.5px; line-height: 1.55; tab-size: 2; white-space: pre-wrap; color: var(--text-secondary);
@@ -1384,7 +1387,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .topbar .spacer { display: none; }
     .crumb { flex: 1 1 0; }
     .content { padding: 14px 12px 32px; }
-    .content.room-mode { padding: 10px 12px 12px; }
+    .content.fill { padding: 10px 12px 12px; }
     .kpi-grid { gap: 8px; }
     .kpi { padding: 12px; }
     .room-bar #roomSelect, .log-bar .select { min-width: 0 !important; max-width: none; flex: 1 1 100%; }
@@ -2419,7 +2422,7 @@ function getFilteredEvents() {
     if (state.kindFilter === "ERRORS" && !(isErrorEvent(ev) || ev.event === "cancelled")) return false;
     if (state.kindFilter === "FALLBACKS" && ev.event !== "fallback") return false;
     if (q) {
-      const hay = `${ev.text || ""} ${ev.folder || ""} ${ev.model || ""} ${ev.tool || ""} ${ev.conversation_id || ""}`.toLowerCase();
+      const hay = `${ev.text || ""} ${ev.no_reply ? noReplyText(ev.no_reply) : ""} ${ev.folder || ""} ${ev.model || ""} ${ev.tool || ""} ${ev.conversation_id || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
@@ -2905,7 +2908,7 @@ function switchTab(tab) {
   els.tabLogs.classList.toggle("active", tab === "logs");
   els.streamSection.style.display = tab === "stream" ? "block" : "none";
   els.roomSection.classList.toggle("active", tab === "room");
-  els.contentScroll.classList.toggle("room-mode", tab === "room");
+  els.contentScroll.classList.toggle("fill", tab !== "stream");
   els.logsSection.classList.toggle("active", tab === "logs");
   els.filterWrap.style.display = tab === "stream" ? "" : "none";
   setFilterOpen(false);
