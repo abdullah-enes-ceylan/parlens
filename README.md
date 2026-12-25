@@ -193,7 +193,7 @@ Then ask for something in the app you added Parlens to, for example:
 
 > Use Parlens to ask Codex what this project does. Read-only.
 
-The request, the steps and the answer appear in the viewer. For a room, open **Group Room** there and choose **New Room**.
+The request, the steps and the answer appear in the viewer. For a room, open **Rooms** there and choose **New room**.
 
 *(Existing setups pointing directly to `python server.py` continue to work via the root compatibility shim.)*
 
@@ -240,19 +240,21 @@ In all cases, the service writes its log to `service.log` in `log_dir`.
 How the service fits with your MCP client:
 
 - **MCP tools don't need the service.** Claude Desktop / Claude Code start the MCP server (`parlens serve`) as before; `ask_agy`, `analyze_files` and the rest work either way.
-- **While the service is down**, an MCP server keeps a fallback viewer on the same port: the live stream of agy calls, no rooms (the Room tab says the service isn't running). When the service starts, the fallback viewer hands it the port.
+- **While the service is down**, an MCP server keeps a fallback viewer on the same port: the live stream of agy calls, no rooms (**Rooms** says the service isn't running). When the service starts, the fallback viewer hands it the port.
 - **Rooms run only in the service.** The `room_list` / `room_read` / `room_post` tools reach it over local HTTP and return a clear error while it is down.
 - **Token:** write requests (posting, settings, stop, shutdown) need the token in `log_dir/service.token`, created on first start. The viewer page carries it for its own requests; reading stays open. Use the same config (`PARLENS_CONFIG`) for the service and for your MCP client so they share `log_dir` and the token.
 
 Features included in the viewer:
 - Instant incremental SSE stream (no full-file re-reads)
+- Three **themes**, each with its own layout: Plain (dark, dense rows), Soft (light, wide cards) and Chat (dark green, bubbles)
 - **EN / TR** language switch
-- Live stats ribbon: messages, total tokens, cache hit %, average latency, errors, active jobs
-- Conversation sidebar with folder & event filters, keyboard shortcuts (`/` to search, `Esc` to clear)
+- Live numbers for the open conversation: messages, tokens, average time and errors; cache hits and running tasks when you point at them
+- List of conversations, filters by folder and event, keyboard shortcuts (`/` to search, `Esc` to clear)
+- In a room: its agents with their settings, a **Stop** button for each one that works, and the files they changed
 - One-click **Cancel** button on every running call
-- Collapsible long messages, copy buttons, click-to-copy `conversation_id`
+- Long messages are folded; **Copy** and **Details** (model, tool, effort, `conversation_id`) appear when you point at a message
 - Search and export for the open tab: a conversation or room as `.md`, an npm log as it is (only what the search and filter show)
-- Dedicated **npm Logs** tab to inspect `dev` / `preview` / `build` outputs
+- **npm logs** page to inspect `dev` / `preview` / `build` outputs
 
 ---
 
@@ -374,7 +376,7 @@ Changed files: after such a run, the answer lists the files that were added, cha
 
 Agents can't call each other in circles: a Parlens MCP server that was started by an agent Parlens itself runs (agy, Claude or Codex) refuses to delegate, opens no viewer and offers no room tools. Only the agent you talk to hands out work.
 
-Room settings: each agent in a room has its own model, reasoning effort and mode (`plan`, `accept-edits`, `auto`), set from the settings bar above the room's message box. A change applies from that agent's next turn (a running turn keeps its settings) and posts a short note to the room, so the other agents see it too. A new room starts with `room_agy_model`, `room_claude_model`, `room_codex_model`, `room_effort` and `default_mode`. These are not model ids on purpose, because model lists change often: `room_agy_model` is matched against `agy models` (`"helium"` picks a `gemini-helium-*` model; if no model matches, the first available one is used and the room says so), and `room_claude_model` / `room_claude_models` are Claude CLI aliases (`sonnet`, `opus`, ...) that always point to the latest model of that family; full model ids also work (e.g. `claude-haiku-5-5`: the CLI does not resolve the `haiku` alias and silently runs its default model instead). If the CLI runs another model than the one picked, the room posts a warning. Claude's settings apply only when rooms run the `claude` CLI; through Claude Desktop (MCP) Desktop decides.
+Room settings: each agent in a room has its own model, reasoning effort and mode (`plan`, `accept-edits`, `auto`), which you change by clicking the agent, beside the room's messages or above them. A change applies from that agent's next turn (a running turn keeps its settings) and posts a short note to the room, so the other agents see it too. A new room starts with `room_agy_model`, `room_claude_model`, `room_codex_model`, `room_effort` and `default_mode`. These are not model ids on purpose, because model lists change often: `room_agy_model` is matched against `agy models` (`"helium"` picks a `gemini-helium-*` model; if no model matches, the first available one is used and the room says so), and `room_claude_model` / `room_claude_models` are Claude CLI aliases (`sonnet`, `opus`, ...) that always point to the latest model of that family; full model ids also work (e.g. `claude-haiku-5-5`: the CLI does not resolve the `haiku` alias and silently runs its default model instead). If the CLI runs another model than the one picked, the room posts a warning. Claude's settings apply only when rooms run the `claude` CLI; through Claude Desktop (MCP) Desktop decides.
 
 Names typed with @ in a message (`@codex`, `@all`) decide who gets it; without one, the selected button does. `@claude's` or a mail address is not a mention, and a message sent as a note goes to nobody.
 
