@@ -6083,6 +6083,10 @@ class TestRoomAgentSettings(RoomSettingsCase):
         self.assertIn("list[user] and\n[x](y) stay", self.rm._build_room_context(rid, "Antigravity", "antigravity")[0])
 
     def test_settings_http_api(self) -> None:
+        # Not the real Codex of this computer: on a busy one it takes longer than the request may.
+        codex = mock.patch.object(self.runner, "list_codex_models", return_value=["gpt-6-luna"])
+        codex.start()
+        self.addCleanup(codex.stop)
         store = ViewerStore(self.cfg.log_dir)
         srv = start_viewer_in_background(store, host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rm)
         assert srv is not None
