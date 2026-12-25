@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Viewer: in the theme Plain, the buttons below the menu (Themes, Auto-scroll and the language) have a border.
+
 ## 3.0.1
 
 ### Changed

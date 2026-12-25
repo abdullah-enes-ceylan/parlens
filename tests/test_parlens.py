@@ -5086,6 +5086,12 @@ console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, 
         self.assertIn('id="menuLbl"', button)
         self.assertIn('t(open ? "menuHide" : "menuShow")', HTML_PAGE)
 
+    def test_the_buttons_below_the_menu_have_a_border(self) -> None:
+        from parlens.viewer import HTML_PAGE
+
+        for rule in re.findall(r"\.sidebar-foot \.btn(?:[:#.][\w-]+)* \{([^}]*)\}", HTML_PAGE):
+            self.assertNotIn("transparent", rule)
+
     def test_the_asking_side_is_on_the_right_in_every_theme(self) -> None:
         from parlens.viewer import HTML_PAGE
 
