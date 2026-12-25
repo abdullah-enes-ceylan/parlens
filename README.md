@@ -11,6 +11,7 @@ Parlens connects the AI agents on your computer. Claude, Codex and Google Antigr
 ## What you can do with it
 
 - **Let your agents hand work to each other.** Ask Claude to get a second opinion from Codex, or let Antigravity read a huge log so that Claude doesn't have to. There are ready-made tools for file analysis, critical reviews and searching a whole project.
+- **Ask several at once.** "Ask the others whether this design holds up": each agent looks at the project on its own, and the answers come back under each other.
 - **Talk with all of them in one room.** Write `@codex` or `@all`, and they read each other's answers. Each agent has its own model and its own permissions.
 - **See what they do.** Every request, answer and running step appears in the viewer, with time and token counts. You can stop a task with one click.
 - **Give them long tasks.** Tasks can run in the background, so an app that stops waiting after a minute doesn't lose the work.
@@ -265,6 +266,7 @@ Features included in the viewer:
 | `ask_agy_start` | Start a background task immediately and return `job_id`. |
 | `ask_agent` | Give a task to a chosen agent, `agy`, `claude` or `codex`, and wait for the answer (`plan` by default). Only there when the `claude` or `codex` CLI is installed. |
 | `ask_agent_start` | The same in the background; returns a `job_id` at once. |
+| `ask_agents` | Put one question to several agents at once and get all their answers (read-only). Asks every installed agent except the calling one, or those named in `agents`. Only there with two or more agents. |
 | `ask_agy_result` | Poll a background job of any agent (waits up to 45s per call). |
 | `ask_agy_cancel` | Cancel a running background job and terminate its process tree. |
 | `ask_agy_list` | List active and recent background jobs. |

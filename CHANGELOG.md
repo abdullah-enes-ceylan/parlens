@@ -5,6 +5,7 @@
 ### New
 
 - `parlens connect` adds Parlens to Claude Code, Claude Desktop, Codex, Cursor or Antigravity CLI, so you no longer edit their files yourself. `parlens connect <app> --remove` takes it out again. `parlens init` offers it for the apps it finds.
+- `ask_agents` puts one question to several agents at the same time and returns all their answers. They can't change files, and if one of them fails, the others' answers still come.
 
 ## 2.9.0
 

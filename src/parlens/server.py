@@ -158,6 +158,7 @@ def create_server(
     ways = ["ask_agy (or ask_agy_start + ask_agy_result for long tasks)"] if has_agy else []
     if any(a != "agy" for a in agents):
         ways.append("ask_agent (or ask_agent_start + ask_agy_result)")
+    several = " ask_agents puts one question to several of them at once, to compare their answers." if len(agents) > 1 else ""
 
     mcp = ParlensServer(
         "parlens",
@@ -166,7 +167,7 @@ def create_server(
             f"Hands work to other AI agents on this computer: {', '.join(AGENT_NAMES[a] for a in agents or ['agy'])}. "
             f"Use {' or '.join(ways)} to delegate work, "
             "analyze_files / deep_search to offload heavy context, and adversarial_review for "
-            "independent second opinions. Every task needs a folder inside allowed_roots; how far an agent can reach "
+            f"independent second opinions.{several} Every task needs a folder inside allowed_roots; how far an agent can reach "
             "from there depends on the agent and its mode, and in `auto` mode agy and Claude are not limited to it."
         ),
     )
@@ -351,6 +352,63 @@ def create_server(
                 tool_name="ask_agent_start", effort=effort, agent=agent,
             )
             return f"job_id={job_id} | status=RUNNING | poll with ask_agy_result or cancel with ask_agy_cancel"
+
+    if len(agents) > 1:
+
+        async def ask_agents(
+            prompt: str,
+            folder: str,
+            access: FolderAccess,
+            agents: list[str] | None = None,
+            timeout_s: int | None = None,
+            caller_model: str | None = None,
+            effort: str | None = None,
+            ctx: Context | None = None,
+        ) -> str:
+            """Put the same question to several AI agents on this computer at once and get all their answers.
+
+            For second opinions and comparisons. They work at the same time, don't see each other's answers and
+            can't change files. If one of them fails, the others' answers still come. It takes as long as the
+            slowest one: if your client stops waiting after a minute, use ask_agent_start for each agent instead.
+
+            Args:
+                prompt: The question. The agents see the folder but not your conversation, so say all they need.
+                folder: Project directory inside allowed_roots.
+                agents: Which ones. Omit it to ask all that are installed, except yourself.
+                timeout_s: Optional hard time limit in seconds. Omit it: a stuck agent is stopped anyway.
+                caller_model: Optional exact id of the model you are, shown in the live viewer.
+                effort: Optional reasoning effort: low|medium|high|xhigh|max.
+            """
+            chosen = list(dict.fromkeys(agents or _others(ctx)))
+            answers: dict[str, str] = {}
+            failed: dict[str, str] = {}
+
+            async def one(agent: str) -> None:
+                try:
+                    answers[agent] = await _ask(
+                        ctx, prompt=prompt, folder=folder, mode="plan", timeout_s=timeout_s,
+                        caller_model=caller_model, tool_name="ask_agents", effort=effort, agent=agent,
+                    )
+                except ToolError as e:
+                    failed[agent] = str(e)
+
+            async with anyio.create_task_group() as group:
+                for agent in chosen:
+                    group.start_soon(one, agent)
+            if not answers:
+                reasons = list(dict.fromkeys(failed.values()))  # e.g. a folder that isn't allowed: once is enough
+                raise ToolError(reasons[0] if len(reasons) == 1 else "\n\n".join(f"{AGENT_NAMES[a]}: {failed[a]}" for a in chosen))
+            parts = [f"{len(answers)} of {len(chosen)} agents answered."]
+            for agent in chosen:
+                parts.append(f"## {AGENT_NAMES[agent]}\n" + (answers[agent] if agent in answers else f"No answer: {failed[agent]}"))
+            return "\n\n".join(parts)
+
+        def _others(ctx: Context | None) -> list[str]:
+            kind = (caller_from_context(ctx) or {}).get("kind")
+            return [a for a in runner.available_agents() if a != ("agy" if kind == "antigravity" else kind)]
+
+        ask_agents.__annotations__["agents"] = Annotated[list[Literal[tuple(agents)]], Field(min_length=1)] | None
+        mcp.tool()(ask_agents)
 
     @mcp.tool()
     async def ask_agy_result(job_id: str, wait_s: int = 40) -> str:

@@ -2011,6 +2011,124 @@ class TestAskAgent(unittest.TestCase):
             self.assertRegex(table, rf'{agent}: \{{ name: "{name}"')
 
 
+class TestAskAgents(unittest.TestCase):
+    """One question to several agents at once."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def _server(self, **kw):
+        from parlens.server import create_server
+
+        cfg = BridgeConfig(**{
+            "agy_path": sys.executable, "claude_path": sys.executable, "codex_path": sys.executable,
+            "allowed_roots": [self.root], "log_dir": self.root / "logs", **kw,
+        })
+        mcp, runner = create_server(cfg)[:2]
+        self.addCleanup(runner.cleanup_all)
+        return mcp, runner
+
+    def _call(self, mcp, client: str = "cursor-vscode", **args):
+        import asyncio
+
+        from mcp import Client
+        from mcp_types import Implementation
+
+        async def go():
+            async with Client(mcp, client_info=Implementation(name=client, version="1")) as c:
+                return await c.call_tool("ask_agents", {"prompt": "q", "folder": str(self.root), **args})
+
+        result = asyncio.run(go())
+        return result.is_error, result.content[0].text
+
+    def test_they_answer_at_the_same_time_and_in_order(self) -> None:
+        mcp, runner = self._server()
+        together = threading.Barrier(3, timeout=10)  # breaks if one waits for another
+        asked: list[dict] = []
+
+        def ask(**kw):
+            asked.append(kw)
+            together.wait()
+            time.sleep({"agy": 0.2, "claude": 0.1, "codex": 0}[kw["agent"]])
+            return f"from {kw['agent']}"
+
+        with mock.patch.object(runner, "ask_sync", side_effect=ask):
+            error, out = self._call(mcp, effort="low")
+        self.assertFalse(error, out)
+        self.assertTrue(out.startswith("3 of 3 agents answered."))
+        self.assertRegex(out, r"(?s)## Antigravity\nfrom agy.*## Claude\nfrom claude.*## Codex\nfrom codex")
+        self.assertEqual({(a["mode"], a["effort"], a["tool_name"]) for a in asked}, {("plan", "low", "ask_agents")})
+
+    def test_who_is_asked(self) -> None:
+        mcp, runner = self._server()
+        for client, agents, expected in (
+            ("claude-code", None, {"agy", "codex"}), ("codex-mcp-client", None, {"agy", "claude"}),
+            ("antigravity-cli", None, {"claude", "codex"}), ("claude-code", ["claude", "codex", "codex"], {"claude", "codex"}),
+        ):
+            with self.subTest(client=client, agents=agents), mock.patch.object(runner, "ask_sync", return_value="x") as ask:
+                self._call(mcp, client, **({"agents": agents} if agents else {}))
+                self.assertEqual(sorted(c.kwargs["agent"] for c in ask.call_args_list), sorted(expected))
+        with mock.patch.object(runner, "ask_sync") as ask:
+            for agents in ([], ["gpt"]):
+                self.assertTrue(self._call(mcp, agents=agents)[0])
+        ask.assert_not_called()
+
+    def test_one_that_fails_does_not_take_the_others_with_it(self) -> None:
+        mcp, runner = self._server()
+
+        def ask(**kw):
+            if kw["agent"] == "agy":
+                raise BridgeError("Individual quota reached")
+            return f"from {kw['agent']}"
+
+        with mock.patch.object(runner, "ask_sync", side_effect=ask):
+            error, out = self._call(mcp)
+        self.assertFalse(error)
+        self.assertIn("2 of 3 agents answered.", out)
+        self.assertIn("## Antigravity\nNo answer: Individual quota reached", out)
+        self.assertIn("from codex", out)
+        with mock.patch.object(runner, "ask_sync", side_effect=BridgeError("not allowed")):
+            error, out = self._call(mcp)
+        self.assertTrue(error)
+        self.assertEqual(out.count("not allowed"), 1)  # the same reason for all is said once
+
+    def test_a_client_that_stops_waiting_stops_them_all(self) -> None:
+        import asyncio
+
+        import anyio
+        from mcp import Client
+
+        mcp, runner = self._server()
+        stopped: list[object] = []
+        gone = threading.Event()
+        self.addCleanup(gone.set)
+
+        async def go() -> None:
+            async with Client(mcp) as c:
+                with anyio.move_on_after(1):
+                    await c.call_tool("ask_agents", {"prompt": "q", "folder": str(self.root)})
+                for _ in range(50):
+                    if len(stopped) == 3:
+                        return
+                    await anyio.sleep(0.1)
+
+        with mock.patch.object(runner, "ask_sync", side_effect=lambda **kw: gone.wait(20) and "x"), \
+                mock.patch.object(runner, "cancel_call", side_effect=lambda call: stopped.append(call)):
+            asyncio.run(go())
+        self.assertEqual(len(stopped), 3)
+
+    def test_it_is_only_there_with_two_agents(self) -> None:
+        import asyncio
+
+        for off, there in (([], True), (["agy"], True), (["agy", "codex"], False)):
+            mcp, _ = self._server(disabled_agents=off)
+            tools = {t.name: t for t in asyncio.run(mcp.list_tools())}
+            self.assertEqual("ask_agents" in tools, there)
+            self.assertEqual("ask_agents" in mcp.instructions, there)
+
+
 class TestNestedAgents(unittest.TestCase):
     """An agent that Parlens started must not start further agents through Parlens."""
 
