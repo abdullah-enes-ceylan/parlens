@@ -1177,7 +1177,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     border-bottom-right-radius: var(--radius-xl);
   }
   .room-feed .card.msg-agy {
-    border-color: rgba(56, 189, 248, 0.28);
+    border-color: color-mix(in srgb, var(--dot-agy) 28%, transparent);
   }
   .members { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
   .member {
@@ -1514,7 +1514,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
             </div>
             <div class="field folder">
               <label id="roomFolderLbl" for="roomFolderInput">Project folder</label>
-              <input id="roomFolderInput" class="room-input" placeholder="C:\path\to\project">
+              <input id="roomFolderInput" class="room-input">
             </div>
             <div class="field agents">
               <label id="roomAgentsLbl">Agents</label>
@@ -1584,7 +1584,7 @@ const I18N = {
     connecting: "Connecting",
     reconnecting: "Reconnecting",
     serviceOff: "Service off",
-    serviceOffHint: "The Parlens service is not running. This page comes from your MCP client and shows only the live stream, without rooms. Start the service with `parlens service start --open` (or Parlens-Service.bat on Windows).",
+    serviceOffHint: "The Parlens service is not running. This page comes from your MCP client and shows only the live stream, without rooms. Start the service with `parlens service start --open` or the Parlens shortcut.",
     tabStream: "Live Stream",
     tabRoom: "Group Room",
     tabLogs: "npm Logs",
@@ -1592,6 +1592,7 @@ const I18N = {
     roomName: "Room name",
     roomNamePh: "e.g. PR Review",
     roomFolder: "Project folder",
+    roomFolderPh: "Full path of the folder",
     roomModelBlocked: "blocked",
     roomSettingsHint: "Changes apply from the agent's next turn",
     roomQueued: "queued for",
@@ -1639,7 +1640,7 @@ const I18N = {
     cancel: "Cancel",
     roomGuest: "guest",
     roomGuestTip: "Not a member of the room: an app that wrote here through MCP.",
-    roomServiceDown: "The Parlens room service is not running. Start it with `parlens service start --open` (or Parlens-Service.bat on Windows); rooms open here once it runs. (The live stream keeps working.)",
+    roomServiceDown: "The Parlens room service is not running. Start it with `parlens service start --open` or the Parlens shortcut; rooms open here once it runs. (The live stream keeps working.)",
     roomHint: "Left: {a} · Right: You",
     roomInputPh: "Write a message... (Enter sends, Shift+Enter newline)",
     searchPh: "Search messages...",
@@ -1711,6 +1712,7 @@ const I18N = {
     copyFailed: "The browser did not allow copying.",
     copyIdTip: "Copy the conversation id",
     effortTip: "Reasoning effort",
+    settingNames: { model: "model", effort: "effort", mode: "mode" },
     resizerTip: "Width of the menu: drag, or use the arrow keys. Double-click or Home resets it.",
     searchRoomPh: "Search this room...",
     searchLogPh: "Search this log...",
@@ -1750,9 +1752,9 @@ const I18N = {
   tr: {
     live: "Canlı",
     connecting: "Bağlanıyor",
-    reconnecting: "Bağlanıyor",
+    reconnecting: "Yeniden bağlanıyor",
     serviceOff: "Servis kapalı",
-    serviceOffHint: "Parlens servisi çalışmıyor. Bu sayfayı MCP istemcin açık tutuyor; yalnızca canlı akış görünür, odalar yoktur. Servisi `parlens service start --open` (veya Windows'ta Parlens-Service.bat) ile başlat.",
+    serviceOffHint: "Parlens servisi çalışmıyor. Bu sayfayı MCP istemcin açık tutuyor; yalnızca canlı akış görünür, odalar yoktur. Servisi `parlens service start --open` (veya Parlens kısayolu) ile başlat.",
     tabStream: "Canlı Akış",
     tabRoom: "Ortak Sohbet",
     tabLogs: "npm Logları",
@@ -1760,6 +1762,7 @@ const I18N = {
     roomName: "Oda adı",
     roomNamePh: "örn. PR incelemesi",
     roomFolder: "Proje klasörü",
+    roomFolderPh: "Klasörün tam yolu",
     roomModelBlocked: "engelli",
     roomSettingsHint: "Değişiklik ajanın bir sonraki turundan itibaren geçerli",
     roomQueued: "sırada:",
@@ -1807,7 +1810,7 @@ const I18N = {
     cancel: "Vazgeç",
     roomGuest: "konuk",
     roomGuestTip: "Odanın üyesi değil: buraya MCP üzerinden yazan bir uygulama.",
-    roomServiceDown: "Parlens oda servisi çalışmıyor. `parlens service start --open` (veya Windows'ta Parlens-Service.bat) ile başlat; servis açılınca odalar burada açılır. (Canlı akış çalışmaya devam eder.)",
+    roomServiceDown: "Parlens oda servisi çalışmıyor. `parlens service start --open` (veya Parlens kısayolu) ile başlat; servis açılınca odalar burada açılır. (Canlı akış çalışmaya devam eder.)",
     roomHint: "Sol: {a} · Sağ: Sen",
     roomInputPh: "Mesaj yaz... (Enter gönderir, Shift+Enter yeni satır)",
     searchPh: "Mesajlarda ara...",
@@ -1879,6 +1882,7 @@ const I18N = {
     copyFailed: "Tarayıcı kopyalamaya izin vermedi.",
     copyIdTip: "Konuşma kimliğini kopyala",
     effortTip: "Düşünme düzeyi",
+    settingNames: { model: "model", effort: "düzey", mode: "mod" },
     resizerTip: "Menünün genişliği: sürükle ya da ok tuşlarını kullan. Çift tıklama veya Home ilk hâline döndürür.",
     searchRoomPh: "Bu odada ara...",
     searchLogPh: "Bu logda ara...",
@@ -2166,11 +2170,12 @@ function escHtml(s) {
 function renderMarkdown(md) {
   const src = String(md ?? "");
   const codeBlocks = [], inline = [];
-  let text = src.replace(/[\u0000\u0001]/g, "").replace(/```([a-zA-Z0-9_+-]*)\n?([\s\S]*?)```/g, (_, lang, code) => {
-    const idx = codeBlocks.length;
-    codeBlocks.push({ lang: lang || "code", code: code.replace(/\n$/, "") });
-    return `\u0000CODE${idx}\u0000`;
-  });
+  const aside = (info, code) =>
+    `\u0000CODE${codeBlocks.push({ lang: info.trim().split(/\s/)[0] || "code", code: code.replace(/\n$/, "") }) - 1}\u0000`;
+  // A block ends at a line with at least as many backticks as it began with, so one may contain another.
+  let text = src.replace(/[\u0000\u0001]/g, "")
+    .replace(/(^|\n)[ \t]*(`{3,})([^\n`]*)\n((?:[^\n]*\n)*?)[ \t]*\2`*[ \t]*(?=\n|$)/g, (_, before, _f, info, code) => before + aside(info, code))
+    .replace(/```(?:([^\s`]*)\n)?([\s\S]*?)```/g, (_, info, code) => aside(info || "", code));
 
   text = escHtml(text);
   // Set inline code aside too, or * inside it would turn into bold or italics.
@@ -2454,6 +2459,7 @@ function updateLabels() {
   els.roomDeleteBtn.textContent = t("roomDelete");
   els.roomNameLbl.textContent = t("roomName");
   els.roomNameInput.placeholder = t("roomNamePh");
+  els.roomFolderInput.placeholder = t("roomFolderPh");
   els.roomFolderLbl.textContent = t("roomFolder");
   roomSettingsSig = "";
   renderRoomSettings();
@@ -2644,7 +2650,7 @@ function render() {
       const model = ev.model && ev.model !== "default" && ev.model !== "varsayılan" ? ev.model : "";
       const target = ev.agent && ev.agent !== "agy" ? [agent.name, model].filter(Boolean).join(" · ") : model;
       if (target) badges.push(`<span class="badge" title="${escHtml(t("targetTip"))}">${t("target")}: ${escHtml(target)}</span>`);
-      if (ev.effort) badges.push(`<span class="badge" title="${escHtml(t("effortTip"))}">effort: ${escHtml(ev.effort)}</span>`);
+      if (ev.effort) badges.push(`<span class="badge" title="${escHtml(t("effortTip"))}">${escHtml(t("settingNames").effort)}: ${escHtml(ev.effort)}</span>`);
     } else if (ev.model) {
       badges.push(`<span class="badge">${escHtml(ev.model)}</span>`);
     }
@@ -2853,10 +2859,12 @@ async function pollJobs() {
 }
 setInterval(pollJobs, 3000);
 
-function renderNpmLog() {
+function visibleLogText() {
   const q = state.find.logs.trim().toLowerCase();
-  const lines = q ? state.logText.split("\n").filter(l => l.toLowerCase().includes(q)) : null;
-  els.npmLogContent.textContent = !state.npmLogs.length ? t("noLogs") : !lines ? state.logText : lines.length ? lines.join("\n") : t("noMatches");
+  return q ? state.logText.split("\n").filter(l => l.toLowerCase().includes(q)).join("\n") : state.logText;
+}
+function renderNpmLog() {
+  els.npmLogContent.textContent = !state.npmLogs.length ? t("noLogs") : visibleLogText() || (state.logText ? t("noMatches") : "");
 }
 
 async function loadNpmLogs() {
@@ -2878,7 +2886,7 @@ async function loadNpmLogs() {
     ).join("");
     els.npmLogSelect.value = state.selectedLog;
     await fetchSelectedNpmLog();
-  } catch (_) { els.npmLogContent.textContent = t("notLoaded"); }
+  } catch (_) { if (!state.logText) els.npmLogContent.textContent = t("notLoaded"); }
 }
 
 async function fetchSelectedNpmLog() {
@@ -3217,7 +3225,7 @@ async function loadRooms() {
     ).join("");
     els.roomSelect.value = state.selectedRoom;
     await loadRoomMessages();
-  } catch (_) { roomFeedError(t("notReached")); }
+  } catch (_) { if (!state.roomMessages.length) roomFeedError(t("notReached")); }
 }
 
 async function loadRoomMessages() {
@@ -3282,7 +3290,7 @@ function roomNoteText(m) {
   if (m.agent && typeof m.member === "boolean") return ta(m.member ? "roomJoined" : "roomLeft", agentName(m.agent));
   if (m.agent && m.absent) return ta("roomAbsent", agentName(m.agent));
   if (m.agent && m.settings) {
-    return ta("roomSettingsNote", agentName(m.agent)).replace("{s}", () => Object.entries(m.settings).map(([k, v]) => `${k} ${v || t("roomModelDefault")}`).join(", "));
+    return ta("roomSettingsNote", agentName(m.agent)).replace("{s}", () => Object.entries(m.settings).map(([k, v]) => `${t("settingNames")[k] || k} ${(k === "mode" && t("roomModeLabels")[v]) || v || t("roomModelDefault")}`).join(", "));
   }
   if (m.waiting_desktop) return t("roomWaitingDesktop");
   if (m.agent && m.failed) {
@@ -3493,9 +3501,10 @@ function connectSSE() {
     setOnline(true);
     pollLive();
     if (!back) return;
-    // Fetch what could not be loaded meanwhile.
+    // Fetch what came meanwhile. The open conversation too: the list may already have moved
+    // state.lastSeq past events that this stream then leaves out.
     refreshConversations();
-    if (state.loadError && state.selectedConv) selectConversation(state.selectedConv, state.followLatest);
+    if (state.selectedConv) selectConversation(state.selectedConv, state.followLatest);
     if (state.tab === "room") loadRooms();
     if (state.tab === "logs") loadNpmLogs();
   };
@@ -3649,8 +3658,10 @@ els.langBtn.onclick = () => {
   state.lang = state.lang === "tr" ? "en" : "tr";
   localStorage.setItem("agy_viewer_lang", state.lang);
   render();
-  if (state.tab === "room") loadRooms();
-  if (state.tab === "logs") loadNpmLogs();
+  // Drawn from what is here, so that it also works while Parlens doesn't answer.
+  if (state.tab === "room") renderRoomFeed(true);
+  if (state.tab === "logs" && state.logText) renderNpmLog();
+  pollPermissions();
 };
 
 els.themeBtn.onclick = () => {
@@ -3673,11 +3684,8 @@ function exportRoom() {
   });
   return parts.length ? [`# ${roomName()}\n\n${(state.roomMeta && state.roomMeta.folder) || ""}\n`, ...parts].join("\n---\n\n") : "";
 }
-function exportLog() {
-  return state.logText && els.npmLogContent.textContent;
-}
 els.exportBtn.onclick = () => {
-  const text = { stream: exportStream, room: exportRoom, logs: exportLog }[state.tab]();
+  const text = { stream: exportStream, room: exportRoom, logs: visibleLogText }[state.tab]();
   if (!text) { notify(t("nothingToExport")); return; }
   const day = new Date().toLocaleDateString("sv-SE");  // the local day as 2026-12-31
   const name = { stream: `parlens-${day}.md`, room: `parlens-room-${day}.md`, logs: state.selectedLog }[state.tab];
@@ -3690,7 +3698,7 @@ els.exportBtn.onclick = () => {
 
 els.npmLogSelect.onchange = (e) => { state.selectedLog = e.target.value; fetchSelectedNpmLog(); };
 els.refreshLogBtn.onclick = loadNpmLogs;
-els.copyLogBtn.onclick = () => copyToClipboard(els.copyLogBtn, els.npmLogContent.textContent || "");
+els.copyLogBtn.onclick = () => copyToClipboard(els.copyLogBtn, visibleLogText());
 
 document.addEventListener("keydown", (e) => {
   if (els.askDialog.open) return;  // the browser handles its keys

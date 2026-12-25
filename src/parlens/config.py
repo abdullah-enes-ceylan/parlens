@@ -72,6 +72,17 @@ def make_private_dir(path: Path) -> None:
         log.warning("could not restrict %s to this user: %s", path, e)
 
 
+def only_this_computer(host: str) -> bool:
+    """Whether a viewer at this address can't be reached from the network."""
+    return host.strip().strip("[]").lower() in ("localhost", "::1") or host.strip().startswith("127.")
+
+
+OPEN_VIEWER_TEXT = (
+    "The viewer at {host} is open to your network: anyone there can read your conversations and start agents. "
+    "Set viewer_host to 127.0.0.1 unless you want that."
+)
+
+
 def others_can_open(path: Path) -> bool:
     return not IS_WINDOWS and path.is_dir() and bool(path.stat().st_mode & 0o077)
 

@@ -35,7 +35,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
-from .config import IS_WINDOWS, BridgeConfig, load_config
+from .config import IS_WINDOWS, OPEN_VIEWER_TEXT, BridgeConfig, load_config, only_this_computer
 from .filelock import file_lock
 from .live import _read_with_retry, _replace_with_retry
 from .processes import NESTED_ENV
@@ -63,7 +63,7 @@ FAILURE_HELP = {
 }
 SERVICE_DOWN = (
     "The Parlens service is not running, and rooms run only there. "
-    "Start it with `parlens service start --open` (or Parlens-Service.bat on Windows)."
+    "Start it with `parlens service start --open` or the Parlens shortcut."
 )
 
 
@@ -299,6 +299,8 @@ def run_service(
         server = _bind(cfg, eff_host, eff_port, factory)
     except BridgeError as e:
         log.error("%s", e)
+        if not console:  # for the notice on the desktop (--notify)
+            _print_failure(str(e), Path(cfg.log_dir) / SERVICE_LOG)
         room_mgr.cleanup_all()
         runner.cleanup_all()
         return 2
@@ -328,6 +330,8 @@ def run_service(
                 pass
 
     log.info("Parlens service %s running at %s (pid %s, logs in %s)", _version(), url, os.getpid(), cfg.log_dir)
+    if not only_this_computer(eff_host):
+        log.warning(OPEN_VIEWER_TEXT.format(host=eff_host))
     if open_browser:
         open_in_browser(url)
     try:

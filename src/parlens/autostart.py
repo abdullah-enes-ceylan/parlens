@@ -66,7 +66,7 @@ def _turn_on(config: Path | None) -> str | None:
         # macOS runs the service itself. No KeepAlive: it would start it again after a stop.
         path.write_bytes(plistlib.dumps({
             "Label": MAC_LABEL,
-            "ProgramArguments": [sys.executable, "-m", "parlens", "service", "run", "--quiet"],
+            "ProgramArguments": [sys.executable, "-m", "parlens", "service", "run", "--quiet", "--notify"],
             "EnvironmentVariables": {
                 "PATH": os.environ.get("PATH") or os.defpath, **({"PARLENS_CONFIG": str(config)} if config else {}),
             },

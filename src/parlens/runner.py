@@ -277,6 +277,11 @@ def allow_command(folder: Path, config: BridgeConfig) -> str:
     # A terminal doesn't have the PARLENS_CONFIG the MCP client passes, so name the file.
     if env("CONFIG") and config.config_file:
         args += ["--config", str(config.config_file)]
+    return terminal_line(args)
+
+
+def terminal_line(args: list[str]) -> str:
+    """A command to paste into a terminal: PowerShell on Windows, a POSIX shell elsewhere."""
     if not IS_WINDOWS:
         return shlex.join(args)
     # PowerShell: single quotes are literal; "&" runs a quoted program.

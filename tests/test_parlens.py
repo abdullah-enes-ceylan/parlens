@@ -920,7 +920,7 @@ class TestAutostart(unittest.TestCase):
         entry = self.root / "Library" / "LaunchAgents" / "io.parlens.service.plist"
         data = plistlib.loads(entry.read_bytes())
         self.assertEqual(data["Label"], "io.parlens.service")
-        self.assertEqual(data["ProgramArguments"], [sys.executable, "-m", "parlens", "service", "run", "--quiet"])
+        self.assertEqual(data["ProgramArguments"], [sys.executable, "-m", "parlens", "service", "run", "--quiet", "--notify"])
         self.assertEqual(data["EnvironmentVariables"], {"PATH": "/home/u/.nvm/bin:/usr/bin", "PARLENS_CONFIG": str(self.cfg)})
         self.assertIs(data["RunAtLoad"], True)
         self.assertNotIn("KeepAlive", data)  # `parlens service stop` has to be able to stop it
@@ -995,6 +995,27 @@ class TestStartNotice(unittest.TestCase):
         rc, calls = self._main(OSError("disk full"), "--notify")
         self.assertEqual(rc, 1)
         self.assertIn("disk full", calls[0].args[1])
+
+    def test_a_service_run_at_login_says_why_it_could_not_start(self) -> None:
+        # macOS runs the service itself, without `service start` around it.
+        import contextlib
+        import io
+
+        from parlens.cli import main
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name).resolve()
+        (root / "c.json").write_text(json.dumps({"log_dir": str(root / "logs"), "viewer_port": _free_port()}), encoding="utf-8")
+        out = io.StringIO()
+        with mock.patch.dict(os.environ, {"PARLENS_CONFIG": str(root / "c.json")}), \
+                mock.patch("parlens.service._setup_logging"), \
+                mock.patch("parlens.service._bind", side_effect=BridgeError("Port 1 is in use by another program.")), \
+                mock.patch("parlens.notice.show_notice") as notice, contextlib.redirect_stdout(out):
+            self.assertEqual(main(["service", "run", "--quiet", "--notify"]), 2)
+        shown = notice.call_args.args[1]
+        self.assertIn("in use by another program", shown)
+        self.assertIn("viewer_port", shown)  # what to do about it
 
     def test_nothing_is_shown_otherwise(self) -> None:
         self.assertEqual(self._main(0, "--notify"), (0, []))
@@ -2945,13 +2966,57 @@ class TestConfigSafety(unittest.TestCase):
         with self.assertRaises(BridgeError):
             runner.check_folder(str(self.other))
 
+    def test_init_says_how_to_run_parlens_when_the_command_is_not_found(self) -> None:
+        # `py -m pip install` on Windows often leaves its Scripts folder out of the PATH.
+        python = "C:\\my python\\python.exe" if sys.platform == "win32" else "/opt/my python/bin/python"
+        for found, there in (("/usr/bin/parlens", True), (None, False)):
+            with self.subTest(found=found), mock.patch("parlens.cli.shutil.which", side_effect=lambda n, **kw: found if n == "parlens" else None), \
+                    mock.patch("sys.executable", python):
+                rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj))
+                self.assertEqual(rc, 0, out)
+                end = out[out.index("Check the result"):]
+                self.assertEqual("with: parlens doctor" in end, there)
+                self.assertEqual(f"'{python}' -m parlens doctor" in end, not there)
+                self.assertIn("parlens service start --open", end)
+                self.assertEqual("not found in this terminal" in end, not there)
+
+    def test_init_gives_desktop_apps_the_path_they_lack(self) -> None:
+        # They don't read .bashrc or .zshrc, where nvm adds the folder of codex and node.
+        from parlens.cli import path_for_apps
+
+        nvm, local, system = "/home/u/.nvm/versions/node/v24/bin", str(self.home / ".local" / "bin"), "/usr/local/bin"
+        script, program = self.root / "script", self.root / "program"
+        script.write_bytes(b"#!/usr/bin/env node\n")
+        program.write_bytes(b"\x7fELF")
+        for folder, target, platform, needed in (
+            (nvm, script, "linux", True), (nvm, program, "darwin", True), (system, script, "linux", False),
+            (local, program, "linux", False), (local, script, "linux", True), (nvm, script, "win32", False),
+        ):
+            real_open = open
+            def fake_open(name, *a, **kw):
+                return real_open(target if str(name).replace("\\", "/").endswith("/codex") else name, *a, **kw)
+
+            with self.subTest(folder=folder, target=target.name, platform=platform), mock.patch("sys.platform", platform), \
+                    mock.patch("parlens.cli.shutil.which", side_effect=lambda n, **kw: f"{folder}/codex" if n == "codex" else None), \
+                    mock.patch("builtins.open", fake_open), mock.patch.dict(os.environ, {"PATH": f"{folder}:/usr/bin"}):
+                self.assertEqual(path_for_apps(), f"{folder}:/usr/bin" if needed else None)
+
+    def test_doctor_warns_about_a_viewer_open_to_the_network(self) -> None:
+        for host, warned in (("127.0.0.1", False), ("localhost", False), ("::1", False), ("192.168.1.5", True), ("0.0.0.0", True)):
+            self._write(self.home_cfg, {"allowed_roots": [str(self.proj)], "viewer_host": host})
+            with self.subTest(host), mock.patch("parlens.cli._check_agy", return_value=True), mock.patch("parlens.cli._check_claude"), \
+                    mock.patch("parlens.cli._check_codex"), mock.patch("parlens.service.ServiceClient.health", return_value=None):
+                self.assertEqual("open to your network" in self._cli("doctor")[1], warned)
+
     def test_init_prints_a_setup_for_each_client(self) -> None:
         import tomllib
 
         from parlens.cli import client_setup
 
         for python, config in (("/opt/venv/bin/python", None), ("C:\\Users\\Ö z\\python.exe", "C:\\it's\\config.json")):
-            texts = {title.split(" (")[0]: text for title, text in client_setup(python, config)}
+            setup = client_setup(python, config)
+            title = setup[-1][0]
+            texts = {title.split(" (")[0]: text for title, text in setup}
             with self.subTest(python=python):
                 self.assertEqual(set(texts), {"Claude Code", "Codex", "Antigravity CLI", "Claude Desktop"})
                 # agy takes its own flags only before the name, and the command after "--".
@@ -2962,6 +3027,8 @@ class TestConfigSafety(unittest.TestCase):
                 self.assertGreater(codex.pop("tool_timeout_sec"), 600)  # Codex's default is 60 s
                 self.assertEqual(codex, json.loads(texts["Claude Desktop"])["mcpServers"]["parlens"])
                 self.assertEqual((codex["command"], codex.get("env")), (python, {"PARLENS_CONFIG": config} if config else None))
+        desktop = json.loads(dict(client_setup("/py", "/c.json", "/nvm/bin:/usr/bin"))[title])["mcpServers"]["parlens"]
+        self.assertEqual(desktop["env"], {"PARLENS_CONFIG": "/c.json", "PATH": "/nvm/bin:/usr/bin"})
         rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj))
         self.assertEqual(rc, 0, out)
         self.assertIn("[mcp_servers.parlens]", out)
@@ -3069,7 +3136,8 @@ class TestConfigSafety(unittest.TestCase):
             self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["allowed_roots"], [str(self.proj)])
             self.assertNotIn("No folder is allowed yet", out)
 
-    def test_init_recognises_linux_xdg_desktop_dir(self) -> None:
+    @mock.patch("parlens.cli.shutil.which", return_value=None)  # the real one can't act as on another system
+    def test_init_recognises_linux_xdg_desktop_dir(self, _which: mock.Mock) -> None:
         os.chdir(self.home)
         turkish = self.home / "Masa\u00fcst\u00fc"
         turkish.mkdir()
@@ -6429,7 +6497,7 @@ class TestService(unittest.TestCase):
         with self.assertRaises(Exception) as ctx:
             asyncio.run(mcp.call_tool("room_list", {}))
         self.assertIn("not running", str(ctx.exception))
-        self.assertIn("Parlens-Service.bat", SERVICE_DOWN)
+        self.assertNotIn(".bat", SERVICE_DOWN)  # not there for those who installed it with pip
 
     def test_room_tools_go_through_the_service(self) -> None:
         import asyncio
@@ -6613,13 +6681,25 @@ class TestService(unittest.TestCase):
             "**`k*`** x*y*z": "<p><strong><code>k*</code></strong> x*y*z</p>",
             "`<b>` \x01" + "0\x01": "<p><code>&lt;b&gt;</code> 0</p>",
         }
+        fences = {  # -> [language, code] of each block
+            "```c#\nint a;\n```": [["c#", "int a;"]],
+            '```python title="a.py"\nx = 1\n```': [["python", "x = 1"]],
+            "````markdown\n```js\nlet a\n```\n````\nafter": [["markdown", "```js\nlet a\n```"]],
+            "a\n```\none\n```\nb\n```sh\ntwo\n```": [["code", "one"], ["sh", "two"]],
+            "- item\n  ```\n  x\n  ```\ntext": [["code", "  x"]],
+            "```\n```\ntext": [["code", ""]],
+            "same ```line``` here": [["code", "line"]],
+        }
         run = (
             "const t = k => k;\n" + script[start:script.index("// Show `parts`", start)]
-            + f"\nconsole.log(JSON.stringify({json.dumps(list(cases))}.map(renderMarkdown)));"
+            + f"\nconst blocks = h => [...h.matchAll(/<span>(.*?)<\\/span>[^]*?<code[^>]*>([^]*?)<\\/code><\\/pre>/g)].map(m => [m[1], m[2]]);"
+            + f"\nconsole.log(JSON.stringify([{json.dumps(list(cases))}.map(renderMarkdown), {json.dumps(list(fences))}.map(s => blocks(renderMarkdown(s)))]));"
         )
         (self.root / "md.js").write_text(run, encoding="utf-8")
         out = subprocess.run(["node", str(self.root / "md.js")], capture_output=True, text=True, encoding="utf-8", check=True).stdout
-        self.assertEqual([h.replace(' translate="no"', "") for h in json.loads(out)], list(cases.values()))
+        plain, blocks = json.loads(out)
+        self.assertEqual([h.replace(' translate="no"', "") for h in plain], list(cases.values()))
+        self.assertEqual(dict(zip(fences, blocks)), fences)
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_the_page_says_live_only_when_the_service_runs(self) -> None:

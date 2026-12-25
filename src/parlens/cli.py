@@ -18,12 +18,14 @@ from typing import Any
 
 from . import __version__
 from .config import (
+    OPEN_VIEWER_TEXT,
     BridgeConfig,
     ConfigError,
     default_config_home,
     env,
     find_config_file,
     load_config,
+    only_this_computer,
     others_can_open,
     read_config_file,
     write_config_file,
@@ -201,17 +203,54 @@ def _cmd_init(args: argparse.Namespace) -> int:
 
     print("\nNow add Parlens to the app you use, then restart that app:")
     # Parlens only finds the default path by itself
-    for title, text in client_setup(sys.executable, None if is_default else str(target)):
+    for title, text in client_setup(sys.executable, None if is_default else str(target), path_for_apps()):
         print(f"\n{title}\n\n{text}")
-    print("\nCheck the result with: parlens doctor")
+    print(f"\nCheck the result with: {_own_command('doctor')}")
+    print(f"Open the viewer with:  {_own_command('service', 'start', '--open')}")
+    if not shutil.which("parlens"):
+        print(f"`parlens` alone is not found in this terminal; write `{_own_command()}` instead of it.")
     return 0
 
 
-def client_setup(python_exe: str, config: str | None) -> list[tuple[str, str]]:
-    """(where it goes, what to paste) for each MCP client."""
+def _own_command(*args: str) -> str:
+    """How to run Parlens in this terminal. After `py -m pip install` on Windows the folder of the
+    `parlens` command is often not on the PATH."""
+    from .runner import _console_python, terminal_line
+
+    return terminal_line([*(["parlens"] if shutil.which("parlens") else [_console_python(), "-m", "parlens"]), *args])
+
+
+# What an app started from the menu searches on macOS and Linux.
+APP_PATH = ("/usr/local/bin", "/usr/bin", "/bin", "/usr/sbin", "/sbin")
+
+
+def _apps_miss(program: str) -> bool:
+    """Whether a program found through this terminal's PATH may not run for a Parlens that a desktop
+    app starts. Such an app doesn't read .bashrc or .zshrc, where nvm and others extend the PATH."""
+    folder = Path(program).parent
+    if sys.platform == "win32" or folder.as_posix() in APP_PATH:
+        return False
+    if folder not in (Path.home() / ".local" / "bin", Path("/opt/homebrew/bin")):  # Parlens looks there itself
+        return True
+    try:
+        with open(program, "rb") as f:
+            return f.read(2) == b"#!"  # a script needs its interpreter (node) on the PATH as well
+    except OSError:
+        return True
+
+
+def path_for_apps() -> str | None:
+    """The PATH to pass on to desktop apps, if they would miss an agent without it."""
+    found = [p for name in ("agy", "claude", "codex") if (p := shutil.which(name))]
+    return os.environ.get("PATH") if any(_apps_miss(p) for p in found) else None
+
+
+def client_setup(python_exe: str, config: str | None, app_path: str | None = None) -> list[tuple[str, str]]:
+    """(where it goes, what to paste) for each MCP client. `app_path`: see path_for_apps."""
     entry: dict[str, Any] = {"command": python_exe, "args": ["-m", "parlens"]}
     if config:
         entry["env"] = {"PARLENS_CONFIG": config}
+    app_entry = {**entry, "env": {**entry.get("env", {}), "PATH": app_path}} if app_path else entry
 
     def toml(value: Any) -> str:  # JSON strings and lists of strings are valid TOML
         return json.dumps(value, ensure_ascii=False)
@@ -234,7 +273,7 @@ def client_setup(python_exe: str, config: str | None) -> list[tuple[str, str]]:
         ),
         (
             "Claude Desktop (claude_desktop_config.json), Cursor (~/.cursor/mcp.json) and most other MCP clients:",
-            json.dumps({"mcpServers": {"parlens": entry}}, indent=2, ensure_ascii=False),
+            json.dumps({"mcpServers": {"parlens": app_entry}}, indent=2, ensure_ascii=False),
         ),
     ]
 
@@ -330,6 +369,8 @@ def _check_codex(cfg: BridgeConfig) -> None:
 def _check_service(cfg: BridgeConfig) -> None:
     from .service import ServiceClient
 
+    if not only_this_computer(cfg.viewer_host):
+        print(f"Viewer        : WARNING. {OPEN_VIEWER_TEXT.format(host=cfg.viewer_host)}")
     client = ServiceClient(cfg)
     health = client.health()
     if not health:
@@ -359,6 +400,10 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     ok = _check_agy(cfg)
     _check_claude(cfg)
     _check_codex(cfg)
+
+    if path_for_apps():
+        print("                Apps started from the menu, like Claude Desktop, may not find all of these: they don't")
+        print("                have this terminal's PATH. Add it to \"env\" of their Parlens entry (see the README).")
 
     if cfg.allowed_roots:
         print(f"Allowed roots : OK ({len(cfg.allowed_roots)} directories)")
@@ -465,7 +510,7 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
         if args.config:
             os.environ["PARLENS_CONFIG"] = args.config
         if args.notify:
-            return _with_notice(lambda: service_command(args.action, open_browser=args.open))
+            return _with_notice(lambda: service_command(args.action, open_browser=args.open, quiet=args.quiet))
         return service_command(args.action, open_browser=args.open, quiet=args.quiet)
 
     if args.command == "viewer":

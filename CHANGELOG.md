@@ -5,6 +5,9 @@
 ### New
 
 - `parlens init` offers to add Parlens to the Start menu (Windows), `Applications` (macOS) or the application menu (Linux). If you already have Parlens, run `parlens shortcut` once instead.
+- `parlens init` says how to open the viewer, and how to run Parlens if the `parlens` command is not found (often after `py -m pip install` on Windows).
+- macOS and Linux: if Claude or Codex is only found through your terminal's `PATH` (nvm, for example), the setup `parlens init` prints for desktop apps passes it on, and `parlens doctor` mentions it.
+- `parlens doctor` and the service log warn if `viewer_host` opens the viewer to your network.
 
 ### Security
 
@@ -29,6 +32,10 @@
 - An allowed folder that is created or connected after the start works without a restart.
 - Claude's replies no longer contain text of its subagents when a task is stopped, and no longer name a subagent's model.
 - `agy_conversations` no longer lists the sessions of rooms.
+- macOS: a service started at login by `parlens autostart` now says why it could not start. Run `parlens autostart` once more to get this.
+- Viewer: events that arrived during a lost connection could be missing in the open conversation.
+- Viewer: code blocks marked `c#`, with a title, or containing other code blocks are shown correctly.
+- Viewer: exporting a log search without a match no longer saves the "nothing matches" text, changing the language works without a connection, and some texts were English on the Turkish page.
 - Finished tasks leave the list after an hour even if no new one starts.
 
 ## 2.8.0

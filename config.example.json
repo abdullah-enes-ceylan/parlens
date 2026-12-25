@@ -4,6 +4,7 @@
     "~/Projects",
     "~/Desktop"
   ],
+  "disabled_agents": [],
   "default_mode": "plan",
   "default_model": null,
   "default_effort": null,

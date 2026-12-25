@@ -47,7 +47,7 @@ Parlens needs Python **3.11+** (Ubuntu 22.04 has 3.10).
 pip install parlens
 ```
 
-If `pip` is not found, run `py -m pip install parlens`.
+If `pip` is not found, run `py -m pip install parlens`. If `parlens` is not found afterwards, write `py -m parlens` instead of `parlens` in the steps below (for example `py -m parlens init`).
 
 **Linux and macOS (recommended: `pipx`):**
 
@@ -93,6 +93,8 @@ python -m venv .venv
 .venv/bin/pip install -e .
 ```
 
+The command is then `.venv\Scripts\parlens` or `.venv/bin/parlens`.
+
 ### 2. Initialize Configuration
 
 ```bash
@@ -119,23 +121,7 @@ Running Parlens servers pick the change up on their next call, without a restart
 
 After a "no" the same folder isn't asked about again for 10 minutes. The home folder, folders above it and whole drives can only be allowed with the command. No tool lets an agent allow a folder itself.
 
-#### What the folder list protects
-
-The list decides where Parlens starts an agent. How far the agent gets from there depends on the agent and its mode. This is what it can reach outside the folder:
-
-| Mode | Claude | Antigravity | Codex |
-|---|---|---|---|
-| `plan` (read-only) | nothing | nothing | **reads any file you can read** |
-| `accept-edits` | nothing | nothing | **reads any file you can read**, writes to the system's temp folder |
-| `auto` | **reads and writes like you** | **reads and writes like you** | as in `accept-edits` |
-
-Tried on Windows with plain requests to read or write a file next to the folder. Exceptions:
-
-- If your own Antigravity settings allow reading everywhere (`read_file(*)`), that still applies.
-- If the folder itself is inside the system's temp folder, Antigravity can reach the rest of that temp folder too.
-- An older Antigravity without the `--settings` option is not limited; `agy update` helps.
-
-So don't count on the list to keep files secret from an agent, and use `auto` only for tasks you would trust with your whole account.
+How far an agent can reach from an allowed folder depends on the agent and its mode: see [What the folder list protects](#what-the-folder-list-protects).
 
 ### 3. Add Parlens to your MCP client
 
@@ -171,6 +157,12 @@ agy mcp add parlens -- /path/to/.venv/bin/python -m parlens
 }
 ```
 
+**If an app doesn't find Claude or Codex** (macOS and Linux): apps started from the menu, like Claude Desktop, don't read `.bashrc` or `.zshrc`, where nvm and similar tools add their folder to the `PATH`. `parlens init` notices this and adds the `PATH` to the JSON it prints. In a setup you already have, add it yourself, with the output of `echo $PATH`:
+
+```json
+"env": { "PATH": "/home/you/.nvm/versions/node/v24.0.0/bin:/usr/local/bin:/usr/bin:/bin" }
+```
+
 ### 4. Check it
 
 ```bash
@@ -194,52 +186,6 @@ Then ask for something in the app you added Parlens to, for example:
 The request, the steps and the answer appear in the viewer. For a room, open **Group Room** there and choose **New Room**.
 
 *(Existing setups pointing directly to `python server.py` continue to work via the root compatibility shim.)*
-
----
-
-## Update and uninstall
-
-### Update
-
-Run the command that matches how you installed Parlens:
-
-- **Windows (`pip`):** `pip install -U parlens` (or `py -m pip install -U parlens`)
-- **Linux / macOS (`pipx`):** `pipx upgrade parlens`
-- **Linux / macOS (virtual environment):** `~/.parlens-venv/bin/pip install -U parlens`
-
-Then:
-
-1. If you use the Parlens service, restart it: `parlens service restart`.
-2. Restart your MCP client — the app keeps running the old version until you do. On Claude Desktop, quit it from the system tray; closing the window is not enough.
-
-`parlens doctor` shows whether the running service has the same version as the installed package. Your config, logs and rooms are kept.
-
-### Uninstall
-
-Run these steps in order (if you used a virtual environment, replace `parlens` with `~/.parlens-venv/bin/parlens` before deleting the folder):
-
-1. Stop the service (if running):
-   ```bash
-   parlens service stop
-   ```
-2. Remove autostart and the menu shortcut (if you set them up):
-   ```bash
-   parlens autostart --remove
-   parlens shortcut --remove
-   ```
-3. Remove Parlens from your MCP clients, then restart those apps:
-   - **Claude Code:** `claude mcp remove -s user parlens`
-   - **Antigravity CLI:** `agy mcp remove parlens`
-   - **Codex:** delete the `[mcp_servers.parlens]` block in `~/.codex/config.toml`
-   - **Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`~/.cursor/mcp.json`) and other JSON-configured clients: delete the `"parlens"` entry under `"mcpServers"`
-4. Uninstall the package:
-   - **Windows (`pip`):** `pip uninstall parlens` (or `py -m pip uninstall parlens`)
-   - **Linux / macOS (`pipx`):** `pipx uninstall parlens`
-   - **Linux / macOS (virtual environment):** delete the `~/.parlens-venv` folder
-5. Optional — delete files left on disk:
-   - Config, logs and rooms are stored in `~/.parlens/` by default (`~/.parlens/config.json` and `~/.parlens/logs/`, with rooms in `~/.parlens/logs/rooms/`). If you upgraded from `agy-lens` and only `~/.agy-lens/` exists, that folder is used instead; a source checkout defaults to `logs/` in its own folder.
-   - If you set `log_dir` in `config.json` (or `PARLENS_LOG_DIR`), logs and rooms are in that folder instead (and if you used `PARLENS_CONFIG`, your config file is at that path).
-   - You may delete these folders when you are done, but **this deletes your conversation history and rooms for good**.
 
 ---
 
@@ -330,6 +276,26 @@ Features included in the viewer:
 
 ---
 
+## What the folder list protects
+
+The list decides where Parlens starts an agent. How far the agent gets from there depends on the agent and its mode. This is what it can reach outside the folder:
+
+| Mode | Claude | Antigravity | Codex |
+|---|---|---|---|
+| `plan` (read-only) | nothing | nothing | **reads any file you can read** |
+| `accept-edits` | nothing | nothing | **reads any file you can read**, writes to the system's temp folder |
+| `auto` | **reads and writes like you** | **reads and writes like you** | as in `accept-edits` |
+
+Tried on Windows with plain requests to read or write a file next to the folder. Exceptions:
+
+- If your own Antigravity settings allow reading everywhere (`read_file(*)`), that still applies.
+- If the folder itself is inside the system's temp folder, Antigravity can reach the rest of that temp folder too.
+- An older Antigravity without the `--settings` option is not limited; `agy update` helps.
+
+So don't count on the list to keep files secret from an agent, and use `auto` only for tasks you would trust with your whole account.
+
+---
+
 ## Configuration
 
 `parlens init` creates `~/.parlens/config.json`. You can keep it anywhere else and set `PARLENS_CONFIG` to its path. A `config.json` in the folder Parlens happens to be started in is **not** read (it usually belongs to your project); a source checkout also reads the one in its own root.
@@ -368,6 +334,8 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
 ```
 
 `default_effort` / `effort`: reasoning effort (`none|low|medium|high|xhigh|max`). Every agy tool accepts an `effort` argument; `default_effort` applies when it is omitted (`null` = agy's own default). Many agy model ids already carry a level (`gemini-4-carbon-high`), so the bridge swaps that suffix (`gemini-4-carbon-low`) instead of sending a contradicting `--effort`; a level the model family doesn't offer is rejected with the available ones. Without a model, `--effort` is passed to agy.
+
+`viewer_host`: leave it at `127.0.0.1`. The viewer has no login, so at another address anyone in your network can read your conversations and start agents; Parlens warns about it. To use it from another computer, use a tunnel: `ssh -L 8765:127.0.0.1:8765 <this computer>`.
 
 `disabled_agents`: agents that MCP clients may not use although they are installed, e.g. `["claude"]`. Rooms are not affected.
 
@@ -417,6 +385,52 @@ Parlens was previously called **agy-lens**. Existing setups keep working without
 - `AGY_LENS_*` (and the older `AGY_BRIDGE_*`) environment variables are still read; `PARLENS_*` wins when both are set.
 - If only `~/.agy-lens/` exists, it is still used for config and logs.
 - MCP client configs that run `python -m agy_lens` (or the root `server.py`) still start the server, and the `agy-lens` command remains as an alias of `parlens`.
+
+---
+
+## Update and uninstall
+
+### Update
+
+Run the command that matches how you installed Parlens:
+
+- **Windows (`pip`):** `pip install -U parlens` (or `py -m pip install -U parlens`)
+- **Linux / macOS (`pipx`):** `pipx upgrade parlens`
+- **Linux / macOS (virtual environment):** `~/.parlens-venv/bin/pip install -U parlens`
+
+Then:
+
+1. If you use the Parlens service, restart it: `parlens service restart`.
+2. Restart your MCP client — the app keeps running the old version until you do. On Claude Desktop, quit it from the system tray; closing the window is not enough.
+
+`parlens doctor` shows whether the running service has the same version as the installed package. Your config, logs and rooms are kept.
+
+### Uninstall
+
+Run these steps in order (if you used a virtual environment, replace `parlens` with `~/.parlens-venv/bin/parlens` before deleting the folder):
+
+1. Stop the service (if running):
+   ```bash
+   parlens service stop
+   ```
+2. Remove autostart and the menu shortcut (if you set them up):
+   ```bash
+   parlens autostart --remove
+   parlens shortcut --remove
+   ```
+3. Remove Parlens from your MCP clients, then restart those apps:
+   - **Claude Code:** `claude mcp remove -s user parlens`
+   - **Antigravity CLI:** `agy mcp remove parlens`
+   - **Codex:** delete the `[mcp_servers.parlens]` block in `~/.codex/config.toml`
+   - **Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`~/.cursor/mcp.json`) and other JSON-configured clients: delete the `"parlens"` entry under `"mcpServers"`
+4. Uninstall the package:
+   - **Windows (`pip`):** `pip uninstall parlens` (or `py -m pip uninstall parlens`)
+   - **Linux / macOS (`pipx`):** `pipx uninstall parlens`
+   - **Linux / macOS (virtual environment):** delete the `~/.parlens-venv` folder
+5. Optional — delete files left on disk:
+   - Config, logs and rooms are stored in `~/.parlens/` by default (`~/.parlens/config.json` and `~/.parlens/logs/`, with rooms in `~/.parlens/logs/rooms/`). If you upgraded from `agy-lens` and only `~/.agy-lens/` exists, that folder is used instead; a source checkout defaults to `logs/` in its own folder.
+   - If you set `log_dir` in `config.json` (or `PARLENS_LOG_DIR`), logs and rooms are in that folder instead (and if you used `PARLENS_CONFIG`, your config file is at that path).
+   - You may delete these folders when you are done, but **this deletes your conversation history and rooms for good**.
 
 ---
 
