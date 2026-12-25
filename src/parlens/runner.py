@@ -396,6 +396,7 @@ class JobRecord:
     tool: str = "ask_agy_start"  # tool_name of the call; "room_*" = a room turn
     lock: threading.Lock = field(default_factory=threading.Lock)
     end: AgentOutcome | None = None  # how its turn ended, once it is done
+    lead: str = ""  # goes before the answer
 
 
 EventCallback = Callable[[dict[str, Any]], None]
@@ -1117,6 +1118,8 @@ class AgyRunner:
                 self.backends[agent], prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
                 conversation_id, eff_caller, caller, tool_name, job, eff_effort, raw_command,
             )
+            if job.lead:
+                answer = f"{job.lead}\n\n{answer}"
         except BaseException as e:
             job.status = "CANCELLED" if job.cancelled else "ERROR"
             self._call_ended(job)

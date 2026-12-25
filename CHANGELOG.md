@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- "Let Codex review my changes": `adversarial_review` has a new option `changes`, with which Parlens collects the git changes itself: `auto` (on a branch all its work, on the default branch what is not committed), `uncommitted`, or a branch or commit to compare with. The app that asks no longer has to read and pass on the diff, and Antigravity, which can't run git in read-only mode, sees the same as the others. The answer begins with what was sent and what was left out: files that may hold secrets (`.env`, keys), binary files, and what is too large.
+
 ## 3.0.2
 
 ### Changed

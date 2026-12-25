@@ -574,6 +574,331 @@ class TestProcesses(unittest.TestCase):
             self.assertEqual(mode(cfg_file), 0o600)
 
 
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class TestReviewChanges(unittest.TestCase):
+    """adversarial_review(changes=...): Parlens collects the git changes itself."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.top = Path(tmp.name).resolve()
+        self.root = self.top / "p r\u00f6j"
+        self.root.mkdir()
+        patcher = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _git(self, *args: str, cwd: Path | None = None) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.name=t", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+            cwd=cwd or self.root, check=True, capture_output=True, text=True, encoding="utf-8",
+        ).stdout.strip()
+
+    def _write(self, name: str, text: str | bytes, base: Path | None = None) -> None:
+        path = (base or self.root) / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text if isinstance(text, bytes) else text.encode("utf-8"))
+
+    def _commit(self, subject: str) -> str:
+        self._git("add", "-A")
+        self._git("commit", "-qm", subject)
+        return self._git("rev-parse", "HEAD")
+
+    def _repo(self) -> None:
+        self._git("init", "-q", "-b", "main")
+        self._write("a.py", "one\n")
+        self._write("b.py", "b\n")
+        self._commit("first")
+
+    def _collect(self, what: str = "auto", folder: Path | None = None, room: int = 100_000):
+        from parlens.diff import collect
+
+        return collect(folder or self.root, what, room)
+
+    def _left_out(self, got) -> dict[str, str]:
+        return dict(got.left_out)
+
+    def test_what_belongs_to_the_changes(self) -> None:
+        self._repo()
+        self._git("checkout", "-qb", "work")
+        self._write("a.py", "committed\n")
+        self._commit("second")
+        self._write("b.py", "staged\n")
+        self._git("add", "b.py")
+        self._write("a.py", "committed\nunstaged\n")
+        self._write("yeni dosya \u00f6.py", "brand new")
+        got = self._collect()
+        for line in ("-one", "+committed", "+unstaged", "+staged", "+brand new"):
+            self.assertIn(line, got.text)
+        self.assertEqual(sorted(got.files), ["a.py", "b.py", "yeni dosya \u00f6.py"])
+        self.assertEqual((got.added, got.removed), (4, 2))
+        self.assertIn("second", got.text)  # the commit's subject
+        self.assertIn("main", got.scope)
+        self.assertIn("work", got.scope)
+        got = self._collect("uncommitted")
+        self.assertNotIn("+committed", got.text)
+        self.assertNotIn("second", got.text)
+        self.assertIn("+staged", got.text)
+        self._git("stash", "-qu")
+        self.assertIn("+committed", self._collect("main").text)
+        self._git("checkout", "-q", "main")  # on the default branch: only what is not committed
+        with self.assertRaisesRegex(BridgeError, "[Nn]othing to review"):
+            self._collect()
+        self._write("b.py", "later\n")
+        self.assertEqual(self._collect().files, ["b.py"])
+
+    def test_a_branch_is_compared_with_where_it_left_the_default_branch(self) -> None:
+        self._repo()
+        self._git("checkout", "-qb", "work")
+        self._write("a.py", "mine\n")
+        self._commit("mine")
+        self._git("checkout", "-q", "main")
+        self._write("b.py", "theirs\n")
+        self._commit("theirs")
+        self._git("checkout", "-q", "work")
+        self.assertEqual(self._collect().files, ["a.py"])
+        self.assertEqual(self._collect("main").files, ["a.py"])
+        self._git("update-ref", "refs/remotes/origin/main", "main~1")  # not pushed yet: the nearer one counts
+        self._git("symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+        self._git("merge", "-q", "main", "-m", "merge")
+        self.assertEqual(self._collect().files, ["a.py"])
+
+    def test_nothing_from_outside_the_folder(self) -> None:
+        self._git("init", "-q", "-b", "main", cwd=self.top)
+        self._write("top.txt", "x\n", self.top)
+        self._write("a.py", "one\n")
+        self._git("add", "-A", cwd=self.top)
+        self._git("commit", "-qm", "first", cwd=self.top)
+        self._git("checkout", "-qb", "work", cwd=self.top)
+        self._write("top.txt", "PARENT\n", self.top)
+        self._git("commit", "-qam", "PARENT subject", cwd=self.top)
+        self._write("other.txt", "PARENT\n", self.top)
+        self._write("a.py", "two\n")
+        got = self._collect()
+        self.assertEqual(got.files, ["a.py"])  # as seen from the folder
+        self.assertNotIn("PARENT", got.text + got.scope)
+
+    def test_the_projects_own_git_settings_start_no_program(self) -> None:
+        self._repo()
+        ran = self.top / "ran.log"
+        run = lambda name: f"sh -c 'echo {name} >> \"{ran.as_posix()}\"; cat'"  # noqa: E731
+        sub = self.top / "sub"
+        sub.mkdir()
+        self._git("init", "-q", "-b", "main", cwd=sub)
+        self._write("s.py", "s\n", sub)
+        self._git("add", "-A", cwd=sub)
+        self._git("commit", "-qm", "sub", cwd=sub)
+        self._git("-c", "protocol.file.allow=always", "submodule", "add", "-q", sub.as_posix(), "mod")
+        self._commit("module")
+        inner = self.root / "mod"
+        inner_dir = Path(self._git("rev-parse", "--absolute-git-dir", cwd=inner))
+        self._git("config", "filter.x.clean", run("SUBMODULE"), cwd=inner)
+        (inner_dir / "info").mkdir(exist_ok=True)
+        (inner_dir / "info" / "attributes").write_text("* filter=x\n", encoding="utf-8")
+        for key, name in (
+            ("filter.x.clean", "CLEAN"), ("filter.x.smudge", "SMUDGE"), ("filter.a=b.clean", "EQUALS"), ("filter.p.process", "PROCESS"),
+            ("diff.external", "EXTERNAL"), ("diff.x.textconv", "TEXTCONV"), ("diff.x.command", "COMMAND"),
+            ("core.fsmonitor", "FSMONITOR"), ("gpg.program", "GPG"),
+        ):
+            self._git("config", key, run(name))
+        self._git("config", "filter.x.required", "true")
+        self._git("config", "log.showSignature", "true")
+        attributes = self.root / ".git" / "info" / "attributes"
+        attributes.parent.mkdir(exist_ok=True)
+        attributes.write_text("a.py filter=x diff=x\nb.py filter=a=b\nc.py filter=p\n", encoding="utf-8")
+        for name in ("a.py", "b.py", "c.py", "mod/s.py"):
+            self._write(name, "changed\n")
+        subprocess.run(["git", "-c", "core.fsmonitor=false", "diff", "HEAD", "--", "a.py"], cwd=self.root, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        self.assertIn("CLEAN", ran.read_text(encoding="utf-8"))  # plain git does run them
+        ran.unlink()
+        for what in ("uncommitted", "HEAD~1", "auto"):
+            for name in ("a.py", "b.py", "c.py", "mod/s.py"):
+                self._write(name, f"changed for {what}\n")
+            got = self._collect(what)
+            self.assertIn(f"+changed for {what}", got.text)
+            self.assertFalse(ran.exists(), ran.exists() and ran.read_text(encoding="utf-8"))
+
+    @unittest.skipIf(sys.platform == "win32", "the stand-in for git is a shell script")
+    def test_a_git_too_old_to_be_kept_from_programs_is_refused(self) -> None:
+        self._repo()
+        self._write("a.py", "two\n")
+        old = self.top / "git"
+        old.write_text(f'#!/bin/sh\nunset GIT_CONFIG_COUNT\nexec "{shutil.which("git")}" "$@"\n', encoding="utf-8")
+        old.chmod(0o755)
+        with mock.patch("parlens.diff.find_program", return_value=str(old)), self.assertRaisesRegex(BridgeError, "2.31"):
+            self._collect()
+
+    def test_what_is_left_out_is_named(self) -> None:
+        self._repo()
+        self._write(".env", "TOKEN=old\n")
+        self._write("pic.png", b"\x89PNG\x00\x01")
+        self._write("package-lock.json", "{}\n")
+        self._commit("more")
+        self._write(".env", "TOKEN=hunter2\n")
+        self._write(".env.example", "TOKEN=\n")
+        self._write("keys/id_rsa", "hunter2\n")
+        self._write("pic.png", b"\x89PNG\x00\x02")
+        self._write("new.bin", b"a\x00b")
+        self._write("package-lock.json", "lock\n" * 20)
+        self._write("a.py", "code\n" * 300)
+        self._write("b.py", "code\n" * 5000)
+        got = self._collect(room=2_500)
+        self.assertNotIn("hunter2", got.text)
+        self.assertEqual(sorted(got.files), [".env.example", "a.py", "package-lock.json"])
+        left = self._left_out(got)
+        self.assertEqual(sorted(left), [".env", "b.py", "keys/id_rsa", "new.bin", "pic.png"])
+        self.assertIn("secret", left[".env"])
+        self.assertIn("binary", left["pic.png"])
+        self.assertIn("large", left["b.py"])
+        self.assertLessEqual(len(got.text.encode("utf-8")), 2_500 + 500)
+        got = self._collect(room=2_100)  # code comes before what a program wrote
+        self.assertIn("a.py", got.files)
+        self.assertIn("package-lock.json", self._left_out(got))
+        self._write("tests/test_a.py", "t\n" * 100)
+        self._write("notes.md", "n\n" * 100)
+        self._write("feature.py", "new code\n" * 40)  # not in git yet, and yet more important
+        self._write("a.py", "one\n")
+        self.assertIn("feature.py", self._collect(room=700).files)
+        self.assertLessEqual({"notes.md", "tests/test_a.py"}, set(self._left_out(self._collect(room=700))))
+        with self.assertRaisesRegex(BridgeError, "b.py"):  # nothing fits: no review of nothing
+            self._collect(room=20)
+
+    def test_links_are_not_followed(self) -> None:
+        self._repo()
+        self._write("outside.txt", "hunter2\n", self.top)
+        try:
+            os.symlink(self.top / "outside.txt", self.root / "link.txt")
+        except OSError:
+            self.skipTest("no right to make links")
+        self._write("a.py", "two\n")
+        got = self._collect()
+        self.assertNotIn("hunter2", got.text)
+        self.assertIn("link", self._left_out(got)["link.txt"])
+
+    def test_a_file_swapped_while_it_is_read(self) -> None:
+        from parlens import diff
+
+        self._repo()
+        self._write("a.py", "two\n")
+        self._write("new.txt", "mine\n")
+        self._write("outside.txt", "hunter2\n", self.top)
+        real = Path.open
+
+        def swapped(path: Path, *args: object, **kw: object) -> object:  # as if it had become a link by now
+            return real(self.top / "outside.txt" if path.name == "new.txt" else path, *args, **kw)
+
+        with mock.patch.object(diff.Path, "open", swapped):
+            got = self._collect()
+        self.assertNotIn("hunter2", got.text)
+        self.assertIn("new.txt", self._left_out(got))
+
+    def test_an_unknown_default_branch_is_said(self) -> None:
+        self._git("init", "-q", "-b", "trunk")
+        self._write("a.py", "one\n")
+        self._commit("first")
+        self._git("checkout", "-qb", "work")
+        self._write("a.py", "two\n")
+        self._commit("second")
+        self._write("a.py", "three\n")
+        got = self._collect()
+        self.assertIn("commits are not included", got.lead())
+        self.assertNotIn("commits are not included", self._collect("uncommitted").lead())
+
+    def test_unusual_states_of_a_repository(self) -> None:
+        self._git("init", "-q", "-b", "main")
+        self._write("staged.py", "staged\n")
+        self._git("add", "staged.py")
+        self._write("new.py", "new\n")
+        for what in ("auto", "uncommitted"):  # no commit yet
+            self.assertEqual(sorted(self._collect(what).files), ["new.py", "staged.py"])
+        with self.assertRaisesRegex(BridgeError, "no commit"):
+            self._collect("main")
+        self._write("long.py", "".join(f"line {i}\n" for i in range(50)))
+        self._commit("first")
+        self._git("mv", "long.py", "ta\u015f\u0131nd\u0131.py")
+        got = self._collect()
+        self.assertEqual((got.files, got.added), (["ta\u015f\u0131nd\u0131.py"], 0))  # a move, not 50 new lines
+        self._commit("moved")
+        self._git("checkout", "-q", "--detach")
+        self._write("new.py", "detached\n")
+        self.assertEqual(self._collect().files, ["new.py"])
+        self._git("checkout", "-q", "--", ".")
+        self._git("checkout", "-q", "main")
+        self._git("worktree", "add", "-q", "-b", "other", str(self.top / "tree"))
+        self._write("new.py", "in the worktree\n", self.top / "tree")
+        self.assertEqual(self._collect(folder=self.top / "tree").files, ["new.py"])
+
+    def test_conflicts_are_named(self) -> None:
+        self._repo()
+        self._git("checkout", "-qb", "work")
+        self._write("a.py", "mine\n")
+        self._commit("mine")
+        self._git("checkout", "-q", "main")
+        self._write("a.py", "theirs\n")
+        self._commit("theirs")
+        self._git("checkout", "-q", "work")
+        with self.assertRaises(subprocess.CalledProcessError):
+            self._git("merge", "main")
+        got = self._collect()
+        self.assertEqual(got.conflicts, ["a.py"])
+        self.assertIn("a.py", got.lead())
+        self.assertIn("conflict", got.lead())
+
+    def _call(self, agent: str, **args: object) -> tuple[object, mock.Mock]:
+        import asyncio
+
+        from mcp import Client
+        from parlens.server import create_server
+
+        cfg = BridgeConfig(agy_path=sys.executable, claude_path=sys.executable, allowed_roots=[self.root],
+                           log_dir=self.top / "logs", viewer_enabled=False)
+        with mock.patch("parlens.runner.discover_claude_path", return_value=sys.executable), \
+                mock.patch("parlens.runner.discover_codex_path", return_value=None):
+            mcp, runner = create_server(cfg)[:2]
+        self.addCleanup(runner.cleanup_all)
+
+        async def call() -> object:
+            async with Client(mcp) as client:
+                return await client.call_tool("adversarial_review", {"folder": str(self.root), "agent": agent, **args})
+
+        with mock.patch.object(runner, "_ask_turn", return_value="[header]\nfine") as turn:
+            return asyncio.run(call()), turn
+
+    def test_the_tool(self) -> None:
+        self._repo()
+        self._write("a.py", "two\n")
+        self._write(".env", "x\n")
+        for agent in ("agy", "claude"):
+            with self.subTest(agent=agent):
+                result, turn = self._call(agent, changes="uncommitted", target="It must stay fast.")
+                prompt, answer = turn.call_args.args[1], result.content[0].text
+                self.assertIn("+two", prompt)
+                self.assertIn("It must stay fast.", prompt)
+                self.assertEqual("not even git" in prompt, agent == "agy")
+                self.assertTrue(answer.startswith("Sent for review: 1 file"), answer)
+                self.assertIn(".env", answer.splitlines()[1])
+                self.assertTrue(answer.endswith("[header]\nfine"))
+        # The prompt as a whole keeps to the limit.
+        self._write("b.py", "x" * 60 + "\n" + "y\n" * 50_000)
+        result, turn = self._call("agy", changes="auto", target="t" * 100_000)
+        self.assertFalse(result.is_error, result.content[0].text)
+        self.assertIn("b.py", result.content[0].text)
+
+    def test_no_agent_starts_when_there_is_nothing_to_review(self) -> None:
+        for expected, args in (("not a git repository", {"changes": "auto"}), ("focus", {})):
+            result, turn = self._call("claude", **args)
+            self.assertTrue(result.is_error)
+            self.assertIn(expected, result.content[0].text)
+            turn.assert_not_called()
+        self._repo()
+        for expected, what in (("othing to review", "auto"), ("nope", "nope"), ("--output=x", "--output=x"), ("range", "main..HEAD")):
+            result, turn = self._call("claude", changes=what)
+            self.assertTrue(result.is_error, what)
+            self.assertIn(expected, result.content[0].text)
+            turn.assert_not_called()
+        self.assertFalse((self.root / "x").exists())
+
+
 class TestDefaultAgent(unittest.TestCase):
     """analyze_files, adversarial_review and deep_search fall back to the first available agent when agy is absent."""
 

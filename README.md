@@ -274,7 +274,7 @@ Features included in the viewer:
 | `ask_agy_list` | List active and recent background jobs. |
 | `agy_models` | List available `agy` models (cached, optional `refresh=True`). |
 | `analyze_files` | Offload large file/log/codebase analysis (read-only `plan` mode). |
-| `adversarial_review` | Request an independent second-opinion review of code, diffs, or plans. |
+| `adversarial_review` | Request an independent second-opinion review of your git changes (`changes`), of code, or of a plan. See [Reviewing your changes](#reviewing-your-changes). |
 | `deep_search` | Delegate repository-wide search and git history archaeology. Like the two above it, it takes an optional `agent` (default `agy`). `agy` can't run git in read-only mode, so choose `claude` or `codex` for the history. |
 | `agy_compact` | Compact a long Antigravity conversation before continuing it (saves input tokens). |
 | `agy_conversations` | List recent sessions so your agent can resume one with `conversation_id`. |
@@ -286,6 +286,18 @@ Features included in the viewer:
 | `npm_log` *(optional)* | Tail logs for an npm task. |
 | `npm_stop` *(optional)* | Stop a background `dev` / `preview` server and its process tree. |
 | `npm_status` *(optional)* | List managed background npm processes. |
+
+### Reviewing your changes
+
+Ask for example: *"Let Codex review my changes."* The app you ask calls `adversarial_review` with `changes`, and Parlens collects them from git:
+
+| `changes` | What is reviewed |
+|---|---|
+| `auto` | On a branch, everything since it left the default branch, with your uncommitted work. On the default branch, the uncommitted work. |
+| `uncommitted` | Only what is not committed yet, new files included. |
+| a branch or commit, e.g. `main` | Everything since then, with your uncommitted work. |
+
+The answer begins with what was sent for review and what was not. Left out are files that may hold secrets (`.env`, `*.pem`, `*.key` and the like, by their name), binary files, and what doesn't fit into 120 KB; code goes first, then tests and documents, and lock files last. Only the given folder counts, also inside a larger repository. The changes go to the agent you choose, and like every request they are kept in your log and shown in the viewer. This needs git 2.31 or newer. A review never changes a file.
 
 ---
 
