@@ -101,6 +101,8 @@ parlens init
 
 This creates `~/.parlens/config.json` and prints ready-to-paste setups for **Claude Code**, **Codex**, **Claude Desktop**, **Cursor** and other MCP clients, with the right Python path filled in. With `-o other/path.json` they also pass that path as `PARLENS_CONFIG`.
 
+On a computer with a desktop it also offers to add Parlens to your Start menu (Windows), `Applications` folder (macOS) or application menu (Linux). To add it later, run `parlens shortcut`.
+
 Parlens only works in the folders you allow (and everything inside them). To add one later:
 
 ```bash
@@ -257,7 +259,7 @@ parlens service run            # run it in this console instead (same as `parlen
 
 If you installed via `pip install parlens`, you can run `parlens service start --open` directly on **Windows, macOS, and Linux** — no script required.
 
-To start it with a click instead, run `parlens shortcut` once. It adds Parlens to the Start menu on Windows, to `Applications` in your home folder on macOS (Spotlight and Launchpad find it) and to the application menu on Linux. The shortcut remembers the `PARLENS_CONFIG` of the terminal you run it in, and on macOS and Linux the `PATH`, so run it again if you move Parlens or if it no longer finds `codex` or `claude`. If the service can't start, a message on the desktop says why. `parlens shortcut --remove` removes it (do this before uninstalling Parlens). It doesn't work with the Python from the Microsoft Store, because Windows hides what that adds to the Start menu.
+To start it with a click instead, say yes when `parlens init` offers it, or run `parlens shortcut` once. It adds Parlens to the Start menu on Windows, to `Applications` in your home folder on macOS (Spotlight and Launchpad find it) and to the application menu on Linux. The shortcut remembers the `PARLENS_CONFIG` of the terminal you run it in, and on macOS and Linux the `PATH`, so run it again if you move Parlens or if it no longer finds `codex` or `claude`. If the service can't start, a message on the desktop says why. `parlens shortcut --remove` removes it (do this before uninstalling Parlens). It doesn't work with the Python from the Microsoft Store, because Windows hides what that adds to the Start menu.
 
 To start the service at every login, on Windows, macOS or Linux with a desktop (it is off unless you turn it on):
 

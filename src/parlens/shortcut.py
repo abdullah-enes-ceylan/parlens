@@ -83,6 +83,20 @@ def _in_store_app() -> bool:
     return in_store_app()
 
 
+def _menu_name() -> str:
+    return {"win32": "Start menu", "darwin": "Applications folder"}.get(sys.platform, "application menu")
+
+
+def menu_to_offer() -> str | None:
+    """The menu `parlens init` offers to add Parlens to; None where a shortcut can't work or has no use."""
+    if sys.platform == "win32":
+        return None if _in_store_app() else _menu_name()
+    if sys.platform.startswith("linux"):
+        has_desktop = os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")
+        return _menu_name() if has_desktop else None
+    return _menu_name() if sys.platform == "darwin" else None
+
+
 def _write_windows(path: Path) -> None:
     from .service import _pythonw
     from .winlink import write_link
@@ -159,9 +173,8 @@ def shortcut_command(remove: bool = False) -> int:
     except OSError as e:
         print(f"The shortcut could not be written: {path} ({e})")
         return 1
-    where = {"win32": "Start menu", "darwin": "Applications folder"}.get(sys.platform, "application menu")
-    print(f"Parlens is now in your {where}: it starts the service and opens the viewer.")
+    print(f"Parlens is now in your {_menu_name()}: it starts the service and opens the viewer.")
     print(f"File: {path}")
     finds = "" if sys.platform == "win32" else ", or if it no longer finds codex or claude"
-    print(f"Run this again if you move Parlens{finds}. To remove it: parlens shortcut --remove")
+    print(f"Run `parlens shortcut` again if you move Parlens{finds}. To remove it: parlens shortcut --remove")
     return 0

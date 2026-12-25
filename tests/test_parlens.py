@@ -626,7 +626,10 @@ class TestShortcut(unittest.TestCase):
         self.root = Path(self.tmp.name).resolve()
         self.entry = self.root / "data" / "applications" / "parlens.desktop"
 
-    def _run(self, *args: str, platform: str = "linux", python: str = "/opt/venv/bin/python", **extra: str) -> tuple[int, str]:
+    def _run(self, *args: str, **options: str) -> tuple[int, str]:
+        return self._main("shortcut", *args, **options)
+
+    def _main(self, *argv: str, platform: str = "linux", python: str = "/opt/venv/bin/python", **extra: str) -> tuple[int, str]:
         import contextlib
         import io
 
@@ -639,7 +642,7 @@ class TestShortcut(unittest.TestCase):
                 mock.patch("parlens.shortcut.sys.executable", python), \
                 mock.patch("parlens.shortcut.Path.home", return_value=self.root / "home"), \
                 contextlib.redirect_stdout(out):
-            return main(["shortcut", *args]), out.getvalue()
+            return main(list(argv)), out.getvalue()
 
     def _entry(self) -> dict[str, str]:
         lines = self.entry.read_text(encoding="utf-8").splitlines()
@@ -651,6 +654,64 @@ class TestShortcut(unittest.TestCase):
         value = self._entry()["Exec"].replace("\\\\", "\\")
         args = re.findall(r'"((?:\\.|[^"\\])*)"', value)
         return [re.sub(r"\\(.)", r"\1", a).replace("%%", "%") for a in args]
+
+    def _init(self, *answers: object, args: tuple[str, ...] = (), platform: str = "linux", **extra: str) -> tuple[int, str, list[str]]:
+        """`parlens init` with these answers after the folder, npm and port questions; also returns the questions."""
+        env = {"DISPLAY": ":0", "WAYLAND_DISPLAY": "", **extra}
+        with mock.patch("builtins.input", side_effect=[str(self.root), "", "", *answers]) as asked:
+            rc, out = self._main("init", *args, platform=platform, **env)
+        return rc, out, [str(c.args[0]) for c in asked.call_args_list]
+
+    def test_init_offers_it_and_enter_means_yes(self) -> None:
+        for args, cfg in (((), self.root / "home" / ".parlens" / "config.json"), (("-o", str(self.root / "o.json")), self.root / "o.json")):
+            with self.subTest(args=args):
+                # The shortcut must use the config just made, also when this terminal has another one.
+                other = self.root / "other.json"
+                other.write_text("{}", encoding="utf-8")
+                rc, out, asked = self._init("", args=args, PARLENS_CONFIG=str(other))
+                self.assertEqual(rc, 0, out)
+                self.assertIn("application menu", asked[3])
+                self.assertIn(f"PARLENS_CONFIG={cfg}", self._command())
+                self.assertTrue(cfg.is_file())
+                self.assertIn(str(self.entry), out)
+                self.entry.unlink()
+
+    def test_init_without_the_shortcut(self) -> None:
+        for answer in ("n", " No ", EOFError()):  # EOFError: a script that answers only the older questions
+            with self.subTest(answer=answer):
+                rc, out, asked = self._init(answer)
+                self.assertEqual((rc, len(asked)), (0, 4), out)
+                self.assertTrue((self.root / "home" / ".parlens" / "config.json").is_file())
+                self.assertFalse(self.entry.exists())
+
+    def test_init_does_not_ask_where_it_makes_no_sense(self) -> None:
+        for what, args, platform, display in (
+            ("a script", ("--non-interactive",), "linux", ":0"),
+            ("a server without a desktop", (), "linux", ""),
+            ("an unknown system", (), "freebsd14", ":0"),
+        ):
+            with self.subTest(what):
+                rc, out, asked = self._init(args=args, platform=platform, DISPLAY=display)
+                self.assertEqual((rc, len(asked)), (0, 0 if args else 3), out)
+                self.assertFalse(self.entry.exists())
+
+    def test_the_menu_init_offers_on_each_system(self) -> None:
+        from parlens.shortcut import menu_to_offer
+
+        for platform, store_app, menu in (
+            ("win32", False, "Start menu"), ("win32", True, None), ("darwin", False, "Applications folder"),
+        ):
+            with self.subTest(platform=platform, store_app=store_app), \
+                    mock.patch("parlens.shortcut.sys.platform", platform), \
+                    mock.patch("parlens.shortcut._in_store_app", return_value=store_app):
+                self.assertEqual(menu_to_offer(), menu)
+
+    def test_init_succeeds_when_the_shortcut_fails(self) -> None:
+        with mock.patch("parlens.shortcut._write_linux", side_effect=OSError("read-only")):
+            rc, out, _ = self._init("y")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("could not be written", out)
+        self.assertIn("parlens doctor", out)
 
     def test_it_starts_the_service_and_opens_the_viewer(self) -> None:
         rc, out = self._run()
@@ -2597,6 +2658,7 @@ class TestConfigSafety(unittest.TestCase):
             mock.patch.dict("os.environ", env, clear=True),
             mock.patch("pathlib.Path.home", return_value=self.home),
             mock.patch("parlens.config._repo_root", return_value=None),  # as if pip-installed
+            mock.patch("parlens.shortcut.menu_to_offer", return_value=None),  # `init` must not touch the real menu
         ):
             patcher.start()
             self.addCleanup(patcher.stop)

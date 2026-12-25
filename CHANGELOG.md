@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### New
+
+- `parlens init` offers to add Parlens to the Start menu (Windows), `Applications` (macOS) or the application menu (Linux). If you already have Parlens, run `parlens shortcut` once instead.
+
 ## 2.8.0
 
 ### New

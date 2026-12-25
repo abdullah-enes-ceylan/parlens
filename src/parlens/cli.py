@@ -105,6 +105,19 @@ def _cmd_allow(args: argparse.Namespace) -> int:
     return 0
 
 
+def _wants_shortcut() -> bool:
+    from .shortcut import menu_to_offer
+
+    menu = menu_to_offer()
+    if menu is None:
+        return False
+    try:
+        return input(f"Add Parlens to your {menu}? [Y/n]: ").strip().lower() not in {"n", "no"}
+    except EOFError:  # a script that answers only the questions of older versions
+        print()
+        return False
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
     if not 1 <= args.port <= 65535:
         raise ConfigError(f"--port must be between 1 and 65535, not {args.port}.")
@@ -121,6 +134,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         roots = [r.strip() for r in args.roots if r.strip()] if args.roots is not None else existing_defaults
         enable_npm = not args.no_npm
         port = args.port
+        add_shortcut = False
     else:
         prompt = (
             f"Allowed root folders (comma-separated) [{', '.join(existing_defaults)}]: "
@@ -136,6 +150,7 @@ def _cmd_init(args: argparse.Namespace) -> int:
         if port_raw and (not port_raw.isdecimal() or not 1 <= port <= 65535):
             print(f"Invalid port {port_raw!r} (must be 1-65535); using {args.port}.")
             port = args.port
+        add_shortcut = _wants_shortcut()
 
     # Absolute: a relative folder would mean another place wherever Parlens is started.
     resolved_roots: list[str] = []
@@ -177,6 +192,12 @@ def _cmd_init(args: argparse.Namespace) -> int:
     print(f"\nSaved config to: {target}")
     if not roots:
         print("No folder is allowed yet; add one with `parlens allow <folder>`.")
+    if add_shortcut:
+        from .shortcut import shortcut_command
+
+        os.environ["PARLENS_CONFIG"] = str(target)  # the shortcut keeps the config made here
+        print()
+        shortcut_command()  # says itself what went wrong; the config is saved either way
 
     print("\nNow add Parlens to the app you use, then restart that app:")
     # Parlens only finds the default path by itself
