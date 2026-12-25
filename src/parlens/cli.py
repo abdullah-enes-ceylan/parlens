@@ -24,6 +24,7 @@ from .config import (
     default_config_home,
     env,
     find_config_file,
+    find_program,
     load_config,
     only_this_computer,
     others_can_open,
@@ -425,7 +426,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
         print("Allowed roots : MISSING (no existing directories configured)")
         ok = False
 
-    npm_path = shutil.which("npm")
+    npm_path = find_program("npm")
     npm_status = f"OK ({npm_path})" if npm_path else "not found"
     print(f"npm tools     : {'enabled' if cfg.enable_npm_tools else 'disabled'} ({npm_status})")
 

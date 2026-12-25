@@ -439,6 +439,58 @@ class TestProcesses(unittest.TestCase):
         self.assertFalse(hasattr(mgr, "list_logs"))
         self.assertFalse(hasattr(mgr, "read_log_by_name"))
 
+    def test_an_npm_task_the_client_cancels_is_stopped(self) -> None:
+        from parlens.npm_tools import NpmCall
+
+        mgr = self._npm("import time; print('go', flush=True); time.sleep(60)")
+        folder, call, errors = self._project("p"), NpmCall(), []
+
+        def run() -> None:
+            try:
+                mgr.run(folder, "build", call)
+            except BridgeError as e:
+                errors.append(str(e))
+
+        thread = threading.Thread(target=run)
+        thread.start()
+        self.assertTrue(_wait_for(lambda: call.proc is not None))
+        mgr.cancel(call)
+        thread.join(15)
+        self.assertFalse(thread.is_alive())
+        self.assertIn("cancelled", errors[0])
+        self.assertEqual(mgr._running, {})  # and can be started again
+        gone = NpmCall()
+        mgr.cancel(gone)  # before npm was started
+        with self.assertRaises(BridgeError):
+            mgr.run(folder, "test", gone)
+
+    def test_cancelling_the_npm_tool_reaches_the_task(self) -> None:
+        import anyio
+        from mcp import Client
+        from parlens import npm_tools, server
+
+        cfg = BridgeConfig(allowed_roots=[self.root], log_dir=self.root / "logs", enable_npm_tools=True, viewer_port=_free_port())
+        started, stopped = threading.Event(), threading.Event()
+
+        def run(self, folder, task, call=None):
+            started.set()
+            stopped.wait(20)
+            return "ok"
+
+        async def check() -> None:
+            mcp, runner, *_ = server.create_server(cfg)
+            self.addCleanup(runner.cleanup_all)
+            async with Client(mcp) as client:
+                async with anyio.create_task_group() as tg:
+                    tg.start_soon(client.call_tool, "npm_run", {"folder": str(self.root), "task": "build"})
+                    await anyio.to_thread.run_sync(started.wait, 10)
+                    tg.cancel_scope.cancel()
+                self.assertTrue(await anyio.to_thread.run_sync(stopped.wait, 10))
+
+        with mock.patch.object(npm_tools.NpmManager, "run", run), \
+                mock.patch.object(npm_tools.NpmManager, "cancel", lambda self, call: stopped.set(), create=True):
+            anyio.run(check)
+
     def test_the_same_npm_task_does_not_run_twice_at_once(self) -> None:
         mgr = self._npm("import time; time.sleep(1.5); print('done')")
         proj, results = self._project("p"), []
@@ -2777,6 +2829,59 @@ class TestWatchdog(unittest.TestCase):
         self.assertLess(time.monotonic() - started, 15)
         self.assertIn("no output for 1s", str(ctx.exception))
 
+    def test_programs_are_not_taken_from_the_current_folder(self) -> None:
+        # MCP clients start Parlens inside the project, which may be anybody's.
+        from parlens.backends import discover_claude_path
+        from parlens.config import discover_agy_path, find_program
+
+        project, tools = self.root / "project", self.root / "tools"
+        for folder in (project, tools):
+            folder.mkdir()
+        names = [f"{n}{ext}" for n in ("agy", "tool") for ext in ("", ".exe", ".cmd")]
+        for name in names:
+            (project / name).write_text("planted", encoding="utf-8")
+            (project / name).chmod(0o755)
+        env = {k: v for k, v in os.environ.items() if k.lower() not in ("nodefaultcurrentdirectoryinexepath", "path")}
+        here = os.getcwd()
+        self.addCleanup(os.chdir, here)
+        os.chdir(project)
+        with mock.patch.dict(os.environ, {**env, "PATH": str(tools), "HOME": str(tools), "USERPROFILE": str(tools), "LOCALAPPDATA": str(tools)}, clear=True):
+            self.assertIsNone(find_program("tool"))
+            self.assertIsNone(discover_agy_path(None))
+            self.assertIsNone(discover_agy_path("agy"))
+            self.assertIsNone(discover_claude_path("tool"))
+            wanted = tools / ("tool.cmd" if sys.platform == "win32" else "tool")
+            wanted.write_text("x", encoding="utf-8")
+            wanted.chmod(0o755)
+            self.assertEqual(Path(find_program("tool") or "").resolve(), wanted)
+            self.assertEqual(Path(discover_claude_path("tool") or "").resolve(), wanted)
+        os.chdir(here)
+
+    @unittest.skipUnless(sys.platform == "win32", "Windows only")
+    def test_an_agent_is_stopped_also_when_taskkill_fails(self) -> None:
+        from parlens import runner as r
+        from parlens.processes import start_tracked
+
+        for error in (subprocess.TimeoutExpired("taskkill", 10), OSError("no taskkill")):
+            for start in (start_tracked, subprocess.Popen):
+                with self.subTest(error=type(error).__name__, start=start.__name__):
+                    proc = start(self._py("import time; time.sleep(60)"), **r.popen_platform_kwargs())
+                    self.addCleanup(proc.kill)
+                    with mock.patch.object(r.subprocess, "run", side_effect=error) as run:
+                        r.kill_process_tree(proc)
+                    self.assertTrue(os.path.isabs(run.call_args[0][0][0]))
+                    self.assertIsNotNone(proc.poll())
+
+    def test_an_answer_is_kept_if_the_agent_closes_its_output_but_does_not_end(self) -> None:
+        from parlens.runner import exec_stream
+
+        code = "import os, time; print('answer', flush=True); os.close(1); os.close(2); time.sleep(40)"
+        python = getattr(sys, "_base_executable", None) or sys.executable  # a venv's own keeps the output open
+        for answered in (True, False):
+            with self.subTest(answered=answered), mock.patch("parlens.runner.EXIT_GRACE_S", 0.5):
+                rc, out, _ = exec_stream([python, "-c", code], self.root, label="agy", answered=lambda: answered)
+                self.assertEqual((rc == 0, out.strip()), (answered, "answer"))
+
     def test_shared_exec_stream_stdin_and_cancel(self) -> None:
         from parlens.runner import exec_stream
 
@@ -4052,6 +4157,43 @@ class TestViewerPage(unittest.TestCase):
             block = re.search(r"themeNames: \{(.*?)\}", self._texts_block(lang))[1]
             self.assertEqual(re.findall(r"(\w+):", block), list(self.THEMES))
         self.assertIn('id="themeDialog"', self.page)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_room_actions_and_drafts_stay_with_their_room(self) -> None:
+        def part(start: str, end: str) -> str:
+            at = self.page.index(start)
+            return self.page[at:self.page.index(end, at)]
+
+        js = "\n".join([
+            "const state = { selectedRoom: 'a', rooms: [{room_id: 'a', name: 'A'}, {room_id: 'b', name: 'B'}], roomTarget: 'all' };",
+            "const el = () => ({ value: '' }); const els = { roomInput: el(), roomRenameBtn: {}, roomDeleteBtn: {} };",
+            "const posted = []; let failing = '';",
+            "const post = async (path, body) => { posted.push([path, body]); return { error: failing }; };",
+            "const roomPath = (room, action) => room + '/' + action; const t = k => k, ta = (k, n) => k + ' ' + n;",
+            "const renderRoomMembers = () => {}, setRoomMenuOpen = () => {}, notify = () => {}, typedTargets = () => null;",
+            "const loadRooms = async () => {}, loadRoomMessages = async () => {}, renderRoomFeed = () => {};",
+            "let during = () => {}; const ask = async () => { during(); return 'new name'; };",
+            part("// The text that was typed but not sent", "// Draws everything about the open room"),
+            part("async function sendRoomMessage()", "els.roomSendBtn.onclick"),
+            part("async function changeRoom(", 'els.roomInput.addEventListener("keydown"'),
+            """(async () => {
+              const out = {};
+              during = () => showRoom('b');  // the room was deleted in another window while the question was open
+              await els.roomDeleteBtn.onclick(); showRoom('a'); await els.roomRenameBtn.onclick();
+              out.paths = posted.map(p => p[0]); during = () => {};
+              showRoom('a'); els.roomInput.value = 'for a'; showRoom('b'); out.inB = els.roomInput.value;
+              els.roomInput.value = 'for b'; showRoom('a'); out.backInA = els.roomInput.value;
+              failing = 'no'; const sending = sendRoomMessage(); showRoom('b'); await sending;
+              out.bAfter = els.roomInput.value; showRoom('a'); out.aAfter = els.roomInput.value;
+              failing = ''; await sendRoomMessage(); showRoom('b'); showRoom('a'); out.sent = els.roomInput.value;
+              console.log(JSON.stringify(out));
+            })();""",
+        ])
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        self.assertEqual(json.loads(out), {
+            "paths": ["a/delete", "a/rename"], "inB": "", "backInA": "for a",
+            "bAfter": "for b", "aAfter": "for a", "sent": "",
+        })
 
     def test_a_message_names_only_who_wrote_it(self) -> None:
         # Not "Claude -> Antigravity": whom it is for is in the details.
@@ -6705,6 +6847,18 @@ class TestRoomTurnOrder(RoomSettingsCase):
         self.assertEqual(started[-1], "agy")
         with self.assertRaises(BridgeError):
             self.rm.cancel_room(rid, "codex")  # not in this room
+
+    def test_stopping_an_agent_before_it_began_a_message(self) -> None:
+        rid = self._writers_room()
+        started = self._record_starts()
+        self.rm.post_user_message(rid, "@agy first")
+        self.rm.post_user_message(rid, "@all add tests")
+        self.rm.cancel_room(rid, "agy")
+        self.assertEqual(started, ["agy"])  # agy may still be writing: Claude waits until it has ended
+        self.rm._finish_turn(rid, "agy", failed=True)
+        self.assertEqual(started, ["agy", "claude"])
+        prompt, _ = self.rm._build_room_context(rid, for_agent="Claude", own_sender="claude")
+        self.assertNotIn("went first", prompt)  # it never worked on this message
 
     def test_stopping_the_first_writer_lets_the_next_one_go_on(self) -> None:
         for waiting_only in (False, True):

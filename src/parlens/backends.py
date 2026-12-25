@@ -9,13 +9,12 @@ from __future__ import annotations
 import json
 import os
 import re
-import shutil
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import IS_WINDOWS
+from .config import IS_WINDOWS, configured_program, find_program
 from .processes import agent_env
 
 # Agent id -> the name people see. Logged events carry the id as `agent`; older ones have none
@@ -305,13 +304,7 @@ CLAUDE_READ_ONLY = (
 
 def _find_cli(name: str, configured: str | None, candidates: list[Path]) -> str | None:
     """The configured program, else the one on PATH, else the first usual place that has it."""
-    if configured:
-        p = Path(configured).expanduser()
-        if p.is_file():
-            return str(p)
-        if found := shutil.which(configured):
-            return found
-    if found := shutil.which(name):
+    if found := configured_program(configured) or find_program(name):
         return found
     return next((str(c) for c in candidates if c.is_file()), None)
 

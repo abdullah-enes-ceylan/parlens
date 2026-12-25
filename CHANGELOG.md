@@ -6,6 +6,19 @@
 
 - Viewer: in the theme Plain, the buttons below the menu (Themes, Auto-scroll and the language) have a border.
 
+### Security
+
+- Windows: Parlens looked for `git`, `npm`, `agy`, `claude`, `codex` and `taskkill` in the current folder first. MCP clients start it inside the open project, so a project from somebody else could have run a program of its own that way. Update if you open projects you don't know.
+
+### Fixed
+
+- Stop and the watchdog had no effect on Windows if its `taskkill` hung or failed; the agent went on working.
+- Antigravity's finished answer was lost if the program then took more than 30 seconds to end.
+- Viewer: confirming "Delete" or "Rename" could change another room, if the room had been deleted in another window while the question was open.
+- Viewer: text you had typed in a room but not sent moved along to the next room you opened. It now stays with its room.
+- Rooms: after stopping one agent, the next one was told that it "went first but did not finish", also for a message it had never begun, and could start while the stopped one was still ending.
+- `npm_run`: cancelling the call now stops npm. It went on for up to ten minutes, and the same task could not be started again.
+
 ## 3.0.1
 
 ### Changed

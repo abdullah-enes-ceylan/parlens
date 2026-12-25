@@ -24,7 +24,7 @@ from . import __version__
 from .backends import AGENT_NAMES
 from .caller import UNKNOWN_NAME, caller_from_context
 from .config import BridgeConfig, ConfigError, load_config
-from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
+from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmCall, NpmManager
 from .processes import NESTED_TEXT
 from .room import ADDRESSING_RULE, quote_labels, room_members, speaker_label
 from .service import ServiceClient, load_or_create_token
@@ -735,7 +735,8 @@ def create_server(
             """
             if runner.nested():
                 raise ToolError(NESTED_TEXT)
-            return await _in_thread(npm_mgr.run, folder, task)
+            call = NpmCall()
+            return await _in_thread(npm_mgr.run, folder, task, call, on_cancel=lambda: npm_mgr.cancel(call))
 
         @mcp.tool()
         def npm_log(folder: str, task: str, lines: int = NPM_LOG_TAIL_DEFAULT) -> str:

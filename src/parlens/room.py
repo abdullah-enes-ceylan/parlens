@@ -1274,6 +1274,7 @@ class RoomManager:
         """Stop the room's running turns and drop queued ones (Stop means stop); with `agent`, only its own."""
         if agent is not None and agent not in self.get_room(room_id)["members"]:
             raise BridgeError(f"{agent!r} is not in this room.")
+        idle = False
         with self._lock:
             if agent is None:
                 self._queued.pop(room_id, None)
@@ -1281,18 +1282,21 @@ class RoomManager:
             else:
                 self._queued.get(room_id, {}).pop(agent, None)
                 run = self._running.get(room_id, {}).get(agent)
-                for msg in self._shared.get(room_id, []):
-                    # What its running turn covers is settled when that turn ends (_finish_turn).
+                shared = self._shared.get(room_id, [])
+                for msg in shared:
+                    # What its running turn covers is settled when that turn ends (_finish_turn). On
+                    # the others it never worked, so nobody is told that it went first.
                     if agent in msg.pending and (run is None or msg.seq > int(run["upto"])):
                         msg.pending.remove(agent)
-                        msg.done.append((agent, True))
+                self._shared[room_id] = [msg for msg in shared if msg.pending]
+                idle = run is None
             job_ids = [job for (rid, a), job in self._jobs.items() if rid == room_id and agent in (None, a)]
             for a, busy in self._busy.get(room_id, {}).items():
                 if busy and agent in (None, a):
                     self._turn_cancel.setdefault((room_id, a), threading.Event()).set()
         for job_id in job_ids:
             self.runner.cancel_job(job_id)
-        if agent is not None:
+        if agent is not None and idle:  # else when its turn has ended: until then it may still write
             self._start_ready(room_id)  # somebody may have waited for it
 
     def live_snapshot(self, room_id: str, members: Iterable[str]) -> dict[str, Any]:

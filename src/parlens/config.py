@@ -96,18 +96,35 @@ def default_config_home() -> Path:
     return home
 
 
+def find_program(name: str) -> str | None:
+    """shutil.which, but never from the current folder.
+
+    MCP clients start Parlens inside the project that is open, and Windows looks there first: a
+    project from somebody else could bring its own `git.cmd` or `claude.exe`.
+    """
+    folders = [p for p in os.environ.get("PATH", "").split(os.pathsep) if os.path.isabs(p.strip('"'))]
+    if not IS_WINDOWS:
+        return shutil.which(name, path=os.pathsep.join(folders))
+    endings = [e for e in os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(";") if e]
+    if name.lower().endswith(tuple(e.lower() for e in endings)):
+        endings = [""]
+    files = (os.path.join(folder.strip('"'), name + ending) for folder in folders for ending in endings)
+    return next((f for f in files if os.path.isfile(f)), None)
+
+
+def configured_program(value: str | None) -> str | None:
+    """The program the config names: a path, or a name to look up."""
+    if not value:
+        return None
+    path = Path(value).expanduser()
+    if path.name == str(path):  # only a name: a file of that name in the current folder isn't meant
+        return find_program(value)
+    return str(path) if path.is_file() else None
+
+
 def discover_agy_path(configured: str | None = None) -> str | None:
     """Locate the Antigravity CLI (`agy`) binary across Windows, macOS, and Linux."""
-    if configured:
-        expanded = Path(configured).expanduser()
-        if expanded.is_file():
-            return str(expanded)
-        found = shutil.which(configured)
-        if found:
-            return found
-
-    found = shutil.which("agy")
-    if found:
+    if found := configured_program(configured) or find_program("agy"):
         return found
 
     candidates: list[Path] = []

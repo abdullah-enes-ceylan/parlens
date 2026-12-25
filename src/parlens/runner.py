@@ -96,6 +96,8 @@ PLAN_MODE_DENY = ("write_file(*)", "command(*)", "mcp(*)")
 # How long to wait for the rest of the output once an agent has ended. A program it left running
 # (a dev server) keeps the output open for as long as it runs.
 OUTPUT_GRACE_S = 2.0
+# How long an agent that has closed its output may take to end.
+EXIT_GRACE_S = 30.0
 # A finished job's result can be fetched for this long, counted from its end.
 JOB_RETENTION_S = 3600
 
@@ -261,9 +263,11 @@ def exec_stream(
             else:
                 err_parts.append(raw)
         try:
-            proc.wait(timeout=30)
+            proc.wait(timeout=EXIT_GRACE_S)
         except subprocess.TimeoutExpired:
             kill_process_tree(proc)
+            if answered():
+                return 0, "".join(out_parts), "".join(err_parts)
     except BaseException:
         kill_process_tree(proc)
         raise
@@ -349,14 +353,21 @@ def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
     """
     try:
         if IS_WINDOWS:
-            if proc.poll() is None:
-                subprocess.run(
-                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                    capture_output=True,
-                    shell=False,
-                    timeout=10,
-                )
+            try:
+                if proc.poll() is None:
+                    # With its path: Windows would look for it in the current folder first.
+                    taskkill = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "taskkill.exe")
+                    subprocess.run(
+                        [taskkill, "/PID", str(proc.pid), "/T", "/F"],
+                        capture_output=True,
+                        shell=False,
+                        timeout=10,
+                    )
+            except (OSError, subprocess.TimeoutExpired) as e:
+                log.warning("taskkill failed for pid=%s: %s", proc.pid, e)
             stop_tracked(proc)
+            if proc.poll() is None:
+                proc.kill()
         else:
             _kill_group(proc)
         proc.wait(timeout=10)

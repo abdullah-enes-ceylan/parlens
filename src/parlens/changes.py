@@ -7,13 +7,14 @@ enough: a shell command changes files too, and without git there is nothing else
 from __future__ import annotations
 
 import os
-import shutil
 import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
 from typing import Any, Iterator
+
+from .config import find_program
 
 MAX_FILES = 20_000  # in larger folders nothing is listed, rather than making every task wait
 MAX_S = 2.0
@@ -31,7 +32,7 @@ class _TooMuch(Exception):
 
 def _git_files(folder: Path) -> list[str] | None:
     """The files git knows or would add; None if git can't say."""
-    git = shutil.which("git")
+    git = find_program("git")
     if not git:
         return None
     try:

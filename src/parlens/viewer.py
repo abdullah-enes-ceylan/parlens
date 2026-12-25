@@ -3596,14 +3596,14 @@ async function loadRooms() {
       els.roomFolderInput.value = state.roomCaps.allowed_roots[0];
     }
     if (!state.rooms.length) {
-      state.selectedRoom = null;
+      showRoom(null);
       state.roomMessages = [];
       state.roomMeta = null;
       roomChanged();
       return;
     }
     if (!state.selectedRoom || !state.rooms.some(rm => rm.room_id === state.selectedRoom)) {
-      state.selectedRoom = state.rooms[0].room_id;
+      showRoom(state.rooms[0].room_id);
     }
     renderSidebar();
     await loadRoomMessages();
@@ -3619,7 +3619,7 @@ async function loadRoomMessages() {
     const since = known.length ? known[known.length - 1]._seq : 0;
     const r = await fetch(`/api/rooms/${encodeURIComponent(room)}/messages?since_seq=${since}`);
     if (r.status === 404 && state.selectedRoom === room) {  // deleted, maybe in another window
-      state.selectedRoom = null;
+      showRoom(null);
       loadRooms();
       return;
     }
@@ -3641,6 +3641,15 @@ async function loadRoomMessages() {
     updateRoomLive();
   } catch (_) {}
 }
+// The text that was typed but not sent stays with its room.
+const roomDrafts = new Map();
+function showRoom(id) {
+  if (id === state.selectedRoom) return;
+  if (state.selectedRoom) roomDrafts.set(state.selectedRoom, els.roomInput.value);
+  state.selectedRoom = id;
+  els.roomInput.value = roomDrafts.get(id) || "";
+  renderRoomMembers();
+}
 // Draws everything about the open room; each part only if it changed.
 function roomChanged() {
   if (state.tab !== "room") return;
@@ -3655,7 +3664,7 @@ function roomChanged() {
 async function openRoom(id) {
   setNavOpen(false);
   if (id === state.selectedRoom) return;
-  state.selectedRoom = id;
+  showRoom(id);
   state.roomOpenAgent = "";
   renderSidebar();
   await loadRoomMessages();
@@ -3944,7 +3953,7 @@ async function createRoom() {
   if (error) { notify(error); return; }
   openRoomForm(false);
   els.roomNameInput.value = "";
-  state.selectedRoom = data.room_id;
+  showRoom(data.room_id);
   await loadRooms();
   els.roomInput.focus();
 }
@@ -3954,15 +3963,17 @@ for (const input of [els.roomNameInput, els.roomFolderInput]) {
 }
 
 async function sendRoomMessage() {
-  const text = els.roomInput.value.trim();
-  if (!text || !state.selectedRoom) return;
+  const text = els.roomInput.value.trim(), room = state.selectedRoom;
+  if (!text || !room) return;
   els.roomInput.value = "";
   renderRoomMembers();
   // Names typed with @ decide, unless the message is a note.
   const target = typedTargets(text) && state.roomTarget !== "none" ? null : state.roomTarget || "none";
-  const { error } = await post(roomPath(state.selectedRoom, "messages"), { text, target });
+  const { error } = await post(roomPath(room, "messages"), { text, target });
   if (error) {  // not sent: give the text back instead of losing it
-    els.roomInput.value = els.roomInput.value ? `${text}\n${els.roomInput.value}` : text;
+    const back = (now) => now ? `${text}\n${now}` : text;
+    if (room === state.selectedRoom) els.roomInput.value = back(els.roomInput.value);
+    else roomDrafts.set(room, back(roomDrafts.get(room)));  // another room was opened meanwhile
     renderRoomMembers();
     notify(`${t("roomNotSent")} ${error}`);
     return;
@@ -3972,8 +3983,9 @@ async function sendRoomMessage() {
 }
 els.roomSendBtn.onclick = sendRoomMessage;
 
-async function changeRoom(action, body) {
-  const { error } = await post(roomPath(state.selectedRoom, action), body);
+// `room`: the one the question was about. While it is open, another room may take its place.
+async function changeRoom(room, action, body) {
+  const { error } = await post(roomPath(room, action), body);
   if (error) { notify(error); return; }
   await loadRooms();
   renderRoomFeed(true);
@@ -3981,12 +3993,14 @@ async function changeRoom(action, body) {
 const roomName = () => (state.rooms.find(rm => rm.room_id === state.selectedRoom) || {}).name || "";
 els.roomRenameBtn.onclick = async () => {
   setRoomMenuOpen(false);
+  const room = state.selectedRoom;
   const name = await ask(t("roomRenameAsk"), { value: roomName(), ok: t("roomRename") });
-  if (name && name.trim()) changeRoom("rename", { name: name.trim() });
+  if (name && name.trim()) await changeRoom(room, "rename", { name: name.trim() });
 };
 els.roomDeleteBtn.onclick = async () => {
   setRoomMenuOpen(false);
-  if (await ask(ta("roomDeleteAsk", roomName()), { ok: t("roomDelete") })) changeRoom("delete", {});
+  const room = state.selectedRoom;
+  if (await ask(ta("roomDeleteAsk", roomName()), { ok: t("roomDelete") })) await changeRoom(room, "delete", {});
 };
 els.roomInput.addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey) {

@@ -6,14 +6,14 @@ import hashlib
 import logging
 import os
 import re
-import shutil
 import subprocess
 import threading
 import time
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .config import BridgeConfig
+from .config import BridgeConfig, find_program
 from .live import tail_lines
 from .runner import BridgeError, kill_process_tree, popen_platform_kwargs
 
@@ -47,13 +47,21 @@ def extract_local_urls(text: str) -> list[str]:
     return seen
 
 
+@dataclass
+class NpmCall:
+    """One call of NpmManager.run, so that its caller can cancel it."""
+
+    proc: subprocess.Popen[Any] | None = None
+    cancelled: bool = False
+
+
 class NpmManager:
     """Runs allowlisted npm tasks safely inside allowed project folders."""
 
     def __init__(self, config: BridgeConfig, check_folder_fn: Any) -> None:
         self.config = config
         self._check_folder = check_folder_fn
-        self._npm = shutil.which("npm")
+        self._npm = find_program("npm")
         self._procs: dict[tuple[str, str], subprocess.Popen[Any]] = {}  # background tasks
         self._running: dict[tuple[str, str], subprocess.Popen[Any] | None] = {}  # calls in progress
         self._lock = threading.Lock()
@@ -81,7 +89,15 @@ class NpmManager:
         text = tail_lines(path, lines)
         return "(no log)" if text is None else (text or "(empty)")
 
-    def run(self, folder: str, task: str) -> str:
+    def cancel(self, call: NpmCall) -> None:
+        """Stop a task nobody waits for any more. A background task (dev, preview) goes on."""
+        with self._lock:
+            call.cancelled = True
+            proc = call.proc
+        if proc is not None and proc.poll() is None:
+            kill_process_tree(proc)
+
+    def run(self, folder: str, task: str, call: NpmCall | None = None) -> str:
         if task not in NPM_TASKS:
             raise BridgeError(f"Invalid npm task: {task}. Allowed: {sorted(NPM_TASKS)}")
         cwd = self._project(folder)
@@ -92,12 +108,14 @@ class NpmManager:
                 raise BridgeError(f"npm {task} is already running in {cwd}. Wait for it to finish.")
             self._running[slot] = None
         try:
-            return self._run(cwd, task, slot)
+            return self._run(cwd, task, slot, call or NpmCall())
         finally:
             with self._lock:
                 self._running.pop(slot, None)
 
-    def _run(self, cwd: Path, task: str, slot: tuple[str, str]) -> str:
+    def _run(self, cwd: Path, task: str, slot: tuple[str, str], call: NpmCall) -> str:
+        if call.cancelled:
+            raise BridgeError(f"npm {task} was cancelled.")
         args, background = NPM_TASKS[task]
         key = (str(cwd), task)
         log_path = self._log_path(cwd, task)
@@ -155,7 +173,10 @@ class NpmManager:
         except OSError as e:
             raise BridgeError(f"Could not start npm: {e}") from None
         with self._lock:
-            self._running[slot] = proc
+            self._running[slot] = call.proc = proc
+            cancelled = call.cancelled
+        if cancelled:  # while npm was being started
+            kill_process_tree(proc)
         try:
             stdout, stderr = proc.communicate(timeout=NPM_SYNC_TIMEOUT_S)
         except subprocess.TimeoutExpired:
@@ -166,6 +187,8 @@ class NpmManager:
                 pass  # something still holds its output open
             raise BridgeError(f"npm {task} timed out after {NPM_SYNC_TIMEOUT_S}s.") from None
 
+        if call.cancelled:
+            raise BridgeError(f"npm {task} was cancelled.")
         output = (stdout + "\n" + stderr).strip()
         log_path.write_text(output, encoding="utf-8")
         elapsed = time.monotonic() - started
