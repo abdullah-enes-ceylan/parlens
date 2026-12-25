@@ -1,10 +1,14 @@
 # Changelog
 
-## Unreleased
+## 3.2.0
 
 ### Added
 
 - Read-only Antigravity can look into git's history, search the project and list its files. It may still run no command: Parlens runs plain git commands that only read (`git log`, `show`, `diff`, `blame`, `grep`, `ls-files` and a few more) and hands it the output. So `deep_search`, reviews and rooms get answers from Antigravity that needed Claude or Codex before. Searching and listing files work without a git repository too. Needs git 2.31 or newer and a current `agy`.
+
+### Security
+
+- `adversarial_review` with `changes` (new in 3.1.0): a project of a stranger could name another project on your computer as the place of its git history, and the reviewing agent then got parts of that one to read. Parlens now refuses a history that lies outside of the project. Linked worktrees and submodules still work.
 
 ### Fixed
 
