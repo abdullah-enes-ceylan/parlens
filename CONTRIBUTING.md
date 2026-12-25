@@ -1,0 +1,75 @@
+# Contributing
+
+Bug reports, ideas and pull requests are welcome.
+
+- **A fault:** [open an issue](https://github.com/abdullah-enes-ceylan/parlens/issues) with the steps that show it, your system and the output of `parlens doctor`. Check that for private paths first.
+- **A security problem:** please report it privately, see [SECURITY.md](SECURITY.md).
+- **A small fix:** send a pull request.
+- **Something larger, or a new feature:** open an issue first, so that we agree on it before you put work into it.
+
+## Set up
+
+You need Python 3.11 or newer. Some tests also use Git and Node.js, and are skipped without them.
+
+```bash
+git clone https://github.com/abdullah-enes-ceylan/parlens.git
+cd parlens
+python -m venv .venv
+
+# Windows
+.venv\Scripts\activate
+
+# macOS / Linux
+source .venv/bin/activate
+
+pip install -e .
+```
+
+## Run the tests
+
+```bash
+python -m unittest discover -s tests                        # all of them, about two minutes
+python -m unittest tests.test_parlens.TestViewerPage        # one group
+python -m unittest tests.test_parlens -k word_in_its_name   # some of them
+```
+
+They use stand-ins for the agents, so you need no account and they cost no quota. On a pull request, GitHub runs them on Windows and Linux.
+
+## Try your change
+
+Give your checkout its own settings and port, so that it doesn't get in the way of a Parlens you already use:
+
+```bash
+parlens init --non-interactive -o config.json --roots . --port 8790
+parlens service start --open
+parlens service stop
+```
+
+`config.json` and `logs/` stay in the checkout, and Git ignores them. The page is read when the service starts, so restart it after a change: `parlens service restart`.
+
+## Where things are
+
+| File in `src/parlens` | What it does |
+| --- | --- |
+| `server.py` | The MCP tools. |
+| `runner.py` | Starts agents, watches them, stops them, keeps the jobs. |
+| `backends.py` | What is special about each agent: its command line and its output. |
+| `room.py` | Rooms: messages, whose turn it is, what each agent gets to read. |
+| `service.py` | The background service with the viewer and the rooms. |
+| `viewer.py` | The log of all calls, the web server, and the page with its CSS and JavaScript. |
+| `connect.py`, `cli.py` | `parlens connect` and the other commands. |
+
+Most files begin with a few lines on why they work the way they do.
+
+## What to keep in mind
+
+- **Windows, macOS and Linux.** If your change depends on the system, say on which one you tried it.
+- **Few dependencies.** Parlens needs only the MCP SDK. The page is plain HTML, CSS and JavaScript, without a build step.
+- **Read-only stays read-only.** In `plan` mode no agent may change files, and work starts only in allowed folders. A change must not loosen that.
+- **Text from agents is not trusted.** On the page it goes through `escHtml()`.
+- **The page** has three themes (Plain, Soft, Chat) and two languages. Try a change to it in all three themes and on a narrow window, and add new texts in English and Turkish. If you don't speak Turkish, say so in the pull request.
+- **A test for every fix**, one that fails without it.
+- **A line in `CHANGELOG.md`** under "Unreleased" (add the heading if it isn't there), if users will notice the change. Say what is different for them, not how it works inside.
+- Leave the version number alone; it changes with a release.
+
+By contributing you agree that your work is under the [MIT license](LICENSE) of the project.

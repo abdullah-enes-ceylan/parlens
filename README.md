@@ -453,11 +453,9 @@ Run these steps in order (if you used a virtual environment, replace `parlens` w
 
 Please [open an issue](https://github.com/abdullah-enes-ceylan/parlens/issues). The output of `parlens doctor` helps; check it for private paths first.
 
-## Development & Tests
+## Contributing
 
-```bash
-python -m unittest discover -s tests -v
-```
+See [CONTRIBUTING.md](https://github.com/abdullah-enes-ceylan/parlens/blob/main/CONTRIBUTING.md): how to set up a checkout, run the tests and try a change.
 
 ## License
 
