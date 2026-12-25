@@ -5055,7 +5055,7 @@ console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, 
         self.assertIn('els.contentScroll.classList.toggle("fill", tab !== "stream")', HTML_PAGE)
 
         # Messages never get wider than the page, however narrow it is.
-        for theme, width in (("soft", "min(680px, 100%)"), ("chat", "min(640px, calc(100% - 44px))")):
+        for theme, width in (("plain", "min(820px, 88%)"), ("soft", "min(680px, 100%)"), ("chat", "min(640px, calc(100% - 44px))")):
             self.assertIn(f'[data-theme="{theme}"] .card {{', css)
             rule = css[css.index(f'[data-theme="{theme}"] .card {{'):]
             self.assertIn(f"max-width: {width}", rule[:rule.index("}")])
@@ -5064,9 +5064,9 @@ console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, 
         from parlens.viewer import HTML_PAGE
 
         css = HTML_PAGE[HTML_PAGE.index("<style"):HTML_PAGE.index("</style>")]
-        self.assertIn('[data-theme="plain"] .card.side-r > .role { grid-column: 3;', css)
-        self.assertIn('[data-theme="plain"] .card.side-r > .meta { grid-column: 1;', css)
-        for theme in ("soft", "chat"):
+        for theme in ("plain", "soft", "chat"):
+            rule = css[css.index(f'[data-theme="{theme}"] .card {{'):]
+            self.assertIn("background: var(--surface)", rule[:rule.index("}")])  # a box of its own
             self.assertIn(f'[data-theme="{theme}"] .card.side-r {{ align-self: flex-end;', css)
 
 

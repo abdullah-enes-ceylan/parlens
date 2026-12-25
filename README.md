@@ -246,7 +246,7 @@ How the service fits with your MCP client:
 
 Features included in the viewer:
 - Instant incremental SSE stream (no full-file re-reads)
-- Three **themes**, each with its own layout: Plain (dark, dense rows), Soft (light, wide cards) and Chat (dark green, bubbles)
+- Three **themes**, each with its own layout: Plain (dark, plain boxes), Soft (light, wide cards) and Chat (dark green, bubbles)
 - **EN / TR** language switch
 - Live numbers for the open conversation: messages, tokens, average time and errors; cache hits and running tasks when you point at them
 - List of conversations, filters by folder and event, keyboard shortcuts (`/` to search, `Esc` to clear)

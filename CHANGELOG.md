@@ -4,7 +4,7 @@
 
 ### Changed
 
-- Viewer: in the theme Plain, whoever asks (an app, or you in a room) is now on the right and the answers are on the left, as in the other themes.
+- Viewer: in the theme Plain, every message now has a box of its own. Whoever asks (an app, or you in a room) is on the right in blue, the answers are on the left.
 
 ## 3.0.0
 
