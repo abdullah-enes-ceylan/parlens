@@ -32,6 +32,8 @@ from parlens.room import RoomManager, SharedMessage, first_blocked_seq, resolve_
 from parlens.backends import (  # noqa: E402
     AgentCommand,
     AgentOutcome,
+    AgentRequest,
+    AgyStream,
     ClaudeBackend,
     CodexBackend,
     NoReplyError,
@@ -1033,6 +1035,19 @@ class TestProjectTrust(unittest.TestCase):
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
             return main(["trust", *args]), out.getvalue()
 
+    def test_commands_at_the_same_moment(self) -> None:
+        folders = [self.home / "code" / f"p{i}" for i in range(4)]
+        for folder in folders:
+            folder.mkdir()
+        code = ("import sys, time; from parlens import cli; read = cli.read_config_file\n"
+                "def slow(path):\n    data = read(path); time.sleep(0.3); return data\n"
+                "cli.read_config_file = slow; sys.exit(cli.main(sys.argv[1:]))")
+        env = {**os.environ, "PYTHONPATH": str(_SRC)}
+        running = [subprocess.Popen([sys.executable, "-c", code, "trust", str(f), "--config", str(self.config)], env=env,
+                                    stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL) for f in folders]
+        self.assertEqual([p.wait(30) for p in running], [0] * 4)
+        self.assertEqual(sorted(json.loads(self.config.read_text(encoding="utf-8"))["trusted_projects"]), sorted(map(str, folders)))
+
     def test_the_command(self) -> None:
         self.assertIn("none", self._cli()[1])
         rc, out = self._cli(str(self.repo))
@@ -1048,6 +1063,312 @@ class TestProjectTrust(unittest.TestCase):
         self.assertEqual(json.loads(self.config.read_text(encoding="utf-8")), saved)
         self.assertEqual(self._cli("--remove", str(self.repo))[0], 0)
         self.assertEqual(json.loads(self.config.read_text(encoding="utf-8"))["trusted_projects"], [])
+
+
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class TestAgyGit(unittest.TestCase):
+    """Read-only agy may run no command. Parlens runs plain git commands for it (agy_git.py)."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.top = Path(tmp.name).resolve()
+        self.repo = self.top / "p r\u00f6j"
+        self.repo.mkdir()
+        patcher = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        (self.top / "outside.txt").write_text("hunter2 needle\n", encoding="utf-8")
+
+    def _git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.name=Ay\u015fe", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+            cwd=self.repo, check=True, capture_output=True, text=True, encoding="utf-8",
+        ).stdout.strip()
+
+    def _write(self, name: str, text: str) -> None:
+        path = self.repo / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(text.encode("utf-8"))
+
+    def _repo(self) -> None:
+        self._git("init", "-q", "-b", "main")
+        self._write("a.py", "def pay(x):\n    return x\n")
+        self._write("app/b.py", "needle = 1\n")
+        self._git("add", "-A")
+        self._git("commit", "-qm", "Start")
+        self._write("a.py", "def pay(x):\n    return round(x, 2)  # needle\n")
+        self._git("commit", "-qam", "Round to cents")
+
+    def _run(self, command: str, folder: Path | None = None) -> str:
+        from parlens.agy_git import answer
+
+        return answer(command, folder or self.repo)
+
+    def test_what_it_answers(self) -> None:
+        self._repo()
+        self._write("a.py", "def pay(x):\n    return 7\n")
+        for command, expected in (
+            ("git log --oneline -5", "Round to cents"), ("git --no-pager log -n 1 --format='%an: %s'", "Ay\u015fe: Round to cents"),
+            ("git log -L :pay:a.py -n1", "+    return round"), ("git log -S needle --oneline -- a.py", "Round to cents"),
+            ("git log --author Ay\u015fe --since '10 years ago' --stat", "a.py"), ("git log main~1..main -p", "round(x, 2)"),
+            ("git show HEAD", "round(x, 2)"), ("git show HEAD~1:a.py", "return x"), ("git show --stat HEAD^{commit}", "1 file"),
+            ("git diff", "+    return 7"), ("git diff HEAD~1 HEAD -- a.py", "round(x, 2)"), ("git diff --name-only", "a.py"),
+            ("git blame -L1,2 a.py", "Not Committed Yet"), ("git blame HEAD -- app/b.py", "Ay\u015fe"),
+            ("git grep -n needle", "app/b.py:1:needle"), ("git grep -in 'NEEDLE|nothing' -- '*.py'", "(no output)"),
+            ("git grep -E -l 'needle|nothing' HEAD", "HEAD:a.py"), ("git ls-files", "app/b.py"), ("git status --short", "M a.py"),
+            ("git shortlog -sn", "Ay\u015fe"), ("git branch -a", "main"), ("git tag", "(no output)"), ("git branch --list 'ma*'", "main"),
+            (f'git -C "{self.repo}" log --oneline 2>&1', "Start"), (f'git blame "{self.repo / "a.py"}"', "pay"),
+        ):
+            with self.subTest(command):
+                got = self._run(command)
+                self.assertIn("Parlens ran this command", got)
+                self.assertIn(expected, got)
+        self._write("big.txt", "a line of text\n" * 20_000)
+        self._git("add", "-A")
+        self._git("commit", "-qm", "big")
+        got = self._run("git show")
+        self.assertLess(len(got), 70_000)
+        self.assertIn("cut off", got)
+
+    def test_what_it_refuses(self) -> None:
+        self._repo()
+        outside = self.top / "outside.txt"
+        head = self._git("rev-parse", "HEAD")
+        for command in (
+            "git commit -m x", "git push", "git checkout main", "git -c core.pager=x log", "git --exec-path=. log", "git config -l",
+            "git branch new", "git branch -D main", "git tag new", "git tag -d x", "git stash", "git reflog expire --all",
+            "git log --output=pwned", "git log --outp=pwned", "git diff --output pwned", "git diff --ext-diff", "git log -p --textconv",
+            "git show --show-signature", "git log --format=%G?", "git log --pretty=mine", "git log --format %GS",
+            "git grep -O needle", "git grep --open-files-in-pager=sh needle", "git grep -Osh needle", "git grep -f ../outside.txt",
+            "git grep --no-index needle ..", "git diff --no-index a.py ../outside.txt", "git diff a.py ../outside.txt",
+            f'git diff a.py "{outside}"', f'git grep needle -- "{outside}"', "git diff -- a.py //server/share/x", "git ls-files ..",
+            "git blame --contents ../outside.txt a.py", "git blame -S ../outside.txt a.py", "git blame --ignore-revs-file=../outside.txt a.py",
+            "git log --stdin", "git ls-files -X ../outside.txt", "git ls-files --exclude-from=../outside.txt",
+            "git log; echo x", "git log && echo x", "git log | head", "git log > pwned", "git log\necho x", "git -C .. log",
+            "echo x", "cat ../outside.txt", "", "git", "git log 'unclosed", "gitk", "./git log",
+        ):
+            with self.subTest(command):
+                got = self._run(command)
+                self.assertNotIn("Parlens ran this command", got)
+                self.assertIn("denied permission", got)  # so that agy is told to go on, as with its own refusals
+                self.assertNotIn("hunter2", got)
+        self.assertEqual((self._git("rev-parse", "HEAD"), self._git("status", "--short"), self._git("branch", "--list")), (head, "", "* main"))
+
+    def test_only_the_folder_in_a_larger_repository(self) -> None:
+        self._repo()
+        self._write("top.txt", "SECRET needle\n")
+        self._git("add", "-A")
+        self._git("commit", "-qm", "SECRET subject")
+        self._write("app/b.py", "needle = 2\n")
+        self._git("commit", "-qam", "Two")
+        self._write("top.txt", "SECRET changed\n")
+        self._write("app/b.py", "needle = 3\n")
+        app = self.repo / "app"
+        for command, expected in (
+            ("git log --oneline", "Two"), ("git log -p --all", "needle = 2"), ("git diff", "needle = 3"), ("git diff HEAD~1", "needle = 3"),
+            ("git grep needle", "b.py"), ("git ls-files", "b.py"), ("git status --short", "b.py"), ("git blame b.py", "needle"),
+            ("git shortlog", "Two"), ("git log b.py", "Two"), ("git log -L1,1:b.py", "needle"),
+        ):
+            with self.subTest(command):
+                got = self._run(command, app)
+                self.assertIn(expected, got)
+                self.assertNotIn("SECRET", got)
+        for command in ("git show HEAD~1", "git show HEAD:top.txt", "git diff HEAD:top.txt HEAD:app/b.py", "git log -- ../top.txt",
+                        "git grep needle -- ':/'", "git log -- ':(top)top.txt'", "git log -L1,1:../top.txt", "git ls-files ':/'", "git branch -v"):
+            with self.subTest(command):
+                self.assertNotIn("SECRET", self._run(command, app))
+                self.assertIn("denied permission", self._run(command, app))
+
+    def test_a_folder_without_git(self) -> None:
+        self._write("a.py", "needle = 1\n")
+        self._write("sub/\u00f6.txt", "a needle\n")
+        self._write("node_modules/x.js", "needle\n")
+        got = self._run("git grep -n needle")
+        self.assertIn("a.py:1:needle", got)
+        self.assertIn("sub/\u00f6.txt", got)
+        self.assertNotIn("node_modules", got)
+        got = self._run("git ls-files")
+        self.assertIn("sub/\u00f6.txt", got)
+        self.assertNotIn("node_modules", got)
+        self.assertNotIn("a.py", self._run("git ls-files '*.txt'"))
+        self.assertIn("not a git repository", self._run("git log"))
+        for command in ("git grep needle ..", "git grep needle ../outside.txt", "git ls-files .."):
+            self.assertNotIn("hunter2", self._run(command))
+            self.assertIn("denied permission", self._run(command))
+
+    def test_the_projects_settings_start_no_program(self) -> None:
+        self._repo()
+        ran = self.top / "ran.log"
+        run = lambda name: f"sh -c 'echo {name} >> \"{ran.as_posix()}\"; cat'"  # noqa: E731
+        signer = self.top / "signer"
+        signer.write_text(f'#!/bin/sh\necho GPG >> "{ran.as_posix()}"\n', encoding="utf-8", newline="\n")
+        signer.chmod(0o755)
+        for key, value in (
+            ("filter.x.clean", run("CLEAN")), ("filter.x.process", run("PROCESS")), ("diff.external", run("EXTERNAL")),
+            ("diff.x.textconv", run("TEXTCONV")), ("diff.x.command", run("COMMAND")), ("core.fsmonitor", run("FSMONITOR")),
+            ("gpg.program", signer.as_posix()), ("gpg.openpgp.program", signer.as_posix()), ("log.showSignature", "true"), ("format.pretty", "%G? %s"),
+            ("pretty.medium2", "%GS"), ("core.pager", run("PAGER")), ("pager.log", run("PAGERLOG")), ("alias.log", "!" + run("ALIAS")),
+        ):
+            self._git("config", key, value)
+        signed = self._git("cat-file", "commit", "HEAD").replace("\n\n", "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n x\n -----END PGP SIGNATURE-----\n\n", 1)
+        made = subprocess.run(["git", "hash-object", "-t", "commit", "-w", "--stdin", "--literally"], cwd=self.repo, input=signed.encode() + b"\n", capture_output=True, check=True)
+        self._git("update-ref", "refs/heads/main", made.stdout.decode().strip())
+        attributes = self.repo / ".git" / "info" / "attributes"
+        attributes.parent.mkdir(exist_ok=True)
+        attributes.write_text("*.py filter=x diff=x\n", encoding="utf-8")
+        subprocess.run(["git", "-c", "core.fsmonitor=false", "log", "-1"], cwd=self.repo, stdin=subprocess.DEVNULL, capture_output=True, timeout=20)
+        self.assertIn("GPG", ran.read_text(encoding="utf-8"))  # plain git does run them
+        ran.unlink()
+        self._write("a.py", "changed\n")
+        for command in ("git log -p", "git log", "git show", "git diff", "git diff HEAD~1", "git blame a.py", "git status", "git grep x",
+                        "git ls-files -m", "git shortlog", "git log -L1,1:a.py", "git show HEAD:a.py", "git branch -v"):
+            with self.subTest(command):
+                got = self._run(command)
+                self.assertIn("Parlens ran this command", got)
+                self.assertNotIn("hunter2", got)
+                self.assertFalse(ran.exists(), ran.exists() and ran.read_text(encoding="utf-8"))
+        # git would print the first line of this file as an unknown revision.
+        for outside in ((self.top / "outside.txt").as_posix(), "../outside.txt", "~/outside.txt"):
+            self._git("config", "blame.ignoreRevsFile", outside)
+            got = self._run("git blame a.py")
+            self.assertNotIn("hunter2", got)
+            self.assertIn("denied permission", got)
+        if sys.platform != "win32":  # there it needs a special right
+            (self.repo / "linked").symlink_to(self.top / "outside.txt")
+            self._git("config", "blame.ignoreRevsFile", "linked")
+            self.assertNotIn("hunter2", self._run("git blame a.py"))
+        self._write("ignored-revisions", "")
+        self._git("config", "blame.ignoreRevsFile", "ignored-revisions")
+        self.assertIn("changed", self._run("git blame a.py"))
+
+    def _dir_link(self, link: Path, target: Path) -> None:
+        """A folder that is really another one; on Windows a junction, which needs no rights."""
+        if sys.platform == "win32":
+            subprocess.run(["cmd", "/c", "mklink", "/J", str(link), str(target)], check=True, capture_output=True)
+        else:
+            link.symlink_to(target)
+
+    def test_no_history_of_another_project(self) -> None:
+        from parlens.diff import collect
+
+        self._repo()  # somebody's private project
+        self._git("commit", "-q", "--allow-empty", "-m", "PRIVATE subject")
+        private = self.repo / ".git"
+        sha = self._git("rev-parse", "HEAD")
+
+        def trap(name: str) -> Path:
+            folder = self.top / name
+            folder.mkdir()
+            (folder / "a.txt").write_text("x\n", encoding="utf-8")
+            return folder
+
+        file = trap("file")
+        (file / ".git").write_text(f"gitdir: {private.as_posix()}\n", encoding="utf-8")
+        link = trap("link")
+        self._dir_link(link / ".git", private)
+        common, alternate, nested, objects = (trap(n) for n in ("common", "alternate", "nested", "objects"))
+        for folder in (common, alternate, nested, objects):
+            subprocess.run(["git", "init", "-q", "-b", "main", str(folder)], check=True)
+        (common / ".git" / "commondir").write_text(f"{private.as_posix()}\n", encoding="utf-8")
+        (common / ".git" / "HEAD").write_text(f"{sha}\n", encoding="utf-8")
+        for folder, info in ((alternate, alternate / ".git/objects/info"), (nested, nested / "store/info")):
+            info.mkdir(parents=True, exist_ok=True)
+            (info / "alternates").write_text(f"{(private / 'objects').as_posix()}\n", encoding="utf-8", newline="\n")
+        (nested / ".git/objects/info").mkdir(exist_ok=True)
+        (nested / ".git/objects/info/alternates").write_text("../../store\n", encoding="utf-8", newline="\n")
+        shutil.rmtree(objects / ".git/objects")
+        self._dir_link(objects / ".git/objects", private / "objects")
+        for folder in (alternate, nested, objects):
+            (folder / ".git/refs/heads/main").write_text(f"{sha}\n", encoding="utf-8")
+        for folder in (file, link, common, alternate, nested, objects):
+            with self.subTest(folder.name):
+                plain = subprocess.run(["git", "log", "--format=%s"], cwd=folder, capture_output=True, text=True).stdout
+                self.assertIn("PRIVATE", plain)  # git itself follows
+                got = self._run("git log", folder)
+                self.assertNotIn("PRIVATE", got)
+                self.assertIn("outside", got)
+                with self.assertRaisesRegex(BridgeError, "outside"):
+                    collect(folder, "uncommitted", 10_000)
+
+    def test_linked_worktrees_and_submodules_still_work(self) -> None:
+        self._repo()
+        self._git("worktree", "add", "-q", "-b", "other", str(self.top / "tree"))
+        self.assertIn("Round to cents", self._run("git log", self.top / "tree"))
+        whole = self.top / "whole"
+        subprocess.run(["git", "init", "-q", str(whole)], check=True)
+        subprocess.run(["git", "-c", "protocol.file.allow=always", "submodule", "add", "-q", self.repo.as_posix(), "mod"], cwd=whole, check=True, capture_output=True)
+        self.assertIn("Round to cents", self._run("git log", whole / "mod"))
+
+    def test_as_the_hook_agy_starts(self) -> None:
+        from parlens.agy_git import gate
+
+        self._repo()
+        place = gate(self.top / "logs", self.repo)
+        self.assertEqual(gate(self.top / "logs", self.repo), place)
+        self.assertNotEqual(gate(self.top / "logs", self.top), place)
+        (hook,) = json.loads((place / ".agents" / "hooks.json").read_text(encoding="utf-8")).values()
+        (group,) = hook["PreToolUse"]
+        self.assertEqual(group["matcher"], "run_command")
+        command = group["hooks"][0]["command"]
+        rules = "".join(p.read_text(encoding="utf-8") for p in (place / ".agents" / "rules").iterdir())
+        self.assertIn("git grep", rules)
+        env = {**os.environ, "PYTHONPATH": str(_SRC)}
+
+        def call(payload: str) -> dict:
+            done = subprocess.run(command, shell=True, cwd=place / ".agents", input=payload.encode("utf-8"), capture_output=True, env=env, timeout=30)
+            return json.loads(done.stdout)
+
+        def tool(line: object, **more: object) -> str:  # the folder is not taken from what agy says
+            return json.dumps({"cwd": str(self.top), "toolCall": {"name": "run_command", "args": {"CommandLine": line, **more}}})
+
+        got = call(tool("git log -1 --format=%an"))
+        self.assertEqual(got["decision"], "deny")  # always: agy itself must never run it
+        self.assertIn("Ay\u015fe", got["reason"])
+        for payload in (tool("git log", BypassSandbox=True), tool("Remove-Item a.py"), tool(None), "{ broken", "[]", ""):
+            self.assertEqual(call(payload)["decision"], "deny")
+        (place / ".agents" / "folder.json").unlink()
+        self.assertEqual(call(tool("git log"))["decision"], "deny")
+        self.assertNotIn("Round", call(tool("git log"))["reason"])
+
+    def _runner(self, help_text: str = "--print --settings --add-dir") -> AgyRunner:
+        runner = AgyRunner(BridgeConfig(agy_path=sys.executable, allowed_roots=[self.top], log_dir=self.top / "logs"))
+        runner._agy_help = help_text
+        self.addCleanup(runner.cleanup_all)
+        return runner
+
+    def test_when_agy_gets_it(self) -> None:
+        self._repo()
+        runner = self._runner()
+        self.assertTrue(runner.agy_can_look())
+
+        def command(runner: AgyRunner, **req: object) -> list[str]:
+            return runner.agy.command(AgentRequest(prompt="x", folder=self.repo, **req)).cmd
+
+        cmd = command(runner, mode="plan")
+        self.assertIn("agy-git", cmd[cmd.index("--add-dir") + 1])
+        self.assertIn("command(*)", cmd[cmd.index("--settings") + 1])  # the ban stays
+        self.assertNotIn("--add-dir", command(runner, mode="accept-edits"))
+        self.assertNotIn("--add-dir", command(runner, mode="auto"))
+        self.assertNotIn("--add-dir", command(runner, mode="plan", raw_command=True))
+        old = self._runner("--print --settings")
+        self.assertFalse(old.agy_can_look())
+        self.assertNotIn("--add-dir", command(old, mode="plan"))
+        with mock.patch("parlens.runner.find_program", return_value=None):
+            self.assertNotIn("--add-dir", command(self._runner(), mode="plan"))
+
+    def test_an_answer_is_not_an_error(self) -> None:
+        from parlens.agy_git import DONE
+
+        def step(error: str) -> str:
+            return json.dumps({"event": "step_update", "step_update": {"step_type": "tool", "tool_name": "run_command", "state": "ERROR", "error": error}})
+
+        stream = AgyStream()
+        # What git printed may contain anything, also words that would mean a used up quota.
+        self.assertTrue(stream.feed(step(f"tool call denied by pre-tool hook: {DONE}:\nquota exceeded, rate limit"))[1])
+        self.assertIsNone(stream.last_error)
+        stream.feed(step("permission check failed"))
+        self.assertEqual(stream.last_error, "permission check failed")
 
 
 class TestDefaultAgent(unittest.TestCase):
@@ -1128,6 +1449,7 @@ class TestDefaultAgent(unittest.TestCase):
         from mcp import Client
 
         mcp, runner = self._server(agy=True, claude=True)
+        self.assertFalse(runner.agy_can_look())  # an older agy
 
         async def call(tool: str, args: dict) -> None:
             async with Client(mcp) as client:
@@ -1143,7 +1465,13 @@ class TestDefaultAgent(unittest.TestCase):
                         self.assertEqual("git history" in prompt, git)
         for tool in asyncio.run(mcp.list_tools()):
             if tool.name in ("deep_search", "adversarial_review"):
-                self.assertIn("'agy' can't run git", tool.description)
+                self.assertNotIn("'agy' can't run git", tool.description)
+        runner._agy_help = "--print --settings --add-dir"
+        for tool, extra in (("deep_search", {"query": "q"}), ("adversarial_review", {"focus": "f"})):
+            with self.subTest(tool=tool), mock.patch.object(runner, "ask_sync", return_value="ok") as ask:
+                asyncio.run(call(tool, {"folder": str(self.root), "agent": "agy", **extra}))
+                self.assertNotIn("cannot run commands", ask.call_args.kwargs["prompt"])
+                self.assertEqual("git history" in ask.call_args.kwargs["prompt"], tool == "deep_search")
 
     def test_omitted_agent_reaches_first_available_agent(self) -> None:
         import asyncio

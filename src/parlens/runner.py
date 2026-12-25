@@ -22,6 +22,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .backends import (
+    GIT_ANSWER,
     AGENT_NAMES,
     WRITE_MODES,
     AgentCommand,
@@ -43,7 +44,7 @@ from .backends import (
     truncate,
 )
 from .changes import Snapshot, changes_since, changes_text, snapshot
-from .config import IS_WINDOWS, BridgeConfig, env
+from .config import IS_WINDOWS, BridgeConfig, env, find_program
 from .filelock import file_lock
 from .live import HEARTBEAT_S, LiveBoard
 from .permissions import FolderPermissions
@@ -75,7 +76,8 @@ GO_ON_PROMPT = (
     "say what you wanted to do and why{auto}."
 )
 _GO_ON_MODES = {
-    "plan": "This is a read-only run: you may read files with your file tools, but not run commands or change files.",
+    "plan": "This is a read-only run: you may read files with your file tools and use what you were told you can, but "
+    "not run other commands or change files.",
     "accept-edits": "In this run you may read and change files with your file tools; only commands need an approval.",
     "auto": "Go on with the tools you may use.",
 }
@@ -473,6 +475,10 @@ class AgyBackend(Backend):
         if self.runner._agy_is_current():
             if settings := agy_settings(req.mode, req.folder):
                 cmd += ["--settings", json.dumps(settings)]
+            if req.mode == "plan" and req.folder and not req.raw_command and self.runner.agy_can_look():
+                from .agy_git import gate  # it needs this module
+
+                cmd += ["--add-dir", str(gate(self.runner.config.log_dir, req.folder))]
             # Through stdin: a command line is limited to ~32K characters on Windows and
             # visible to every user in the process list on Linux and macOS.
             return AgentCommand(cmd, sent, agent_env())
@@ -1482,7 +1488,7 @@ class AgyRunner:
             if not isinstance(rec, dict):
                 return None
             if str(rec.get("status") or "").upper() == "ERROR" and isinstance(rec.get("error"), str):
-                return rec["error"].strip()
+                return None if GIT_ANSWER in rec["error"] else rec["error"].strip()
             if rec.get("type") != "GENERIC":  # not a tool's result: what is before it is older
                 return None
         return None
@@ -1501,6 +1507,12 @@ class AgyRunner:
                 return True  # an error or nothing, not the help text: as above, and ask again next time
             self._agy_help = out + err
         return "--settings" in self._agy_help
+
+    def agy_can_look(self) -> bool:
+        """Whether read-only agy gets git's history, a search and the list of files (see agy_git.py)."""
+        return bool(
+            self.config.agy_path and self._agy_is_current() and "--add-dir" in (self._agy_help or "") and find_program("git")
+        )
 
     def _literal_prompt(self, prompt: str) -> str:
         """Stop a prompt that starts with "/" from running as an agy slash command.

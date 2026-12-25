@@ -275,7 +275,7 @@ Features included in the viewer:
 | `agy_models` | List available `agy` models (cached, optional `refresh=True`). |
 | `analyze_files` | Offload large file/log/codebase analysis (read-only `plan` mode). |
 | `adversarial_review` | Request an independent second-opinion review of your git changes (`changes`), of code, or of a plan. See [Reviewing your changes](#reviewing-your-changes). |
-| `deep_search` | Delegate repository-wide search and git history archaeology. Like the two above it, it takes an optional `agent` (default `agy`). `agy` can't run git in read-only mode, so choose `claude` or `codex` for the history. |
+| `deep_search` | Delegate repository-wide search and git history archaeology. Like the two above it, it takes an optional `agent` (default `agy`). |
 | `agy_compact` | Compact a long Antigravity conversation before continuing it (saves input tokens). |
 | `agy_conversations` | List recent sessions so your agent can resume one with `conversation_id`. |
 | `agy_stats` | Aggregated token, cache hit, latency, and per-model usage stats. |
@@ -382,7 +382,7 @@ Claude as a target: `ask_agent` runs `claude -p` with your own Claude Code sign-
 
 Read-only for Claude (`plan`, here and in rooms) is enforced by Claude Code itself: it can read files, search, look up the web and run commands that only read, such as `git log`; everything else is refused. Claude's own plan mode is not used, because it lets shell commands write files. Such a run also ignores your Claude Code settings files (your default model, hooks and allow rules), since an allow rule could let writes through.
 
-Read-only for agy (`plan`, here and in rooms) is enforced by agy itself too: it can read files and search, but not change files, run terminal commands (not even `git log`) or use MCP tools, whatever your own agy settings allow. For a task that needs commands, use `auto`.
+Read-only for agy (`plan`, here and in rooms) is enforced by agy itself too: it can read files, but not change files, run terminal commands or use MCP tools, whatever your own agy settings allow. For git's history, for searching (`git grep`) and for the list of files, Parlens steps in: when agy asks for a plain git command that only reads, Parlens runs it and hands over the output, while agy's own ban stays. Only commands and options from a fixed list are run, only inside the given folder, and the project's git settings start no programs. This needs `git` and a current agy; searching and listing files also work in a folder without git. For a task that needs other commands, use `auto`.
 
 Codex as a target: `ask_agent` runs `codex exec` with your own Codex sign-in, in Codex's own sandbox: `read-only` for `plan`, `workspace-write` for `accept-edits` and `auto`. In the sandbox it can run commands but has no network access; with write access it can change files in the folder and the system's temp folder, but not in `.git`, so it can't commit. Your `AGENTS.md` files are read, the rest of your Codex setup is not: `config.toml` (your default model and MCP servers), plugins and `.rules` files. MCP servers run outside the sandbox, and so does a command that a rule allows, which would let a read-only run write files. Without `model` and `effort`, Codex picks its own defaults. If `CODEX_API_KEY` is set, Codex bills that API account instead of your ChatGPT plan; `parlens doctor` says so.
 

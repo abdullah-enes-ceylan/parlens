@@ -31,6 +31,7 @@ from .config import (
     read_config_file,
     write_config_file,
 )
+from .filelock import file_lock
 
 
 def _note_if_home(folder: Path) -> None:
@@ -72,6 +73,17 @@ def _change_folders(args: argparse.Namespace, key: str, refuse: Callable[[Path],
             raise ConfigError(f"Config file not found: {path}")
     else:
         path = find_config_file() or (default_config_home() / "config.json")
+    if not args.folders:
+        data = read_config_file(path) if path.is_file() else {}
+        return path, [str(r) for r in data.get(key) or []], False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with file_lock(path.with_name(f"{path.name}.lock")):  # another such command may run right now
+        return _change_list(args, path, key, refuse)
+
+
+def _change_list(
+    args: argparse.Namespace, path: Path, key: str, refuse: Callable[[Path], str | None],
+) -> tuple[Path, list[str], bool] | None:
     data = read_config_file(path) if path.is_file() else {}
     roots = [str(r) for r in data.get(key) or []]
 

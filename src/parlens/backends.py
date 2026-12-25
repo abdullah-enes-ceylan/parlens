@@ -216,6 +216,11 @@ def describe_step(step: dict[str, Any]) -> str:
     return stype
 
 
+# How the output of a git command begins that Parlens ran for read-only agy (see agy_git.py). It
+# comes as an error of the step, and may contain any text.
+GIT_ANSWER = "Parlens ran this command for you"
+
+
 class AgyStream:
     """Incremental parser for `agy --output-format stream-json` (one JSON event per line)."""
 
@@ -251,6 +256,9 @@ class AgyStream:
             if isinstance(step.get("usage"), dict):
                 self._usage[step.get("step_index")] = step["usage"]
             if isinstance(step.get("error"), str) and step["error"].strip():
+                if GIT_ANSWER in step["error"]:
+                    self.steps += 1
+                    return describe_step(step), True
                 self.last_error = step["error"].strip()
             elif str(step.get("state") or "").upper() in ("ERROR", "FAILED"):
                 self.last_error = f"{describe_step(step)} failed"

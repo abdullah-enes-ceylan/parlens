@@ -92,22 +92,97 @@ def _named(items: list[str]) -> str:
     return ", ".join(items[:MAX_NAMED]) + (f" and {more} more" if more > 0 else "")
 
 
-class _Git:
-    def __init__(self, folder: Path) -> None:
+OUTSIDE = (
+    "Not possible here: the {} of this project lies outside of its folder, so it could be another project's "
+    "(linked worktrees and submodules are fine)."
+)
+
+
+def _entries(folder: Path) -> list[Path]:
+    try:
+        return list(folder.iterdir())
+    except OSError:
+        return []
+
+
+# Would make git look elsewhere, or start a program.
+GIT_VARIABLES = {"GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+                 "GIT_NAMESPACE", "GIT_EXTERNAL_DIFF", "GIT_COMMON_DIR"}
+
+
+class Git:
+    """git in a folder that may be somebody else's: its settings start no programs.
+
+    top: where the repository begins; None without one (only with need_repository=False)."""
+
+    def __init__(self, folder: Path, need_repository: bool = True) -> None:
         program = find_program("git")
         if not program:
             raise BridgeError("git was not found, so the changes can't be collected. Put them into `target` instead.")
         self.program, self.folder = program, folder
-        self.env = {**os.environ, "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
+        self.top: Path | None = None
+        env = {k: v for k, v in os.environ.items() if k not in GIT_VARIABLES}
+        self.env = {**env, "LC_ALL": "C", "GIT_OPTIONAL_LOCKS": "0", "GIT_TERMINAL_PROMPT": "0",
                     # A project can leave out files and name where to get them: a program, if it likes.
                     "GIT_NO_LAZY_FETCH": "1", "GIT_ALLOW_PROTOCOL": "none"}
-        inside = self.run("rev-parse", "--is-inside-work-tree")
-        if inside.returncode or inside.stdout.strip() != b"true":
+        inside = self.run("rev-parse", "--is-inside-work-tree", "--show-toplevel")
+        lines = inside.stdout.decode("utf-8", "replace").splitlines()
+        if not inside.returncode and lines[:1] == ["true"] and len(lines) > 1:
+            self.top = Path(lines[1]).resolve()
+            self._check_place(self.top)
+        else:
             error = _last_line(inside.stderr)
             if "dubious ownership" in inside.stderr.decode("utf-8", "replace"):
                 raise BridgeError(f"git refuses this folder because it belongs to another user: {folder}")
-            raise BridgeError(f"Can't collect the changes, this is not a git repository: {folder}" + (f" ({error})" if error else ""))
+            if need_repository:
+                raise BridgeError(f"Can't collect the changes, this is not a git repository: {folder}" + (f" ({error})" if error else ""))
         self._start_no_programs()
+
+    def _check_place(self, top: Path) -> None:
+        """The history must be the project's own. A project of a stranger could name another one on
+        this computer as the place of its history or of its objects, and that would be read."""
+        done = self.run("rev-parse", "--absolute-git-dir", "--git-common-dir")
+        places = done.stdout.decode("utf-8", "replace").splitlines()
+        if done.returncode or len(places) != 2:
+            raise BridgeError(f"git can't say where the history of this project is: {_last_line(done.stderr)}")
+        own, common = Path(places[0]).resolve(), (self.folder / places[1]).resolve()
+        if not own.is_relative_to(top):
+            # A linked worktree or a submodule: there the other side names this folder too.
+            if not self._names(own, top):
+                raise BridgeError(OUTSIDE.format("history"))
+            return
+        if not common.is_relative_to(top):
+            raise BridgeError(OUTSIDE.format("history"))
+        stores, seen = [common / "objects"], set()
+        while stores:
+            store = stores.pop()
+            if store in seen:
+                continue
+            seen.add(store)
+            # Links in it, too: git follows them.
+            for path in (store, *_entries(store), *_entries(store / "pack")):
+                if not Path(os.path.realpath(path)).is_relative_to(top):
+                    raise BridgeError(OUTSIDE.format("objects"))
+            try:
+                others = (store / "info" / "alternates").read_text(encoding="utf-8", errors="replace").splitlines()
+            except OSError:
+                continue
+            for other in others:
+                if other.strip() and not other.startswith("#"):
+                    place = os.path.normpath(store / other.strip().strip('"'))
+                    if not Path(place).is_relative_to(top):  # by its name first: it could be another computer
+                        raise BridgeError(OUTSIDE.format("objects"))
+                    stores.append(Path(place))
+
+    def _names(self, own: Path, top: Path) -> bool:
+        """Whether a git folder outside belongs to the folder `top` by its own account."""
+        try:
+            back = (own / "gitdir").read_text(encoding="utf-8").strip()  # a linked worktree: its .git file
+            return (own / back).resolve() == top / ".git"
+        except OSError:
+            pass
+        tree = self.text("config", "--file", str(own / "config"), "core.worktree")  # a submodule
+        return bool(tree) and (own / str(tree)).resolve() == top
 
     def _start_no_programs(self) -> None:
         """Empty the settings that name programs. `git diff` runs a filter's to compare a file.
@@ -115,7 +190,14 @@ class _Git:
         Through the environment: with -c, the name of a filter could contain the "=" that ends it.
         """
         names = self.run("config", "--null", "--name-only", "--get-regexp", r"^filter\..*\.(clean|smudge|process|required)$").stdout
-        settings = {"core.fsmonitor": "false", "core.hooksPath": os.devnull, "core.quotePath": "false"}
+        nothing = str(Path(sys.executable).with_name("no-such-program"))
+        settings = {
+            "core.fsmonitor": "false", "core.hooksPath": os.devnull, "core.quotePath": "false",
+            # Signatures: a format can ask for them, and the project's settings can name that format.
+            "log.showSignature": "false", "format.pretty": "medium",
+            **{f"gpg.{kind}program": nothing for kind in ("", "openpgp.", "x509.", "ssh.")}, "gpg.ssh.defaultKeyCommand": "",
+            "safe.bareRepository": "explicit",
+        }
         settings["parlens.check"] = check = secrets.token_hex(4)
         for name in {os.fsdecode(n) for n in names.split(b"\0") if n}:
             settings[name] = "false" if name.lower().endswith(".required") else ""
@@ -129,7 +211,7 @@ class _Git:
         if self.text("config", "parlens.check") != check:  # an older git ignores all of this without a word
             raise BridgeError("Collecting the changes needs git 2.31 or newer. Update git, or put them into `target` instead.")
 
-    def _options(self) -> dict[str, object]:
+    def options(self) -> dict[str, object]:
         return {
             "cwd": self.folder, "env": self.env, "stdin": subprocess.DEVNULL,
             "creationflags": subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0,
@@ -137,7 +219,7 @@ class _Git:
 
     def run(self, *args: str) -> subprocess.CompletedProcess[bytes]:
         try:
-            return subprocess.run([self.program, "-c", "core.fsmonitor=false", *args], capture_output=True, timeout=MAX_S, **self._options())
+            return subprocess.run([self.program, "-c", "core.fsmonitor=false", *args], capture_output=True, timeout=MAX_S, **self.options())
         except subprocess.TimeoutExpired:
             raise BridgeError(f"git {args[0]} took more than {MAX_S:.0f} s.") from None
         except OSError as e:
@@ -158,7 +240,7 @@ class _Git:
     def diff(self, base: str, keep: int) -> list[_File]:
         """The changed files. Of a file larger than `keep` only the size stays."""
         try:
-            proc = subprocess.Popen([self.program, *DIFF, base, "--", "."], stdout=subprocess.PIPE, stderr=subprocess.PIPE, **self._options())
+            proc = subprocess.Popen([self.program, *DIFF, base, "--", "."], stdout=subprocess.PIPE, stderr=subprocess.PIPE, **self.options())
         except OSError as e:
             raise BridgeError(f"git could not be started: {e}") from None
         errors: list[bytes] = []
@@ -231,7 +313,7 @@ def _read_head(file: _File, head: list[bytes]) -> None:
         file.names.add(file.name)
 
 
-def _base_name(git: _Git) -> str | None:
+def _base_name(git: Git) -> str | None:
     """The default branch, as far as git knows it here."""
     if remote := git.text("symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"):
         return remote.removeprefix("origin/")
@@ -241,13 +323,13 @@ def _base_name(git: _Git) -> str | None:
     return None
 
 
-def _left_at(git: _Git, *others: str) -> str | None:
+def _left_at(git: Git, *others: str) -> str | None:
     """Where HEAD left another branch. Of a local and a remote copy of it, the nearer place."""
     found = {place for other in others if git.commit(other) and (place := git.text("merge-base", "HEAD", other))}
     return min(found, key=lambda place: int(git.text("rev-list", "--count", f"{place}..HEAD") or 0), default=None)
 
 
-def _compare_with(git: _Git, what: str) -> tuple[str | None, str]:
+def _compare_with(git: Git, what: str) -> tuple[str | None, str]:
     """(the commit to compare with, what that is in words). None: there is no commit yet."""
     head = git.commit("HEAD")
     branch = git.text("symbolic-ref", "--quiet", "--short", "HEAD")
@@ -320,7 +402,7 @@ def collect(folder: Path, what: str, room: int) -> Changes:
     what: "auto" (on a branch all since it left the default one, else the uncommitted work),
     "uncommitted", or a commit or branch to compare with.
     """
-    git = _Git(folder)
+    git = Git(folder)
     base, scope = _compare_with(git, what)
     against = base or git.text("hash-object", "-t", "tree", "--stdin") or ""  # of nothing: the empty tree
     found = git.diff(against, room)

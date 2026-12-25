@@ -36,8 +36,8 @@ from .viewer import ViewerStore, start_viewer_in_background
 
 log = logging.getLogger("parlens")
 
-# Read-only agy refuses every command (PLAN_MODE_DENY in runner.py). Sent out for the history, it
-# tried, was refused, and needed another turn to say so.
+# For an agy that doesn't get git from Parlens (see agy_can_look in runner.py). Sent out for the
+# history, it tried, was refused, and needed another turn to say so.
 AGY_NO_GIT = (
     "You cannot run commands, not even git: work from the files. If the answer needs the project's "
     "history or a diff you were not given, say so.\n\n"
@@ -48,8 +48,8 @@ AGY_NO_GIT = (
 MAX_REVIEW_BYTES = 120_000
 
 
-def _review_prompt(changes: Changes, agent: str, focus: str, target: str) -> str:
-    """The prompt for a review of git changes."""
+def _review_prompt(changes: Changes, no_git: bool, focus: str, target: str) -> str:
+    """The prompt for a review of git changes. `no_git`: the agent can't use git."""
     mark = secrets.token_hex(4)  # the changes can't contain the line that ends them
     parts = [
         "Review these changes of the project in the current folder. This is read-only: change nothing. You did not "
@@ -62,11 +62,11 @@ def _review_prompt(changes: Changes, agent: str, focus: str, target: str) -> str
     if target:
         parts.append(f"What to know about the changes:\n{target}")
     parts.append(changes.lead())
-    if agent == "agy":
+    if no_git:
         parts.append("You cannot run commands, not even git. The changes are below; you can open the files themselves.")
     if any(why.startswith("too large") for _, why in changes.left_out):
         parts.append(
-            "What is too large is not below: open those files as far as you need them." if agent == "agy" or not changes.base else
+            "What is too large is not below: open those files as far as you need them." if no_git or not changes.base else
             f"What is too large is not below: look at it with `git diff {changes.base[:12]} -- <file>`."
         )
     parts.append(
@@ -585,7 +585,7 @@ def create_server(
             changes: Which git changes to review: 'auto' (on a branch all its commits and the uncommitted work, on
                 the default branch the uncommitted work), 'uncommitted', or a branch or commit to compare with.
             target: Optional. With `changes`: what to know about them, such as the task. Without: a file path or
-                an inline plan. 'agy' can't run git by itself.
+                an inline plan.
             model: Optional model override (a model of the chosen agent).
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
@@ -602,7 +602,7 @@ def create_server(
                 found = collect(cwd, what, max(0, min(MAX_REVIEW_BYTES, room)))
                 call.lead = found.lead()
                 return runner.ask_sync(
-                    prompt=_review_prompt(found, agent, (focus or "").strip(), about), folder=str(cwd), model=model,
+                    prompt=_review_prompt(found, agent == "agy" and not runner.agy_can_look(), (focus or "").strip(), about), folder=str(cwd), model=model,
                     mode="plan", timeout_s=timeout_s, caller_model=caller_model, tool_name="adversarial_review",
                     effort=effort, agent=agent, call=call, caller=caller,
                 )
@@ -611,12 +611,13 @@ def create_server(
             return await _in_thread(review, on_cancel=lambda: runner.cancel_call(call))
         if not (focus and focus.strip()):
             raise ToolError("Say what to review: `changes` for git changes (e.g. 'auto'), or `focus`.")
+        no_git = agent == "agy" and not await _in_thread(runner.agy_can_look)
         target_block = f"Target / context:\n{target}\n\n" if target else ""
         prompt = (
             "Perform an adversarial, independent technical review (read-only). "
             "Prioritize real bugs, security risks, edge cases, race conditions, and architectural flaws. "
             "Group findings by severity (Critical / High / Medium / Low) with concrete fixes.\n\n"
-            f"{AGY_NO_GIT if agent == 'agy' else ''}{target_block}Review focus:\n{focus}"
+            f"{AGY_NO_GIT if no_git else ''}{target_block}Review focus:\n{focus}"
         )
         return await _ask(
             ctx,
@@ -648,20 +649,20 @@ def create_server(
 
         Args:
             folder: Project directory inside allowed_roots.
-            query: What to trace or investigate across the repository or git history. 'agy' can't run git:
-                choose another agent for the history.
+            query: What to trace or investigate across the repository or git history.
             model: Optional model override (a model of the chosen agent).
             timeout_s: Optional hard time limit in seconds (default: none; the inactivity watchdog applies).
             effort: Optional reasoning effort: none|low|medium|high|xhigh|max. Use low for simple lookups and
                 summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
             agent: Who does it: an installed agent (default: 'agy' when available, otherwise the first available).
         """
+        no_git = agent == "agy" and not await _in_thread(runner.agy_can_look)
         prompt = (
             "Perform a thorough read-only search and investigation across this repository"
-            f"{'' if agent == 'agy' else ' (including git history/diff/blame if relevant)'}. "
+            f"{'' if no_git else ' (including git history/diff/blame if relevant)'}. "
             "Return a concise, evidence-backed summary with exact file paths and symbols"
-            f"{'' if agent == 'agy' else ', and commits'}.\n\n"
-            f"{AGY_NO_GIT if agent == 'agy' else ''}Investigation query:\n{query}"
+            f"{'' if no_git else ', and commits'}.\n\n"
+            f"{AGY_NO_GIT if no_git else ''}Investigation query:\n{query}"
         )
         return await _ask(
             ctx,
