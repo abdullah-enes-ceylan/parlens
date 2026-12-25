@@ -5,6 +5,10 @@
 ### Changed
 
 - Viewer: in the theme Plain, the buttons below the menu (Themes, Auto-scroll and the language) have a border.
+- Viewer: the message box of a room grows with its text.
+- Viewer: a call you cancelled no longer counts as failed in the list of conversations. The filter "Errors & Cancelled" still finds it.
+- Viewer: changing the theme or the language keeps your place in the messages.
+- `parlens autostart` with the Python from the Microsoft Store says that it can't work there. It reported success, but nothing started.
 
 ### Security
 
@@ -22,6 +26,11 @@
 - `parlens connect claude`: if the change failed, the old entry could be gone. It is put back, and there is a copy of the file (`.claude.json.parlens-bak`).
 - `parlens connect codex` stopped with a Python error if `config.toml` had been saved with a byte order mark, as some Windows editors do, or if the entry had unusual settings.
 - `parlens init` offered no app at all if the settings file of one of them could not be read. It now names that file and offers the others.
+- The list of changed files could show untouched files that git ignores as new, if an agent deleted all others or git's own folder.
+- Rooms: the menu of Codex models stayed empty if Codex failed to list them once.
+- `agy_models` and the room settings failed if the first allowed folder was gone, for example on an unplugged drive.
+- The service sent its token to another program that held its port and answered at `/api/health`, and then named the wrong reason for not starting.
+- Viewer: on a phone, the settings of the middle agent of a room were cut off. In the theme Chat, the numbers of a room stayed on the page of the npm logs. Escape in an agent's settings lost the keyboard's place.
 
 ## 3.0.1
 

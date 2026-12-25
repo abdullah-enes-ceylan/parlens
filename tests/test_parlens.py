@@ -1000,6 +1000,12 @@ class TestAutostart(unittest.TestCase):
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, key) as k:
                 self.assertRaises(FileNotFoundError, winreg.QueryValueEx, k, "Parlens")
             self.assertIn("was not on", self._run("--remove", platform="win32")[1])
+            # Windows keeps what a Store app writes there to itself.
+            with mock.patch.object(autostart, "_in_store_app", return_value=True):
+                rc, out = self._run(platform="win32")
+            self.assertEqual(rc, 1)
+            self.assertIn("Microsoft Store", out)
+            self.assertFalse(autostart.is_on())
             # Windows ignores a longer command without a word.
             with mock.patch.object(autostart, "_pythonw", return_value="C:\\" + "x" * 260):
                 rc, out = self._run(platform="win32")
@@ -2193,6 +2199,26 @@ class TestChangedFiles(unittest.TestCase):
         self._git("add", ".")
         self._git("commit", "-qm", "the agent committed it")
         self.assertEqual(changes_since(before, self.proj), self.EXPECTED)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_untouched_ignored_files_are_never_new(self) -> None:
+        from parlens.changes import changes_since, snapshot
+
+        (self.proj / "dist").mkdir()
+        (self.proj / "dist" / "x.js").write_text("x", encoding="utf-8")
+        self._git("init", "-q")
+        (self.proj / ".git" / "info" / "exclude").write_text("dist/\n", encoding="utf-8")
+        before = snapshot(self.proj)
+        for name in ("a.py", "b.py", "sub/c \u00f6.py"):
+            (self.proj / name).unlink()
+        gone = {"deleted": ["a.py", "b.py", "sub/c \u00f6.py"]}
+        self.assertEqual(changes_since(before, self.proj), gone)  # git has nothing left to list
+        (self.proj / ".git").rename(self.root / "moved")
+        self.assertEqual(changes_since(before, self.proj), gone)  # git can't say any more
+        walked = snapshot(self.proj)
+        self._git("init", "-q")
+        (self.proj / ".git" / "info" / "exclude").write_text("dist/\n", encoding="utf-8")
+        self.assertIsNone(changes_since(walked, self.proj))  # the other way round nothing is missing
 
     def test_long_lists_and_large_folders(self) -> None:
         from parlens import changes
@@ -4274,6 +4300,31 @@ class TestViewerPage(unittest.TestCase):
             "bAfter": "for b", "aAfter": "for a", "sent": "",
         })
 
+    def test_the_message_box_grows_and_the_settings_stay_on_the_page(self) -> None:
+        rules = re.findall(r"\.composer textarea \{([^}]*)\}", self.css)
+        self.assertEqual(len(rules), 3)
+        for rule in rules:
+            self.assertNotRegex(rule, r"(?<!-)\bheight: \d")  # a fixed one keeps it at one line
+        narrow = self.css[self.css.index("@media (max-width: 600px)"):]
+        self.assertIn(".agent-bar .rs-agent { position: static; }", narrow)  # so the panel starts at the edge
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_a_change_of_look_or_language_keeps_the_place(self) -> None:
+        start = self.page.index("function keepPlace(")
+        code = self.page[start:self.page.index("\n}\n", start) + 3]
+        js = code + """
+        const list = { children: [] }, box = { scrollTop: 0, clientHeight: 100, getBoundingClientRect: () => ({ top: 10 }) };
+        let heights = [];
+        Object.defineProperty(box, "scrollHeight", { get: () => heights.reduce((a, b) => a + b, 0) });
+        const set = h => { heights = h; list.children = h.map((_, i) => ({ getBoundingClientRect: () => {
+          const top = 10 + heights.slice(0, i).reduce((a, b) => a + b, 0) - box.scrollTop; return { top, bottom: top + heights[i] }; } })); };
+        set([200, 200, 200, 200]); box.scrollTop = 250;
+        keepPlace(box, list, () => set([300, 300, 300, 300])); const middle = box.scrollTop;
+        box.scrollTop = 1100; keepPlace(box, list, () => set([500, 500, 500, 500]));
+        console.log(JSON.stringify([middle, box.scrollTop]));"""
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        self.assertEqual(json.loads(out), [350, 2000])  # the same message at the same height; the end stays the end
+
     def test_a_message_names_only_who_wrote_it(self) -> None:
         # Not "Claude -> Antigravity": whom it is for is in the details.
         block = self.page[self.page.index("function messageHtml("):]
@@ -5191,6 +5242,9 @@ class TestViewerSearch(unittest.TestCase):
         err_page = self.store.conversation_page(kind="ERRORS")
         self.assertEqual(err_page["total"], 4)
         self.assertNotIn(c_ok, [c["key"] for c in err_page["items"]])
+        # "1 failed" in the list only for what failed, as in the numbers above the messages.
+        self.assertEqual({c["key"]: c["errors"] for c in self.store.conversation_page()["items"]},
+                         {c_ok: 0, c_err: 1, c_nr: 1, "turn:t4": 1, "turn:t5": 0})
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_page_search_kpi_and_follow_logic(self) -> None:
@@ -6572,6 +6626,19 @@ class TestRoomMembers(RoomSettingsCase):
             with mock.patch.object(self.runner, "_exec_process", return_value=answer):
                 options = self.rm.room_options(refresh=True)["codex"]
             self.assertEqual((options["available"], options["models"]), (True, []))  # its own default still works
+        with mock.patch.object(self.runner, "_exec_process", return_value=(0, json.dumps(catalog), "")) as run:
+            self.assertEqual(self.rm.room_options()["codex"]["models"], [])  # not on every request
+            with mock.patch("parlens.runner.CODEX_MODELS_RETRY_S", 0):
+                self.assertEqual(len(self.rm.room_options()["codex"]["models"]), 2)  # but not empty for good
+        self.assertEqual(run.call_count, 1)
+
+    def test_models_are_listed_although_the_first_folder_is_gone(self) -> None:
+        cfg = BridgeConfig(agy_path=sys.executable, allowed_roots=[self.root / "unplugged", self.root], log_dir=self.root / "l")
+        runner = AgyRunner(cfg)
+        self.addCleanup(runner.cleanup_all)
+        with mock.patch.object(runner, "_exec_process", return_value=(0, "a\tA", "")) as run:
+            self.assertEqual(runner.list_models(), "a\tA")
+        self.assertTrue(run.call_args.args[1].is_dir())
 
     def test_members_over_http(self) -> None:
         srv = start_viewer_in_background(ViewerStore(self.cfg.log_dir), host="127.0.0.1", port=0, runner=self.runner, room_mgr=self.rm)
@@ -7729,6 +7796,37 @@ class TestService(unittest.TestCase):
         with self.assertRaises(BridgeError) as ctx:
             _bind(self.cfg, "127.0.0.1", self.cfg.viewer_port, lambda: (_ for _ in ()).throw(OSError()), attempts=2)
         self.assertIn("older version", str(ctx.exception))
+
+    def test_the_token_is_not_given_to_another_program(self) -> None:
+        from http.server import BaseHTTPRequestHandler, HTTPServer
+
+        from parlens.service import ServiceClient, _bind, load_or_create_token
+
+        load_or_create_token(self.cfg.log_dir)
+        posted: list[str] = []
+
+        class Other(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                self.send_response(200)
+                self.end_headers()
+                self.wfile.write(b'{"status": "ok", "version": "7"}')
+
+            def do_POST(self) -> None:
+                posted.append(self.headers.get("X-Parlens-Token", ""))
+                self.send_response(404)
+                self.end_headers()
+
+            def log_message(self, *_args: object) -> None:
+                pass
+
+        srv = HTTPServer(("127.0.0.1", self.cfg.viewer_port), Other)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(lambda: (srv.shutdown(), srv.server_close()))
+        self.assertIsNone(ServiceClient(self.cfg).health())
+        with self.assertRaises(BridgeError) as ctx:
+            _bind(self.cfg, "127.0.0.1", self.cfg.viewer_port, lambda: (_ for _ in ()).throw(OSError()), attempts=2)
+        self.assertIn("another program", str(ctx.exception))
+        self.assertEqual(posted, [])
 
     def test_bind_checks_the_port_being_bound_not_config_port(self) -> None:
         import dataclasses

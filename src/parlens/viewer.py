@@ -63,7 +63,7 @@ def _now_hms() -> str:
 
 def _is_error_event(ev: dict[str, Any]) -> bool:
     kind = ev.get("event")
-    if kind in ("error", "cancelled"):
+    if kind == "error":
         return True
     return kind == "response" and bool(ev.get("status")) and ev.get("status") != "SUCCESS"
 
@@ -135,7 +135,7 @@ class _ConvIndex:
     def _new_group(key: str) -> dict[str, Any]:
         return {
             "key": key, "conversation_id": None, "folder": "", "first_ts": "", "last_ts": "",
-            "first_seq": 0, "last_seq": 0, "count": 0, "preview": "", "errors": 0,
+            "first_seq": 0, "last_seq": 0, "count": 0, "preview": "", "errors": 0, "cancelled": 0,
             "fallbacks": 0, "tokens": 0, "cache_tokens": 0, "room": False, "agent": "agy", "spans": [],
         }
 
@@ -154,7 +154,7 @@ class _ConvIndex:
         dst["folder"] = earlier["folder"] or later["folder"]
         if src["last_seq"] > dst["last_seq"]:
             dst["last_seq"], dst["last_ts"] = src["last_seq"], src["last_ts"]
-        for k in ("count", "errors", "fallbacks", "tokens", "cache_tokens"):
+        for k in ("count", "errors", "cancelled", "fallbacks", "tokens", "cache_tokens"):
             dst[k] += src[k]
         dst["room"] = bool(src.get("room") or dst.get("room"))
         dst["spans"] = sorted(src["spans"] + dst["spans"])
@@ -194,6 +194,8 @@ class _ConvIndex:
             g["preview"] = " ".join(str(ev.get("text") or "").split())[:120]
         if _is_error_event(ev):
             g["errors"] += 1
+        if kind == "cancelled":
+            g["cancelled"] += 1
         if kind == "fallback":
             g["fallbacks"] += 1
 
@@ -505,7 +507,7 @@ class ViewerStore:
             if folder_scope:
                 groups = [g for g in groups if _folder_basename(g["folder"]) == folder_scope]
             if kind_scope == "ERRORS":
-                groups = [g for g in groups if g["errors"]]
+                groups = [g for g in groups if g["errors"] or g["cancelled"]]
             elif kind_scope == "FALLBACKS":
                 groups = [g for g in groups if g["fallbacks"]]
 
@@ -1253,7 +1255,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .room-hint { font-size: 13px; color: var(--muted); }
   .composer-row { display: flex; gap: 10px; align-items: flex-end; }
   .composer textarea {
-    flex: 1; min-width: 0; height: 44px; min-height: 44px; max-height: 180px; resize: none; field-sizing: content;
+    flex: 1; min-width: 0; min-height: 44px; max-height: 180px; resize: none; field-sizing: content;
     padding: 9px 14px; border-radius: var(--radius); background: var(--input); border: 1px solid var(--btn-border); font-size: 15px; line-height: 1.5;
   }
   .composer .btn.primary { min-height: 44px; padding: 0 20px; }
@@ -1455,7 +1457,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   [data-theme="soft"] .seg { gap: 6px; }
   [data-theme="soft"] .seg button { min-height: 34px; padding: 0 14px; border-radius: 99px; background: var(--popover); color: var(--text); font-size: 14px; font-weight: 500; }
   [data-theme="soft"] .seg button.active { background: var(--seg-bg); color: var(--seg-fg); }
-  [data-theme="soft"] .composer textarea { height: 48px; min-height: 48px; padding: 11px 18px; background: var(--popover); font-size: 16px; }
+  [data-theme="soft"] .composer textarea { min-height: 48px; padding: 11px 18px; background: var(--popover); font-size: 16px; }
   [data-theme="soft"] .composer .btn.primary { min-height: 48px; padding: 0 24px; }
   [data-theme="soft"] .room-side { gap: 16px; margin-left: 20px; }
   [data-theme="soft"] .room-side section { padding: 18px 20px; border-radius: var(--radius-box); background: var(--main); display: flex; flex-direction: column; gap: 10px; flex-shrink: 0; }
@@ -1550,7 +1552,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
   [data-theme="chat"] .seg { gap: 6px; }
   [data-theme="chat"] .seg button { min-height: 34px; padding: 0 14px; border-radius: 99px; background: var(--btn); color: var(--text); font-size: 14px; }
   [data-theme="chat"] .seg button.active { background: var(--seg-bg); color: var(--seg-fg); font-weight: 500; }
-  [data-theme="chat"] .composer textarea { height: 48px; min-height: 48px; padding: 11px 20px; border-radius: 24px; font-size: 16px; }
+  [data-theme="chat"] .composer textarea { min-height: 48px; padding: 11px 20px; border-radius: 24px; font-size: 16px; }
   [data-theme="chat"] .composer .btn.primary { width: 48px; min-height: 48px; padding: 0; border-radius: 50%; }
   [data-theme="chat"] .composer .btn.primary svg { display: block; width: 20px; height: 20px; }
   [data-theme="chat"] .composer .btn.primary span { display: none; }
@@ -1582,6 +1584,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
     .topbar .btn:not(.icon):not(.destructive) span:not(.pill-count) { display: none; }
     .topbar .btn:not(.icon):not(.destructive) svg { display: block; }
     [data-theme="plain"] .card { max-width: 95%; column-gap: 12px; padding: 10px 12px 11px; }
+    .agent-bar .rs-agent { position: static; }  /* its panel starts at the left edge, not at the agent */
+    .agent-bar .room-settings { position: relative; }
     [data-theme="soft"] .crumb-text { font-size: 20px; }
     [data-theme="soft"] .composer { margin: 0 10px 10px; }
     .log-bar .select { min-width: 0; flex: 1 1 100%; }
@@ -2518,6 +2522,22 @@ function renderMarkdown(md) {
   return out.join("\n").replace(/\u0000CODE(\d+)\u0000/g, (_, idx) => renderCode(codeBlocks[Number(idx)]));
 }
 
+// Do something that changes the height of messages, and show the same ones as before.
+function keepPlace(box, list, change) {
+  const atEnd = box.scrollHeight - box.scrollTop - box.clientHeight < 80;
+  const offset = (el) => el.getBoundingClientRect().top - box.getBoundingClientRect().top;
+  const i = [...list.children].findIndex(el => offset(el) + el.getBoundingClientRect().bottom - el.getBoundingClientRect().top > 0);
+  const from = i < 0 ? 0 : offset(list.children[i]);
+  change();
+  if (atEnd) box.scrollTop = box.scrollHeight;
+  else if (list.children[i]) box.scrollTop += offset(list.children[i]) - from;
+}
+// The messages of the open page and what scrolls them.
+function keepMessagesPlace(change) {
+  if (state.tab === "room") keepPlace(els.roomFeed, els.roomFeed, change);
+  else keepPlace(els.contentScroll, els.stream, change);
+}
+
 // Show `parts` (one HTML string per element) in `box`, touching only the elements that
 // changed. Rebuilding everything would drop the user's text selection, focus and scroll.
 function patchList(box, parts) {
@@ -2876,7 +2896,7 @@ function renderKPIs(eventsForStats) {
     + kpi(count(eventsForStats.length), "kpiMsgs", `${state.convTotal} ${t("sessions")}`)
     + kpi(seconds(average), "kpiLatency", `${state.runningJobsCount} ${t("kpiRunning")}`)
     + kpi(count(errs), "kpiErrors", `${cancelled} ${t("kpiCancelled")}`, errs ? "err" : ""));
-  if (state.tab !== "room") els.sideStats.textContent = fill("sideStream", { t: count(tokens), s: seconds(average).split(" ")[0], n: count(errs) });
+  if (state.tab === "stream") els.sideStats.textContent = fill("sideStream", { t: count(tokens), s: seconds(average).split(" ")[0], n: count(errs) });
 }
 
 function fill(key, values) { return t(key).replace(/\{(\w+)\}/g, (_, k) => values[k]); }
@@ -3285,6 +3305,7 @@ function switchTab(tab) {
   updateLabels();
   renderSidebar();
   if (tab === "logs") {
+    els.sideStats.textContent = "";
     loadNpmLogs();
   } else if (tab === "room") {
     loadRooms();
@@ -3322,7 +3343,8 @@ function optionTags(items, current) {
 
 async function loadRoomOptions(refresh = false) {
   if (state.roomOptionsLoading) return;
-  if (state.roomOptions && !refresh) return;
+  const codex = state.roomOptions?.codex;  // its list can fail once; the server asks again after a while
+  if (state.roomOptions && !refresh && !(codex?.available && !codex.models.length)) return;
   state.roomOptionsLoading = true;
   roomSettingsSig = "";
   renderRoomSettings();
@@ -3349,7 +3371,14 @@ function agentWarning(id) {
 
 // The buttons that choose who a message is for.
 let roomMembersSig = "";
+// The message box is as high as its text, up to its max-height; most browsers do that by themselves.
+function sizeRoomInput() {
+  if (CSS.supports("field-sizing", "content")) return;
+  els.roomInput.style.height = "auto";
+  els.roomInput.style.height = `${els.roomInput.scrollHeight + 2}px`;  // with its border
+}
 function renderRoomMembers() {
+  sizeRoomInput();  // called whenever the text changes
   const members = roomMembers();
   if (state.roomTarget !== "all" && state.roomTarget !== "none" && !members.includes(state.roomTarget)) {
     state.roomTarget = members[0] || "";
@@ -4071,10 +4100,15 @@ els.autoScrollBtn.onclick = () => {
 els.langBtn.onclick = () => {
   state.lang = state.lang === "tr" ? "en" : "tr";
   localStorage.setItem("agy_viewer_lang", state.lang);
-  render();
   // Drawn from what is here, so that it also works while Parlens doesn't answer.
-  if (state.tab === "room") renderRoomFeed(true);
-  if (state.tab === "logs" && state.logText) renderNpmLog();
+  keepMessagesPlace(() => {
+    render();
+    if (state.tab === "room") renderRoomFeed();
+  });
+  if (state.tab === "logs") {
+    renderLogPicker();
+    if (state.logText) renderNpmLog(); else loadNpmLogs();
+  }
   pollPermissions();
 };
 
@@ -4094,9 +4128,7 @@ function renderThemes() {
 function setTheme(theme) {
   state.theme = themeFrom(theme);
   localStorage.setItem("agy_viewer_theme", state.theme);
-  applyTheme();
-  updateLabels();
-  if (state.tab === "room") renderRoomFeed(true); else followStream();  // other heights now
+  keepMessagesPlace(() => { applyTheme(); updateLabels(); });
 }
 els.themeBtn.onclick = () => {
   setNavOpen(false);
@@ -4170,7 +4202,12 @@ document.addEventListener("keydown", (e) => {
     document.activeElement.click();
   } else if (e.key === "Escape") {
     setNavOpen(false);
-    openAgent("");
+    const agent = state.roomOpenAgent;
+    if (agent && els.roomSettings.contains(document.activeElement)) {
+      document.activeElement.blur();  // the settings are not redrawn while a menu of theirs has the focus
+      openAgent("");
+      els.roomSettings.querySelector(`.rs-btn[data-agent="${agent}"]`)?.focus();
+    } else openAgent("");
     if (els.roomMenu.classList.contains("open")) { setRoomMenuOpen(false); els.roomMenuBtn.focus(); }
     if (els.filterPopover.classList.contains("open")) {
       setFilterOpen(false);

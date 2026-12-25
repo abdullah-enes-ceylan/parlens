@@ -12,7 +12,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Any, Iterator
+from typing import Any, Iterable, Iterator
 
 from .config import find_program
 
@@ -22,7 +22,13 @@ MAX_LISTED = 50
 # Without git's ignore rules: folders that programs fill.
 SKIPPED = {".git", ".hg", ".svn", "node_modules", "__pycache__", ".venv", "venv", ".mypy_cache", ".pytest_cache", ".ruff_cache"}
 
-Snapshot = dict[str, tuple[int, int]]
+
+class Snapshot(dict[str, tuple[int, int]]):
+    """File -> its time and size."""
+
+    from_git = False  # git said which files there are, so the ignored ones are missing
+
+
 SIGNS = (("added", "+"), ("changed", "~"), ("deleted", "-"))
 
 
@@ -31,7 +37,7 @@ class _TooMuch(Exception):
 
 
 def _git_files(folder: Path) -> list[str] | None:
-    """The files git knows or would add; None if git can't say."""
+    """The files git knows or would add; None if git can't say."""  # none at all is an answer too
     git = find_program("git")
     if not git:
         return None
@@ -44,8 +50,7 @@ def _git_files(folder: Path) -> list[str] | None:
         )
     except (OSError, subprocess.SubprocessError):
         return None
-    # Nothing at all: maybe the whole folder is ignored by a project above it.
-    return [os.fsdecode(n) for n in done.stdout.split(b"\0") if n] or None if done.returncode == 0 else None
+    return [os.fsdecode(n) for n in done.stdout.split(b"\0") if n] if done.returncode == 0 else None
 
 
 def _all_files(folder: Path) -> Iterator[str]:
@@ -55,13 +60,26 @@ def _all_files(folder: Path) -> Iterator[str]:
         yield from (n if rel == "." else os.path.join(rel, n).replace(os.sep, "/") for n in names)
 
 
-def snapshot(folder: Path) -> Snapshot | None:
-    """Time and size of every file; None if the folder is too large to look through."""
+def snapshot(folder: Path, before: Snapshot | None = None) -> Snapshot | None:
+    """Time and size of every file; None if the folder is too large to look through.
+
+    To compare it with `before`, the files are found in the same way as then: what git ignores
+    would look new otherwise."""
     end = time.monotonic() + MAX_S
-    found: Snapshot = {}
-    names = _git_files(folder)
+    found = Snapshot()
+    names: Iterable[str]
+    if before is None:
+        # Nothing at all: maybe the whole folder is ignored by a project above it.
+        listed = _git_files(folder) or None
+        found.from_git = listed is not None
+        names = _all_files(folder) if listed is None else listed
+    elif before.from_git:
+        listed = _git_files(folder)
+        names = list(before) if listed is None else listed  # git is gone: at least the known files
+    else:
+        names = _all_files(folder)
     try:
-        for i, name in enumerate(_all_files(folder) if names is None else names):
+        for i, name in enumerate(names):
             if i >= MAX_FILES or (i % 200 == 0 and time.monotonic() > end):
                 raise _TooMuch
             try:
@@ -78,7 +96,7 @@ def snapshot(folder: Path) -> Snapshot | None:
 def changes_since(before: Snapshot | None, folder: Path) -> dict[str, Any] | None:
     """{"added": [...], "changed": [...], "deleted": [...], "more": how many are not listed}, or
     None if nothing changed or nobody can tell."""
-    after = snapshot(folder) if before is not None else None
+    after = snapshot(folder, before) if before is not None else None
     if before is None or after is None:
         return None
     # git may list a file only in one of the two, e.g. when .gitignore changed meanwhile.

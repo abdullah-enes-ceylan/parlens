@@ -252,7 +252,7 @@ Features included in the viewer:
 - List of conversations, filters by folder and event, keyboard shortcuts (`/` to search, `Esc` to clear)
 - In a room: its agents with their settings, a **Stop** button for each one that works, and the files they changed
 - One-click **Cancel** button on every running call
-- Long messages are folded; **Copy** and **Details** (model, tool, effort, `conversation_id`) appear when you point at a message
+- Long messages in the live stream can be folded; **Copy** and **Details** (model, tool, effort, `conversation_id`) appear when you point at a message
 - Search and export for the open tab: a conversation or room as `.md`, an npm log as it is (only what the search and filter show)
 - **npm logs** page to inspect `dev` / `preview` / `build` outputs
 

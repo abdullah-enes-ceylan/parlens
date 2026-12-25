@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .config import env, find_config_file
 from .service import _pythonw
-from .shortcut import desktop_entry, user_folder
+from .shortcut import _in_store_app, desktop_entry, user_folder
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
 RUN_NAME = "Parlens"
@@ -52,6 +52,11 @@ def _turn_on(config: Path | None) -> str | None:
     if sys.platform == "win32":
         import winreg
 
+        if _in_store_app():
+            return (
+                "This runs inside a Microsoft Store app (such as the Store's Python), and Windows hides what those add "
+                "there, so nothing would start. Use a Python from python.org or uv."
+            )
         command = subprocess.list2cmdline([
             _pythonw(), "-m", "parlens", "service", "start", "--notify", *(["--config", str(config)] if config else []),
         ])

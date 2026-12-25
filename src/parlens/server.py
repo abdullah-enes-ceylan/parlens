@@ -658,7 +658,7 @@ def create_server(
             """List the shared chat rooms (the user and two or more agents)."""
             rooms = (_wrap(service.call, "GET", "/api/rooms") or {}).get("rooms") or []
             if not rooms:
-                return "No rooms created yet. Create one from the parlens web UI (Group Room tab)."
+                return "No rooms created yet. Create one from the Parlens viewer, under Rooms."
             allowed = [r for r in rooms if _room_allowed(r)]
             hidden = len(rooms) - len(allowed)
             lines = [

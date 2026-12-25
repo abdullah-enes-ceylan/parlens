@@ -192,7 +192,9 @@ class ServiceClient:
             status, data = self._request("GET", "/api/health", timeout=timeout)
         except (OSError, urllib.error.URLError):
             return None
-        return data if status == 200 and isinstance(data, dict) else None
+        # Every Parlens says where its logs are. Another program may have such an address too, and
+        # must not be asked for the port: the request carries the token.
+        return data if status == 200 and isinstance(data, dict) and data.get("log_dir") else None
 
     def viewer_can_ask(self) -> bool:
         """A viewer that shows permission requests answers here and reads the same log_dir."""

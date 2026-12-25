@@ -98,6 +98,8 @@ PLAN_MODE_DENY = ("write_file(*)", "command(*)", "mcp(*)")
 OUTPUT_GRACE_S = 2.0
 # How long an agent that has closed its output may take to end.
 EXIT_GRACE_S = 30.0
+# How long to wait before asking Codex for its models again after it gave none.
+CODEX_MODELS_RETRY_S = 60.0
 # A finished job's result can be fetched for this long, counted from its end.
 JOB_RETENTION_S = 3600
 
@@ -549,6 +551,7 @@ class AgyRunner:
         self._blocked_patterns = config.compiled_blocked_patterns()
         self._executor = ThreadPoolExecutor(max_workers=max_jobs, thread_name_prefix="agy-job")
         self._codex_models: list[str] | None = None
+        self._codex_models_at = 0.0
         self._jobs: dict[str, JobRecord] = {}
         self._jobs_lock = threading.Lock()
         self._cooldowns: dict[str, float] = {}
@@ -1700,8 +1703,7 @@ class AgyRunner:
             return self._models_cache[1]
         if not self.config.agy_path or not Path(self.config.agy_path).is_file():
             raise BridgeError(f"Antigravity CLI (agy) not found: {self.config.agy_path!r}")
-        cwd = self.config.allowed_roots[0] if self.config.allowed_roots else Path.cwd()
-        rc, out, err = self._exec_process([self.config.agy_path, "models"], cwd, 60)
+        rc, out, err = self._exec_process([self.config.agy_path, "models"], Path.home(), 60)
         if rc != 0:
             raise BridgeError(
                 f"agy models failed (exit {rc})\n"
@@ -1740,7 +1742,9 @@ class AgyRunner:
         backend = self.backends.get("codex")
         if not isinstance(backend, CodexBackend):
             return []
-        if self._codex_models is not None and not refresh:
+        if self._codex_models is not None and not refresh and (
+            self._codex_models or time.monotonic() - self._codex_models_at < CODEX_MODELS_RETRY_S
+        ):
             return self._codex_models
         models: list[str] = []
         try:
@@ -1752,7 +1756,7 @@ class AgyRunner:
             models = [str(m["slug"]) for m in listed if not self.is_model_blocked(str(m["slug"]))]
         except (BridgeError, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
             log.warning("no model list from codex: %s", e)
-        self._codex_models = models
+        self._codex_models, self._codex_models_at = models, time.monotonic()
         return models
 
     def cleanup_all(self) -> None:
