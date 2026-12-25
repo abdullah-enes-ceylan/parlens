@@ -62,9 +62,10 @@ def _proposed_roots() -> list[str]:
     return usable(usual) or usable([Path.cwd()])
 
 
-def _cmd_allow(args: argparse.Namespace) -> int:
-    """List, add or remove allowed folders. Deliberately only a command, never an MCP tool:
-    an agent must not be able to widen its own access."""
+def _change_folders(args: argparse.Namespace, key: str, refuse: Callable[[Path], str | None]) -> tuple[Path, list[str], bool] | None:
+    """Add folders to a list in the config or remove them. (the config, the list, whether it changed);
+    None if that isn't possible. Deliberately only a command, never an MCP tool: an agent must not
+    be able to widen its own access."""
     if args.config:
         path = Path(args.config).expanduser().resolve()
         if not path.is_file():
@@ -72,7 +73,7 @@ def _cmd_allow(args: argparse.Namespace) -> int:
     else:
         path = find_config_file() or (default_config_home() / "config.json")
     data = read_config_file(path) if path.is_file() else {}
-    roots = [str(r) for r in data.get("allowed_roots") or []]
+    roots = [str(r) for r in data.get(key) or []]
 
     changed = False
     for raw in args.folders:
@@ -81,21 +82,53 @@ def _cmd_allow(args: argparse.Namespace) -> int:
         if args.remove:
             if not same:
                 print(f"Not in the list: {folder}")
-                return 2
+                return None
             roots = [r for r in roots if r not in same]
         elif not folder.is_dir():
             print(f"Folder not found: {folder}")
-            return 2
+            return None
         elif same:
             continue
+        elif problem := refuse(folder):
+            print(problem)
+            return None
         else:
             roots.append(str(folder))
-            _note_if_home(folder)
         changed = True
     if changed:
-        data["allowed_roots"] = roots
+        data[key] = roots
         write_config_file(path, data)
+    return path, roots, changed
 
+
+def _cmd_trust(args: argparse.Namespace) -> int:
+    """Projects whose own hooks, MCP servers and settings the agents may use."""
+    from .project_trust import too_broad
+
+    done = _change_folders(args, "trusted_projects", lambda folder: (
+        f"{folder} is or contains your home folder. Trust single projects instead." if too_broad(folder) else None
+    ))
+    if done is None:
+        return 2
+    path, folders, changed = done
+    print(f"Trusted projects in {path}:")
+    for folder in folders:
+        print(f"  {folder}")
+    if not folders:
+        print("  (none)")
+    print("The agents may start the programs these projects bring along: hooks and MCP servers. Projects you trust in "
+          "Antigravity or Claude Code count for that agent too.")
+    if changed:
+        print("Running Parlens servers use the new list from their next call.")
+    return 0
+
+
+def _cmd_allow(args: argparse.Namespace) -> int:
+    """List, add or remove allowed folders."""
+    done = _change_folders(args, "allowed_roots", lambda folder: _note_if_home(folder))
+    if done is None:
+        return 2
+    path, roots, changed = done
     print(f"Allowed folders in {path}:")
     for r in roots:
         print(f"  {r}" + ("" if Path(r).expanduser().is_dir() else "   (not found)"))
@@ -490,6 +523,11 @@ def main(argv: list[str] | None = None) -> int:
     p_allow.add_argument("--remove", action="store_true", help="Remove the folder from the list instead.")
     p_allow.add_argument("--config", default=None, help="Config file to change (default: the one Parlens finds).")
 
+    p_trust = sub.add_parser("trust", help="Trust a project whose own files start programs, such as hooks (without a folder: show the list).")
+    p_trust.add_argument("folders", nargs="*", metavar="folder", help="The project's folder.")
+    p_trust.add_argument("--remove", action="store_true", help="Remove the project from the list instead.")
+    p_trust.add_argument("--config", default=None, help="Config file to change (default: the one Parlens finds).")
+
     sub.add_parser("doctor", help="Check environment, agy CLI, allowed roots, and viewer status.")
 
     args = parser.parse_args(argv)
@@ -556,6 +594,9 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.command == "allow":
         return _cmd_allow(args)
+
+    if args.command == "trust":
+        return _cmd_trust(args)
 
     if args.command == "doctor":
         return _cmd_doctor(args)

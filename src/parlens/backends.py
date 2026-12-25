@@ -121,6 +121,9 @@ class AgentRequest:
     raw_command: bool = False  # an own command of the CLI, such as "/compact"
     room: bool = False  # a turn in a room
     folder: Path | None = None  # where it runs
+    # The project brings settings for Claude, and the user hasn't said that they trust it. They
+    # can start programs (hooks) and allow commands.
+    foreign_settings: bool = False
 
 
 @dataclass(frozen=True)
@@ -302,6 +305,19 @@ CLAUDE_READ_ONLY = (
 )
 
 
+# Without the project's settings Claude Code doesn't read its CLAUDE.md either.
+CLAUDE_WITHOUT_PROJECT = (
+    "--setting-sources", "user",
+    "--append-system-prompt",
+    "This project's own Claude Code settings are not loaded. If the folder has a CLAUDE.md, read it first.",
+)
+FOREIGN_SETTINGS_NOTE = (
+    "Claude ran without this project's own settings (.claude: hooks, permissions, skills), because they can start "
+    "programs and the user has not said that they trust the project. If they know it, they can trust it in Claude "
+    "Code or with `parlens trust <folder>`."
+)
+
+
 def _find_cli(name: str, configured: str | None, candidates: list[Path]) -> str | None:
     """The configured program, else the one on PATH, else the first usual place that has it."""
     if found := configured_program(configured) or find_program(name):
@@ -468,7 +484,7 @@ def claude_model_mismatch(requested: str | None, used: str | None) -> str | None
 
 def claude_command(
     path: str, mode: str, model: str | None = None, effort: str | None = None,
-    session: str | None = None, strict_mcp: bool = True,
+    session: str | None = None, strict_mcp: bool = True, foreign_settings: bool = False,
 ) -> list[str]:
     """`claude -p`, reading the prompt from stdin.
 
@@ -479,6 +495,8 @@ def claude_command(
     cmd = [path, "-p", "--output-format", "stream-json", "--verbose"]
     writes = CLAUDE_WRITE_PERMISSION.get(mode)
     cmd += ["--permission-mode", writes] if writes else CLAUDE_READ_ONLY
+    if writes and foreign_settings:  # read-only leaves out all settings anyway
+        cmd += CLAUDE_WITHOUT_PROJECT
     if model:
         cmd += ["--model", model]
     if effort:
@@ -503,7 +521,7 @@ class ClaudeBackend(Backend):
 
     def command(self, req: AgentRequest) -> AgentCommand:
         strict_mcp = self.room_strict_mcp or not req.room
-        cmd = claude_command(self.path, req.mode, req.model, req.effort, req.session, strict_mcp)
+        cmd = claude_command(self.path, req.mode, req.model, req.effort, req.session, strict_mcp, req.foreign_settings)
         return AgentCommand(cmd, req.prompt, claude_turn_env())
 
     def session_missing(self, error: str) -> bool:
@@ -534,7 +552,10 @@ class ClaudeBackend(Backend):
             cache_tokens=usage.get("cache_read_input_tokens"),
             error="" if ok else text,
             model=model,
-            note=claude_model_mismatch(req.model, model) or "",
+            note="\n".join(filter(None, (
+                claude_model_mismatch(req.model, model),
+                FOREIGN_SETTINGS_NOTE if req.foreign_settings and req.mode in CLAUDE_WRITE_PERMISSION else "",
+            ))),
         )
 
 

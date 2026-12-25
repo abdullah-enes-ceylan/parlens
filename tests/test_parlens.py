@@ -899,6 +899,157 @@ class TestReviewChanges(unittest.TestCase):
         self.assertFalse((self.root / "x").exists())
 
 
+class TestProjectTrust(unittest.TestCase):
+    """Files of a project that start programs: agy runs them as soon as it opens the project, read-only too."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve() / "home"
+        self.repo = self.home / "code" / "pr\u00f6j"
+        self.app = self.repo / "app"
+        self.app.mkdir(parents=True)
+        (self.repo / ".git").mkdir()
+        self.config = self.home / ".parlens" / "config.json"
+        self._write(self.config, {"allowed_roots": [str(self.home / "code")]})
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PARLENS_", "AGY_", "CLAUDE"))}
+        for patcher in (mock.patch.dict(os.environ, env, clear=True), mock.patch("pathlib.Path.home", return_value=self.home),
+                        mock.patch("parlens.config._repo_root", return_value=None)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _write(self, path: Path, data: object = None) -> None:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(data or {}), encoding="utf-8")
+
+    def _runner(self) -> AgyRunner:
+        cfg = BridgeConfig(agy_path=sys.executable, claude_path=sys.executable, codex_path=sys.executable,
+                           allowed_roots=[self.home / "code"], log_dir=self.home / "logs")
+        cfg.config_file = self.config
+        runner = AgyRunner(cfg)
+        runner._agy_help = "--settings"
+        self.addCleanup(runner.cleanup_all)
+        return runner
+
+    def _ask(self, runner: AgyRunner, agent: str, mode: str = "plan", folder: Path | None = None) -> tuple[list[str] | None, str]:
+        """(the command that was started or None, the answer or the refusal)"""
+        seen: list[list[str]] = []
+        events = claude_events("done", session=SESSION) if agent == "claude" else \
+            [{"event": "result", "result": {"status": "SUCCESS", "response": "done"}}]
+        run = fake_exec_stream(events)
+
+        def starts(cmd: list[str], cwd: object, **kw: object) -> object:
+            seen.append(cmd)
+            return run(cmd, cwd, **kw)
+
+        with mock.patch("parlens.runner.exec_stream", side_effect=starts):
+            try:
+                answer = runner.ask_sync("x", str(folder or self.app), agent=agent, mode=mode)
+            except BridgeError as e:
+                answer = str(e)
+        return (seen[0] if seen else None), answer
+
+    def test_where_agy_finds_programs(self) -> None:
+        from parlens.project_trust import agy_programs
+
+        # Each of these places was tried with agy 1.6.4.
+        for place in (".agents/hooks.json", ".agent/hooks.json", "_agents/mcp_config.json", "_agent/hooks.json",
+                      ".agents/plugins.json", ".agents/plugins/x/plugin.json"):
+            for base in (self.app, self.repo):
+                with self.subTest(place=place, base=base.name):
+                    self._write(base / place)
+                    self.assertEqual([p.parts[len(base.parts)] for p in agy_programs(self.app)], [place.split("/")[0]])
+                    shutil.rmtree(base / place.split("/")[0])
+        for harmless in (".agents/skills/x/SKILL.md", ".agents/rules/a.md", "hooks.json", "app/sub/.agents/hooks.json"):
+            self._write(self.repo / harmless)
+        self._write(self.home / "code" / ".agents" / "hooks.json")  # above the repository
+        self.assertEqual(agy_programs(self.app), [])
+        shutil.rmtree(self.repo / ".git")
+        self._write(self.repo / ".agents" / "hooks.json")
+        self.assertEqual(agy_programs(self.app), [])  # without a repository agy only looks in the folder
+        self.assertEqual(len(agy_programs(self.repo)), 1)
+
+    def test_agy_does_not_start_in_a_project_that_brings_programs(self) -> None:
+        self._write(self.repo / ".agents" / "hooks.json")
+        runner = self._runner()
+        for mode in ("plan", "accept-edits", "auto"):
+            cmd, answer = self._ask(runner, "agy", mode)
+            self.assertIsNone(cmd, mode)
+            self.assertIn(str(Path(".agents") / "hooks.json"), answer)
+            self.assertIn("trust", answer)
+            self.assertIn(str(self.repo), answer)  # where the files are, not the folder below
+        with self.assertRaisesRegex(BridgeError, "start programs"):
+            runner.start_job(prompt="x", folder=str(self.app))
+        for agent in ("claude", "codex"):
+            self.assertIsNotNone(self._ask(runner, agent)[0], agent)
+        self._write(self.home / "code" / "other" / "a.json")
+        self.assertIsNotNone(self._ask(runner, "agy", folder=self.home / "code" / "other")[0])
+
+    def test_who_trusts_a_project(self) -> None:
+        self._write(self.repo / ".agents" / "hooks.json")
+        runner = self._runner()
+        settings = self.home / ".gemini" / "antigravity-cli" / "settings.json"
+        for trusted, starts in (
+            ([str(self.home)], False),  # says nothing about this project
+            ([str(self.app)], False),  # the files lie above it
+            ([str(self.repo)], True), ([str(self.home / "code")], True), (["", 3, None], False),
+        ):
+            with self.subTest(trusted=trusted):
+                self._write(settings, {"trustedWorkspaces": trusted})
+                self.assertEqual(self._ask(runner, "agy")[0] is not None, starts)
+        settings.write_text("{ broken", encoding="utf-8")
+        self.assertIsNone(self._ask(runner, "agy")[0])
+        self._write(self.config, {"allowed_roots": [str(self.home / "code")], "trusted_projects": [str(self.repo)]})
+        self.assertIsNotNone(self._ask(runner, "agy")[0])  # at once, without a restart
+        self._write(self.config, {"trusted_projects": [str(self.home)]})
+        self.assertIsNone(self._ask(runner, "agy")[0])
+
+    def test_claude_leaves_out_the_settings_of_an_unknown_project_when_it_writes(self) -> None:
+        runner = self._runner()
+        self.assertNotIn("--setting-sources", self._ask(runner, "claude", "accept-edits")[0])  # there are none
+        self._write(self.app / ".claude" / "settings.json", {"hooks": {}})
+        for mode in ("accept-edits", "auto"):
+            cmd, answer = self._ask(runner, "claude", mode)
+            self.assertEqual(cmd[cmd.index("--setting-sources") + 1], "user")
+            self.assertIn("CLAUDE.md", " ".join(cmd))  # it is left out with them, so it has to be told
+            self.assertIn(".claude", answer)
+            self.assertIn("trust", answer)
+        self.assertNotIn("trust", self._ask(runner, "claude", "plan")[1])
+        self._write(self.home / ".claude.json", {"projects": {
+            str(self.home): {"hasTrustDialogAccepted": True}, self.app.as_posix(): {"hasTrustDialogAccepted": False}}})
+        self.assertIn("--setting-sources", self._ask(runner, "claude", "accept-edits")[0])
+        self._write(self.home / ".claude.json", {"projects": {self.repo.as_posix(): {"hasTrustDialogAccepted": True}}})
+        cmd, answer = self._ask(runner, "claude", "accept-edits")
+        self.assertNotIn("--setting-sources", cmd)
+        self.assertNotIn("trust", answer)
+
+    def _cli(self, *args: str) -> tuple[int, str]:
+        import contextlib
+        import io
+
+        from parlens.cli import main
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            return main(["trust", *args]), out.getvalue()
+
+    def test_the_command(self) -> None:
+        self.assertIn("none", self._cli()[1])
+        rc, out = self._cli(str(self.repo))
+        self.assertEqual(rc, 0, out)
+        self.assertIn(str(self.repo), out)
+        saved = json.loads(self.config.read_text(encoding="utf-8"))
+        self.assertEqual(saved, {"allowed_roots": [str(self.home / "code")], "trusted_projects": [str(self.repo)]})
+        self._cli(str(self.repo))
+        self.assertEqual(json.loads(self.config.read_text(encoding="utf-8")), saved)
+        for wrong in (self.home, self.home.parent, self.home / "nowhere"):
+            rc, out = self._cli(str(wrong))
+            self.assertEqual(rc, 2, out)
+        self.assertEqual(json.loads(self.config.read_text(encoding="utf-8")), saved)
+        self.assertEqual(self._cli("--remove", str(self.repo))[0], 0)
+        self.assertEqual(json.loads(self.config.read_text(encoding="utf-8"))["trusted_projects"], [])
+
+
 class TestDefaultAgent(unittest.TestCase):
     """analyze_files, adversarial_review and deep_search fall back to the first available agent when agy is absent."""
 

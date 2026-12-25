@@ -319,6 +319,20 @@ Tried on Windows with plain requests to read or write a file next to the folder.
 
 So don't count on the list to keep files secret from an agent, and use `auto` only for tasks you would trust with your whole account.
 
+**Projects of strangers.** A project can bring files that start programs as soon as an agent opens it. Parlens keeps them from running until you say that you trust the project:
+
+- Antigravity runs the hooks and MCP servers in a project's `.agents` folder, read-only too, and has no switch against it. Parlens doesn't start it there and tells you which files are in the way.
+- Claude, when it may change files, runs without the project's `.claude` settings (hooks, permissions, skills). The answer says so.
+- Claude read-only and Codex don't run any of this.
+
+If you know the project, trust it in Antigravity or Claude Code, or for all of them:
+
+```bash
+parlens trust ~/Projects/my-app            # an agent can't do this itself
+parlens trust                              # show the list
+parlens trust --remove ~/Projects/my-app
+```
+
 ---
 
 ## Configuration

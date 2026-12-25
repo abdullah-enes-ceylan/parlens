@@ -48,6 +48,7 @@ from .filelock import file_lock
 from .live import HEARTBEAT_S, LiveBoard
 from .permissions import FolderPermissions
 from .processes import NESTED_TEXT, agent_env, ancestors, marked_nested, start_tracked, stop_tracked
+from .project_trust import unknown_agy_programs, unknown_claude_settings
 
 log = logging.getLogger("parlens.runner")
 
@@ -278,9 +279,9 @@ def exec_stream(
     return proc.returncode if proc.returncode is not None else -1, "".join(out_parts), "".join(err_parts)
 
 
-def allow_command(folder: Path, config: BridgeConfig) -> str:
+def allow_command(folder: Path, config: BridgeConfig, command: str = "allow") -> str:
     """The terminal command that adds `folder` to the config this process uses."""
-    args = [_console_python(), "-m", "parlens", "allow", str(folder)]
+    args = [_console_python(), "-m", "parlens", command, str(folder)]
     # A terminal doesn't have the PARLENS_CONFIG the MCP client passes, so name the file.
     if env("CONFIG") and config.config_file:
         args += ["--config", str(config.config_file)]
@@ -816,6 +817,21 @@ class AgyRunner:
             )
         return head + f"Ask them; if they agree, they run this {command}"
 
+    def _check_project_programs(self, cwd: Path) -> None:
+        """agy would run them at once, whatever the mode (see project_trust.py)."""
+        found = unknown_agy_programs(cwd, self.config)
+        if not found:
+            return
+        project = found[-1].parent.parent  # the last one lies highest
+        names = "\n".join(f"  {path.relative_to(project)}" for path in found[:10])
+        raise BridgeError(
+            f"Antigravity was not started, because this project has files that start programs on this computer as soon as "
+            f"Antigravity opens it, also read-only:\n{names}\nin {project}\n"
+            "Only the user can decide to trust the project. Tell them; if they know it, they run this in a terminal "
+            f"(it applies at once):\n{allow_command(project, self.config, 'trust')}\n"
+            "Otherwise use another agent in `plan` mode: Claude and Codex don't start these programs."
+        )
+
     def is_model_blocked(self, model: str | None) -> bool:
         if not model:
             return False
@@ -848,6 +864,8 @@ class AgyRunner:
         cwd = self.check_folder(folder)
         if mode not in ALLOWED_MODES:
             raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}")
+        if agent == "agy":
+            self._check_project_programs(cwd)
         if model is not None:
             backend = self.backends.get(agent, self.agy)
             if not backend.model_re.fullmatch(model):
@@ -1242,6 +1260,7 @@ class AgyRunner:
                         prompt=prompt, mode=eff_mode, model=candidate, effort=effort_flag,
                         session=conversation_id, timeout_s=eff_timeout, raw_command=raw_command,
                         room=tool_name.startswith("room_"), folder=cwd,
+                        foreign_settings=backend.id == "claude" and bool(unknown_claude_settings(cwd, self.config)),
                     ),
                     cwd=cwd,
                     turn_id=turn_id,

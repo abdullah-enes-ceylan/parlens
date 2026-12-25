@@ -5,6 +5,14 @@
 ### Added
 
 - "Let Codex review my changes": `adversarial_review` has a new option `changes`, with which Parlens collects the git changes itself: `auto` (on a branch all its work, on the default branch what is not committed), `uncommitted`, or a branch or commit to compare with. The app that asks no longer has to read and pass on the diff, and Antigravity, which can't run git in read-only mode, sees the same as the others. The answer begins with what was sent and what was left out: files that may hold secrets (`.env`, keys), binary files, and what is too large.
+- `parlens trust <folder>`: the agents may use the hooks, MCP servers and settings that this project brings along (see Security).
+
+### Security
+
+- A project's own files could start programs on your computer as soon as Parlens let Antigravity look at it, also read-only: hooks and MCP servers in `.agents`. Antigravity is no longer started in such a project until you say that you trust it, with `parlens trust` or in Antigravity itself.
+- Claude ran the hooks in a project's `.claude` folder when it was allowed to change files. It now leaves out the settings of a project you haven't trusted, in Claude Code or with `parlens trust`, and says so in the answer. Read-only runs of Claude, and all of Codex, never ran them.
+
+  If you used an older version on projects of strangers, update.
 
 ## 3.0.2
 
