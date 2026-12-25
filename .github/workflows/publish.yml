@@ -55,6 +55,8 @@ jobs:
   publish:
     name: Publish to PyPI
     needs: build
+    # "Run workflow" on a branch only tests and builds; a version is published by its tag.
+    if: github.ref_type == 'tag'
     runs-on: ubuntu-latest
     environment:
       name: pypi

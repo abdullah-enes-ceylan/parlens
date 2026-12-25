@@ -146,7 +146,7 @@ class AgentOutcome:
 
 
 class Backend:
-    """One agent CLI. Streams need feed(line), partial_text, steps and result."""
+    """One agent CLI. Streams need feed(line), partial_text, steps and ended (the CLI said how the turn ended)."""
 
     id: str
     cli: str  # the program's name in messages
@@ -267,6 +267,10 @@ class AgyStream:
             return sum(int(u.get(key) or 0) for u in self._usage.values())
         usage = (self.result or {}).get("usage")
         return usage.get(key) if isinstance(usage, dict) else None
+
+    @property
+    def ended(self) -> bool:
+        return self.result is not None
 
     @property
     def partial_text(self) -> str:
@@ -406,6 +410,10 @@ class ClaudeStream:
             self.result = ev
             self.session_id = ev.get("session_id") or self.session_id
         return self.current, self.steps > steps
+
+    @property
+    def ended(self) -> bool:
+        return self.result is not None
 
     @property
     def partial_text(self) -> str:
@@ -687,6 +695,10 @@ class CodexStream:
         done = item.get("type") in ("command_execution", "file_change", "web_search", "mcp_tool_call")
         self.steps += done
         return label, done
+
+    @property
+    def ended(self) -> bool:
+        return self.completed or self.failure is not None
 
     @property
     def partial_text(self) -> str:

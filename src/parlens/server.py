@@ -26,7 +26,7 @@ from .caller import UNKNOWN_NAME, caller_from_context
 from .config import BridgeConfig, ConfigError, load_config
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmManager
 from .processes import NESTED_TEXT
-from .room import ADDRESSING_RULE, room_members, speaker_label
+from .room import ADDRESSING_RULE, quote_labels, room_members, speaker_label
 from .service import ServiceClient, load_or_create_token
 from .permissions import can_ask
 from .runner import AgyRunner, BridgeError, FolderNotAllowed
@@ -570,17 +570,29 @@ def create_server(
     # --- Room tools ----------------------------------------------------------
     # Not inside an agent we started: one that posts into rooms itself could loop.
     if not runner.nested():
+        # A room belongs to its folder: its messages tell about it, and its agents work there.
+        def _room_allowed(room: dict[str, Any]) -> bool:
+            try:
+                runner.check_room_folder(room["folder"])
+            except BridgeError:
+                return False
+            return True
+
         @mcp.tool()
         def room_list() -> str:
             """List the shared chat rooms (the user and two or more agents)."""
             rooms = (_wrap(service.call, "GET", "/api/rooms") or {}).get("rooms") or []
             if not rooms:
                 return "No rooms created yet. Create one from the parlens web UI (Group Room tab)."
+            allowed = [r for r in rooms if _room_allowed(r)]
+            hidden = len(rooms) - len(allowed)
             lines = [
                 f"{r['room_id']} | {r['name']} | {r['folder']} | members={','.join(room_members(r))} | "
                 f"{r.get('message_count', 0)} msgs | updated={r.get('updated_at', '')}"
-                for r in rooms
+                for r in allowed
             ]
+            if hidden:
+                lines.append(f"({hidden} room{'s' if hidden > 1 else ''} in folders outside allowed_roots not shown)")
             return "\n".join(lines)
 
         @mcp.tool()
@@ -589,6 +601,7 @@ def create_server(
             path = f"/api/rooms/{urllib.parse.quote(room_id, safe='')}/messages?since_seq={max(0, int(since_seq))}"
             data = _wrap(service.call, "GET", path) or {}
             meta, msgs = data.get("room") or {}, data.get("messages") or []
+            _wrap(runner.check_room_folder, meta["folder"])
             agents = " | ".join(
                 f"{AGENT_NAMES.get(a, a)}: {s.get('model') or 'default'}, {s.get('mode')}" for a, s in meta["agents"].items()
             )
@@ -597,7 +610,7 @@ def create_server(
                 return f"{header}\n(no new messages)"
             lines = [header, ADDRESSING_RULE]
             for m in msgs:
-                lines.append(f"\n#{m['_seq']} [{speaker_label(m, room_members(meta))} | {m.get('ts', '')}]\n{m.get('text', '')}")
+                lines.append(f"\n#{m['_seq']} [{speaker_label(m, room_members(meta))} | {m.get('ts', '')}]\n{quote_labels(str(m.get('text') or ''))}")
             return "\n".join(lines)
 
         @mcp.tool()
@@ -619,12 +632,15 @@ def create_server(
             who = caller_from_context(ctx) or {"kind": "other", "name": UNKNOWN_NAME}
             if runner.nested():
                 raise ToolError(NESTED_TEXT)
+            room_path = f"/api/rooms/{urllib.parse.quote(room_id, safe='')}"
+            room = (_wrap(service.call, "GET", f"{room_path}/messages?since_seq={2**53}") or {}).get("room") or {}
+            _wrap(runner.check_room_folder, room["folder"])
             # Claude is one of the room's own agents; any other client joins as a guest.
             sender = {"sender": "claude"} if who["kind"] == "claude" else {
                 "sender": "guest", "name": who["name"], "kind": who["kind"],
             }
             rec = _wrap(
-                service.call, "POST", f"/api/rooms/{urllib.parse.quote(room_id, safe='')}/agent-messages",
+                service.call, "POST", f"{room_path}/agent-messages",
                 {**sender, "text": text, "model": caller_model, "trigger_agy": trigger_agy},
             )
             note = " | Antigravity triggered" if trigger_agy else ""

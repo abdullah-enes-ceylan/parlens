@@ -12,7 +12,9 @@ import logging
 import os
 import subprocess
 import sys
+import weakref
 from pathlib import Path
+from typing import Any
 
 log = logging.getLogger("parlens.processes")
 
@@ -65,6 +67,85 @@ def _parents_windows() -> dict[int, int]:
     return parents
 
 
+def _started_windows(pid: int) -> int | None:
+    """When a process started, in Windows' own count; None if that can't be found out."""
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    kernel.GetProcessTimes.argtypes = [wintypes.HANDLE, *[ctypes.POINTER(wintypes.FILETIME)] * 4]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        created, *others = (wintypes.FILETIME() for _ in range(4))
+        if not kernel.GetProcessTimes(handle, ctypes.byref(created), *map(ctypes.byref, others)):
+            return None
+        return (created.dwHighDateTime << 32) | created.dwLowDateTime
+    finally:
+        kernel.CloseHandle(handle)
+
+
+# --- Everything a process started (Windows) -------------------------------------------------
+# A POSIX process group reaches the children of a process that has already ended. Windows has job
+# objects for that: what a process in one starts is in it too.
+
+_windows_jobs: weakref.WeakKeyDictionary[subprocess.Popen[Any], int] = weakref.WeakKeyDictionary()
+
+
+def _job_functions() -> Any:
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateJobObjectW.restype = wintypes.HANDLE
+    kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
+    kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
+    kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    return kernel
+
+
+def start_tracked(cmd: list[str], **options: Any) -> subprocess.Popen[Any]:
+    """Popen; on Windows it also remembers what the process starts, for stop_tracked(). Nothing
+    is stopped when Parlens itself ends."""
+    if sys.platform != "win32":
+        return subprocess.Popen(cmd, **options)
+    import ctypes
+
+    # It waits until it is in the job (CREATE_SUSPENDED): what it starts before that isn't in it.
+    options["creationflags"] = options.get("creationflags", 0) | 0x4
+    proc = subprocess.Popen(cmd, **options)
+    try:
+        handle = int(proc._handle)
+        try:
+            kernel = _job_functions()
+            job = kernel.CreateJobObjectW(None, None)
+            if not job:
+                raise ctypes.WinError(ctypes.get_last_error())
+            weakref.finalize(proc, kernel.CloseHandle, job)
+            if not kernel.AssignProcessToJobObject(job, handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+            _windows_jobs[proc] = job
+        except OSError as e:
+            log.warning("process %s is not tracked; Stop may miss programs it leaves open: %s", proc.pid, e)
+        if status := ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(handle)):
+            raise OSError(f"the process could not be continued (0x{status & 0xFFFFFFFF:08x})")
+    except BaseException:
+        proc.kill()
+        raise
+    return proc
+
+
+def stop_tracked(proc: subprocess.Popen[Any]) -> None:
+    """Stop a tracked process and all it started, also if it has ended itself."""
+    if (job := _windows_jobs.get(proc)) is not None:
+        _job_functions().TerminateJobObject(job, 1)
+
+
 def _parents_linux() -> dict[int, int]:
     parents: dict[int, int] = {}
     for stat in Path("/proc").glob("[0-9]*/stat"):
@@ -94,8 +175,14 @@ def ancestors(pid: int | None = None) -> list[int]:
         log.warning("could not read the process list: %s", e)
         return []
     chain: list[int] = []
-    current = parents.get(pid or os.getpid(), 0)
-    while current > 0 and current not in chain:  # Windows reuses pids, so a loop is possible
+    child = pid or os.getpid()
+    current = parents.get(child, 0)
+    # Windows keeps naming a parent that has ended, and gives its id to other processes later.
+    while current > 0 and current in parents and current not in chain:
+        if sys.platform == "win32":
+            parent_started, child_started = _started_windows(current), _started_windows(child)
+            if parent_started is not None and child_started is not None and parent_started > child_started:
+                break
         chain.append(current)
-        current = parents.get(current, 0)
+        child, current = current, parents.get(current, 0)
     return chain

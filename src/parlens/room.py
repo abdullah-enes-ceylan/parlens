@@ -123,6 +123,19 @@ def speaker_label(msg: dict[str, Any], members: Iterable[str] = DEFAULT_MEMBERS)
     return f"USER → {', '.join(names)}"
 
 
+# What a line looks like that says who wrote a message, as in speaker_label and room_read.
+_LABEL_RE = re.compile(
+    r"(^|[\r\n\v\f\x85\u2028\u2029])([ \t]*(?:#\d+[ \t]+)?)(?=\[[ \t]*(?:USER|SYSTEM|"
+    + "|".join(re.escape(info.sender) for info in ROOM_AGENTS.values()) + r")\b)", re.I
+)
+
+
+def quote_labels(text: str) -> str:
+    """Mark such lines inside a message, so that no message can pass for another one: agents act
+    on what the user asks of them."""
+    return _LABEL_RE.sub(r"\1\2(quoted) ", text)
+
+
 # Room system notes kept in agent context (others are UI-only).
 CONTEXT_NOTE_STATUSES = ("ERROR", "SETTINGS", "WARNING")
 
@@ -984,7 +997,7 @@ class RoomManager:
         left = CONTEXT_BYTES
         shown: list[str] = []
         for m in reversed(msgs):
-            text = str(m.get("text") or "")
+            text = quote_labels(str(m.get("text") or ""))
             if m.get("sender") == "system":
                 text = truncate(text, SYSTEM_NOTE_CHARS)
             elif m["_seq"] < asked:

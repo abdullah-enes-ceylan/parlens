@@ -46,7 +46,7 @@ from .config import IS_WINDOWS, BridgeConfig, env
 from .filelock import file_lock
 from .live import HEARTBEAT_S, LiveBoard
 from .permissions import FolderPermissions
-from .processes import NESTED_TEXT, agent_env, ancestors, marked_nested
+from .processes import NESTED_TEXT, agent_env, ancestors, marked_nested, start_tracked, stop_tracked
 
 log = logging.getLogger("parlens.runner")
 
@@ -92,6 +92,9 @@ _DENIED_COMMAND_RE = re.compile(r"denied permission to run command:\s*(.+?)\s*(?
 # with which a shell command or an MCP tool wrote files in plan mode. Being told of the rule,
 # agy also goes on without the command instead of ending its turn there.
 PLAN_MODE_DENY = ("write_file(*)", "command(*)", "mcp(*)")
+# How long to wait for the rest of the output once an agent has ended. A program it left running
+# (a dev server) keeps the output open for as long as it runs.
+OUTPUT_GRACE_S = 2.0
 # A finished job's result can be fetched for this long, counted from its end.
 JOB_RETENTION_S = 3600
 
@@ -140,18 +143,22 @@ def exec_stream(
     stdin_text: str | None = None,
     env: dict[str, str] | None = None,
     on_start: Callable[[subprocess.Popen[str]], None] | None = None,
+    answered: Callable[[], bool] = lambda: False,
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> tuple[int, str, str]:
     """Run a subprocess, reading stdout/stderr line by line, guarded by an inactivity watchdog.
 
     Every output line is a life signal. The process is stopped only when it stays silent for
     `idle_s` seconds (WatchdogError) or when an explicit hard `timeout_s` is exceeded.
     `stdin_text` is written unchanged (UTF-8) while the output is read, then stdin is closed.
+    `answered`: whether the output already has the final answer. It is never thrown away because
+    something doesn't end. `cancelled`: whether the user stopped the run (and its process).
     Returns (returncode, stdout, stderr).
     """
     import queue
 
     try:
-        proc = subprocess.Popen(
+        proc = start_tracked(
             cmd,
             cwd=cwd,
             stdin=subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL,
@@ -171,15 +178,19 @@ def exec_stream(
         on_start(proc)  # may raise (e.g. cancelled before start); it kills proc itself
 
     lines: queue.Queue[tuple[str, str | None]] = queue.Queue()
+    done = threading.Event()
 
     def _pump(stream: Any, tag: str) -> None:
+        # Goes on after the run for a program that was left running: it would fail on a closed output.
         try:
             for raw in iter(stream.readline, ""):
-                lines.put((tag, raw))
+                if not done.is_set():
+                    lines.put((tag, raw))
         except (OSError, ValueError):
             pass
         finally:
             lines.put((tag, None))
+            stream.close()
 
     for stream, tag in ((proc.stdout, "out"), (proc.stderr, "err")):
         threading.Thread(target=_pump, args=(stream, tag), daemon=True, name=f"{label}-{tag}").start()
@@ -201,6 +212,7 @@ def exec_stream(
     err_parts: list[str] = []
     started = last_signal = time.monotonic()
     open_streams = 2
+    ended: float | None = None  # when the process itself was seen to have ended
     try:
         while open_streams:
             try:
@@ -208,14 +220,27 @@ def exec_stream(
             except queue.Empty:
                 tag, raw = "", None
             now = time.monotonic()
+            if ended is None and proc.poll() is not None:
+                ended = now
+            if ended is not None:
+                if cancelled():
+                    break
+                # One that ended well but without an answer may have handed over to another process.
+                if (answered() or proc.returncode) and now - ended > OUTPUT_GRACE_S:
+                    log.info("%s has ended, but a program it started keeps its output open", label)
+                    break
             # The hard cap must be checked on every iteration: a process that keeps
             # printing would otherwise never reach the "no output" branch below.
             if timeout_s and now - started > timeout_s:
                 kill_process_tree(proc)
+                if answered():
+                    return 0, "".join(out_parts), "".join(err_parts)
                 raise BridgeError(f"Timeout: {label} did not finish within {timeout_s}s.")
             if not tag:  # no output during this second
                 if idle_s and now - last_signal > idle_s:
                     kill_process_tree(proc)
+                    if answered():
+                        return 0, "".join(out_parts), "".join(err_parts)
                     raise WatchdogError(
                         f"Watchdog: {label} produced no output for {idle_s}s (last life signal "
                         f"{now - last_signal:.0f}s ago, {now - started:.0f}s total) and was stopped."
@@ -241,6 +266,8 @@ def exec_stream(
     except BaseException:
         kill_process_tree(proc)
         raise
+    finally:
+        done.set()
     return proc.returncode if proc.returncode is not None else -1, "".join(out_parts), "".join(err_parts)
 
 
@@ -311,18 +338,19 @@ def kill_process_tree(proc: subprocess.Popen[Any]) -> None:
     """Terminate a process started with popen_platform_kwargs() and all of its children.
 
     Call it while the process runs or right after it exited (later, its id may belong to
-    another one). On Windows the children of a process that already exited can't be found.
+    another one). On Windows the children of a process that already exited are only found if
+    it was started with start_tracked().
     """
-    if IS_WINDOWS and proc.poll() is not None:
-        return
     try:
         if IS_WINDOWS:
-            subprocess.run(
-                ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
-                capture_output=True,
-                shell=False,
-                timeout=10,
-            )
+            if proc.poll() is None:
+                subprocess.run(
+                    ["taskkill", "/PID", str(proc.pid), "/T", "/F"],
+                    capture_output=True,
+                    shell=False,
+                    timeout=10,
+                )
+            stop_tracked(proc)
         else:
             _kill_group(proc)
         proc.wait(timeout=10)
@@ -738,6 +766,13 @@ class AgyRunner:
             raise FolderNotAllowed(path, self._not_allowed_text(path, roots))
         return path
 
+    def check_room_folder(self, folder: str) -> None:
+        """Like check_folder, for reading a room and writing in it: its folder may be gone by now."""
+        path = Path(folder).expanduser().resolve()
+        roots = self.config.refresh_allowed_roots()
+        if not (any(path.is_relative_to(root) for root in roots) or self.permissions.is_allowed(path)):
+            raise FolderNotAllowed(path, self._not_allowed_text(path, roots))
+
     def _not_allowed_text(self, path: Path, roots: list[Path]) -> str:
         allowed = ", ".join(str(r) for r in roots) or "none"
         command = f"in a terminal (it applies at once, no restart):\n{allow_command(path, self.config)}"
@@ -985,6 +1020,7 @@ class AgyRunner:
         stdin_text: str | None = None,
         env: dict[str, str] | None = None,
         label: str = "agy",
+        answered: Callable[[], bool] = lambda: False,
     ) -> tuple[int, str, str]:
         """Run an agent through exec_stream(); a job's cancel kills the process it registered."""
 
@@ -1005,6 +1041,7 @@ class AgyRunner:
             result = exec_stream(
                 cmd, cwd, label=label, idle_s=idle_s, timeout_s=timeout_s,
                 on_line=on_line, on_start=_register, stdin_text=stdin_text, env=env or agent_env(),
+                answered=answered, cancelled=lambda: job is not None and job.cancelled,
             )
         finally:
             for pid in started:
@@ -1266,6 +1303,7 @@ class AgyRunner:
                 stdin_text=call.stdin,
                 env=call.env,
                 label=backend.cli,
+                answered=lambda: stream.ended,
             )
         except BridgeError as e:
             reason = str(e)
@@ -1405,8 +1443,8 @@ class AgyRunner:
                 rc, out, err = self._exec_process([str(self.config.agy_path), "--help"], Path.home(), 15)
             except BridgeError:
                 return True  # can't tell: use the safe way; if agy is broken, the call itself says so
-            if rc != 0 and not (out or err):
-                return True
+            if "--print" not in out + err:
+                return True  # an error or nothing, not the help text: as above, and ask again next time
             self._agy_help = out + err
         return "--settings" in self._agy_help
 

@@ -6,6 +6,21 @@
 
 - `parlens init` offers to add Parlens to the Start menu (Windows), `Applications` (macOS) or the application menu (Linux). If you already have Parlens, run `parlens shortcut` once instead.
 
+### Security
+
+- Antigravity's read-only and folder rules were left out for new conversations if `agy --help` had failed once.
+- Rooms: a message can no longer contain lines that look like a message of yours to the agents.
+- The room tools only show and use rooms whose folder is allowed.
+
+### Fixed
+
+- A finished answer was lost if the agent had left a program running, such as a dev server, or did not end itself: Parlens waited until the watchdog stopped it. It now returns the answer, and the program goes on.
+- Stop had no effect on Windows if the agent itself had already ended and only a program it started was still running.
+- Windows: Parlens could take itself for a part of an agent it had started, and refuse to work, when Windows gave the id of an ended program to that agent.
+- Viewer: the search now finds text anywhere in your conversations, not only at the start of the first request, and the conversation you are reading stays open while you type.
+- Viewer and `agy_stats`: answers that failed count as errors, no longer as responses.
+- Viewer: the room page fits the window without a second scrollbar, and its messages use the whole width on a phone.
+
 ## 2.8.0
 
 ### New
