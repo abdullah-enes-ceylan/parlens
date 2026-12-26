@@ -8880,7 +8880,7 @@ class TestQuota(unittest.TestCase):
     def setUp(self) -> None:
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
-        self.root = Path(tmp.name)
+        self.root = Path(tmp.name).resolve()  # some systems give the temp folder by a second name
         self.codex_home = self.root / "codex"
         self.log_dir = self.root / "logs"
         agy = self.root / "agy.exe"
