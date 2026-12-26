@@ -385,6 +385,8 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
 ```json
 {
   "agy_path": null,
+  "claude_path": null,
+  "codex_path": null,
   "allowed_roots": ["~/Projects", "~/Desktop"],
   "disabled_agents": [],
   "default_mode": "plan",
@@ -412,6 +414,8 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
   "log_dir": null
 }
 ```
+
+`agy_path`, `claude_path`, `codex_path`: only needed when `parlens doctor` doesn't find an agent you have installed. Give the full path of its program, on Windows with `/`, e.g. `"codex_path": "D:/Tools/codex/codex.exe"`. Where it is, `where.exe codex` tells you on Windows and `which codex` elsewhere. Then restart your app, and the Parlens service if you use it.
 
 `default_effort` / `effort`: reasoning effort (`none|low|medium|high|xhigh|max`). Every agy tool accepts an `effort` argument; `default_effort` applies when it is omitted (`null` = agy's own default). Many agy model ids already carry a level (`gemini-4-carbon-high`), so the bridge swaps that suffix (`gemini-4-carbon-low`) instead of sending a contradicting `--effort`; a level the model family doesn't offer is rejected with the available ones. Without a model, `--effort` is passed to agy.
 
