@@ -2147,6 +2147,121 @@ class TestConnect(unittest.TestCase):
             self.assertEqual(_desktop_file(), mac / name)
         self.assertEqual(self._run("codex", "--file", "x")[0], 2)
 
+    NAMES = ("ask-others", "review-changes", "review-plan")
+
+    def _commands(self, root: Path | None = None) -> dict[str, str]:
+        folder = (root or self.home / ".claude") / "commands" / "parlens"
+        return {p.stem: p.read_bytes().decode("utf-8") for p in sorted(folder.glob("*"))} if folder.is_dir() else {}
+
+    def _desktop(self, servers: str = "{}") -> Path:
+        """Claude Desktop's file, as `claude-desktop` finds it on every system the tests run on."""
+        file = self.home / "Desktop" / "claude_desktop_config.json"
+        file.parent.mkdir(exist_ok=True)
+        file.write_text(servers, encoding="utf-8")
+        from dataclasses import replace
+
+        from parlens import connect
+
+        patcher = mock.patch.dict(connect.APPS, {"claude-desktop": replace(connect.APPS["claude-desktop"], file=lambda: file)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return file
+
+    def test_claude_also_gets_the_ready_commands(self) -> None:
+        self._desktop()
+        for app in ("claude", "claude-desktop"):
+            with self.subTest(app):
+                rc, out = self._run(app, answers=("",))  # one question, which names them
+                self.assertEqual((rc, self.asked.call_count), (0, 1), out)
+                self.assertLess(out.index("/parlens:review-plan"), out.index("Parlens is added"))
+                self.assertEqual(tuple(self._commands()), self.NAMES)
+                self.assertEqual(self._run(app, "--remove", "--yes")[0], 0)
+                self.assertEqual(self._commands(), {})
+                self.assertFalse((self.home / ".claude" / "commands" / "parlens").exists())
+        rc, out = self._run("codex", "agy", "--yes")
+        self.assertEqual((rc, self._commands()), (0, {}))
+        self.assertNotIn("/parlens:", out)
+        self.assertEqual(self._run("claude", answers=("n",))[0], 0)
+        self.assertEqual(self._commands(), {})
+        with mock.patch.dict("os.environ", {"CLAUDE_CONFIG_DIR": str(self.home / "else")}):
+            self.files["claude"] = self.home / "else" / ".claude.json"
+            self.assertEqual(self._run("claude", "--yes")[0], 0)
+        self.assertEqual((tuple(self._commands(self.home / "else")), self._commands()), (self.NAMES, {}))
+
+    def test_the_command_files(self) -> None:
+        self._run("claude", "--yes")
+        for name, text in self._commands().items():
+            with self.subTest(name):
+                self.assertNotIn("\r", text)
+                head, body = text.removeprefix("---\n").split("\n---\n", 1)
+                keys = dict(line.split(": ", 1) for line in head.splitlines() if not line.startswith("#"))
+                self.assertEqual(set(keys), {"description", "argument-hint", "disable-model-invocation"})
+                self.assertEqual(keys["disable-model-invocation"], "true")  # else Claude spends the others' quota by itself
+                json.loads(keys["description"]), json.loads(keys["argument-hint"])  # quoted, so it is valid YAML
+                self.assertEqual(body.count("$ARGUMENTS"), 1)
+                self.assertIn("`ask_agents`" if name == "ask-others" else "`adversarial_review`", body)
+                self.assertTrue(body.rstrip().endswith("if I have written nothing yet, in English."))
+        self.assertIn("one that isn't you", self._commands()["review-plan"])
+
+    def test_who_has_parlens_already_gets_the_commands_too(self) -> None:
+        self._run("claude", "--yes", "--no-commands")
+        self.assertEqual(self._commands(), {})
+        for args in (("claude",), ()):  # by name, and when it asks which apps
+            self.installed = {"claude"}
+            rc, out = self._run(*args, answers=("n",))
+            self.assertEqual((rc, self._commands()), (0, {}), out)
+            self.assertIn("/parlens:review-plan", self.asked.call_args.args[0])
+            self.assertEqual(self._run(*args, "--no-commands")[0], 0)
+            self.assertEqual((self.asked.call_count, self._commands()), (0, {}))
+            rc, out = self._run(*args, answers=("",))
+            self.assertEqual((rc, tuple(self._commands())), (0, self.NAMES), out)
+            new = self._commands()
+            folder = self.home / ".claude" / "commands" / "parlens"
+            (folder / "review-plan.md").write_text("of an older version", encoding="utf-8")
+            (folder / "mine.md").write_text("mine", encoding="utf-8")
+            (folder.parent / "review-plan.md").write_text("mine too", encoding="utf-8")
+            rc, out = self._run(*args)  # renewed without a question
+            self.assertEqual((rc, self._commands()), (0, {**new, "mine": "mine"}), out)
+            self.assertIn("up to date", out)
+            self.assertNotIn("up to date", self._run(*args)[1])  # nothing to say any more
+            self.assertEqual(self._run("claude", "--remove", "--yes")[0], 0)
+            self.assertEqual(self._commands(), {"mine": "mine"})
+            self.assertEqual((folder.parent / "review-plan.md").read_text(encoding="utf-8"), "mine too")
+            (folder / "mine.md").unlink()
+            self._run("claude", "--yes", "--no-commands")
+
+    def test_the_commands_stay_while_another_claude_app_uses_them(self) -> None:
+        file = self._desktop()
+        self.assertEqual(self._run("claude", "claude-desktop", answers=("", ""))[0], 0)
+        self.assertEqual(self.asked.call_count, 2)  # one for each app, none more for the commands
+        self.assertIn("stay, Claude Desktop uses them", self._run("claude", "--remove", "--yes")[1])
+        self.assertEqual(tuple(self._commands()), self.NAMES)
+        file.write_text("{ // broken", encoding="utf-8")
+        self._run("claude", "--yes")
+        rc, out = self._run("claude", "--remove", "--yes")
+        self.assertEqual((rc, tuple(self._commands())), (0, self.NAMES), out)
+        self.assertIn("stay", out)
+        file.write_text("{}", encoding="utf-8")
+        self._run("claude", "--yes")
+        self.files["claude"].write_text("{}", encoding="utf-8")  # taken out by hand
+        rc, out = self._run("claude", "--remove", "--yes")
+        self.assertEqual((rc, self._commands()), (0, {}), out)
+
+    def test_removing_it_from_another_app_leaves_the_commands(self) -> None:
+        self._run("claude", "codex", "--yes")
+        self.files["claude"].write_text('{"mcpServers": {"x": {"command": "my-own-starter"}}}', encoding="utf-8")  # may start Parlens
+        for args, answers in ((("codex", "--remove", "--yes"), ()), (("codex", "--yes"), ()), (("--remove",), ("codex",))):
+            self.assertEqual(self._run(*args, answers=answers)[0], 0)
+            self.assertEqual(tuple(self._commands()), self.NAMES)
+
+    def test_parlens_is_added_even_if_the_commands_can_not_be(self) -> None:
+        (self.home / ".claude").mkdir()
+        (self.home / ".claude" / "commands").write_text("a file, not a folder", encoding="utf-8")
+        rc, out = self._run("claude", "--yes")
+        self.assertEqual(rc, 1)
+        self.assertIn("parlens", self._entries("claude"))
+        self.assertIn("ready commands could not be", out)
+
     def test_init_offers_the_apps_it_finds(self) -> None:
         import contextlib
         import io
@@ -2161,6 +2276,8 @@ class TestConnect(unittest.TestCase):
                 self.assertEqual(main(["init"]), 0)
             self.assertIn("Claude Code, Codex and Antigravity CLI", asked.call_args.args[0])
             self.assertEqual(self.files["claude"].exists(), added)
+            self.assertIn("/parlens:review-plan", asked.call_args.args[0])
+            self.assertEqual(bool(self._commands()), added)
             self.assertEqual("[mcp_servers.parlens]" in out.getvalue(), not added)
             self.assertIn('"mcpServers"', out.getvalue())  # for any other app
         self.assertIn("parlens", self._entries("codex"))
@@ -3261,6 +3378,16 @@ class TestReadyCommands(unittest.TestCase):
         with mock.patch.dict(os.environ, {"PARLENS_NESTED": "1"}):  # an agent of ours can't hand out work
             self.assertEqual(self._ask(self._server("agy", "claude", "codex")), {})
 
+    def test_the_command_line_loads_no_server(self) -> None:
+        import parlens
+
+        code = ("import sys, contextlib, io\nfrom parlens.cli import main\n"
+                "with contextlib.suppress(SystemExit), contextlib.redirect_stdout(io.StringIO()): main(['connect', '--help'])\n"
+                "print([m for m in ('mcp', 'pydantic') if m in sys.modules])")
+        path = os.pathsep.join([str(Path(parlens.__file__).parents[1]), *filter(None, [os.environ.get("PYTHONPATH")])])
+        out = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env={**os.environ, "PYTHONPATH": path})
+        self.assertEqual(out.stdout.strip(), "[]", out.stderr[-500:])
+
     def test_the_agent_or_a_note_after_the_command(self) -> None:
         mcp = self._server("agy", "codex")
         for name in ("review_plan", "review_changes"):
@@ -3269,7 +3396,7 @@ class TestReadyCommands(unittest.TestCase):
             for said, meant in (("codex", "codex"), (" Codex ", "codex"), ("agy", "agy"), ("Antigravity", "agy")):
                 text = self._ask(mcp, name, agent=said)
                 self.assertIn(f"`agent` = '{meant}'", text)
-                self.assertNotIn("I added", text)
+                self.assertNotIn("I added: ", text)
             for said in ("codex, look at security", "claude"):  # Claude isn't installed here: let the model say so
                 text = self._ask(mcp, name, agent=said)
                 self.assertIn(f"I added: {said}", text)
@@ -3291,7 +3418,7 @@ class TestReadyCommands(unittest.TestCase):
             self.assertEqual(named - {tool} - tools[tool], set(), name)
             self.assertIn("`folder`", text)
             # As the first message of a conversation it was answered in German once.
-            self.assertTrue(text.endswith("if this is its first message, in English."), text[-80:])
+            self.assertTrue(text.endswith("if I have written nothing yet, in English."), text[-80:])
         self.assertIn("`changes` = 'auto'", self._ask(mcp, "review_changes"))
 
 

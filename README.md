@@ -133,7 +133,7 @@ parlens connect                 # shows the apps it finds and asks which ones
 parlens connect claude codex    # or name them: claude, claude-desktop, codex, cursor, agy
 ```
 
-Then restart the app. This gives the app the Parlens tools; the agents it can hand work to are found by themselves. An app that already has Parlens doesn't get it twice, and the rest of its settings stays. `parlens connect <app> --remove` takes Parlens out again.
+Then restart the app. This gives the app the Parlens tools; the agents it can hand work to are found by themselves. An app that already has Parlens doesn't get it twice, and the rest of its settings stays. Claude also gets the [ready commands](#ready-commands). `parlens connect <app> --remove` takes Parlens out again.
 
 For any other MCP client, or to do it by hand, copy the setup from the output of `parlens init`. The examples below show what it looks like; use the Python of the environment you installed Parlens in.
 
@@ -290,17 +290,19 @@ Features included in the viewer:
 
 ### Ready commands
 
-Some requests are ready to pick, as MCP prompts. In Claude Code type `/` and a part of the name:
+Some requests are ready to pick. In Claude Code, in the terminal or in the Code tab of the desktop app, type `/` and a part of the name:
 
 | Command | What happens |
 | --- | --- |
-| `/mcp__parlens__review_plan` | Another agent checks the plan you are working on against the project, before any code is written. |
-| `/mcp__parlens__review_changes` | Another agent reviews your git changes, see [below](#reviewing-your-changes). |
-| `/mcp__parlens__ask_others` | The other agents all get the question you are discussing, and their answers are compared. Only there with two or more agents. |
+| `/parlens:review-plan` | Another agent checks the plan you are working on against the project, before any code is written. |
+| `/parlens:review-changes` | Another agent reviews your git changes, see [below](#reviewing-your-changes). |
+| `/parlens:ask-others` | The other agents all get the question you are discussing, and their answers are compared. Needs two or more agents. |
 
-After a review the app you use checks each finding itself and changes nothing until you say so. You can name the agent, `/mcp__parlens__review_plan codex`, or add a note in quotes, `/mcp__parlens__review_changes "look at the login"`; without quotes Claude Code passes on only the first word. If your entry for Parlens has another name, it stands in place of `parlens`.
+After a review the app you use checks each finding itself and changes nothing until you say so. You can add an agent and a note: `/parlens:review-plan codex look at the login`. Only you start these commands, Claude doesn't by itself.
 
-Whether another app shows these commands depends on its support for MCP prompts. You can always ask in your own words instead.
+`parlens connect claude` and `parlens connect claude-desktop` add them, as three files in `~/.claude/commands/parlens`; `--no-commands` leaves them out. If you added Parlens earlier or by hand and don't have them, run the command once more. It writes the three files anew when a new version changes them, so to change a command, copy its file under another name into the folder above.
+
+Other apps get the same requests as MCP prompts, if they show those. In the terminal, Claude Code lists them too, as `/mcp__parlens__review_plan` and so on; of what you write after these, it passes on only the first word, unless it is in quotes. You can always ask in your own words instead.
 
 ### Reviewing your changes
 
@@ -458,6 +460,7 @@ Then:
 
 1. If you use the Parlens service, restart it: `parlens service restart`.
 2. Restart your MCP client — the app keeps running the old version until you do. On Claude Desktop, quit it from the system tray; closing the window is not enough.
+3. If you use Claude, run `parlens connect claude` (or `claude-desktop`) once more: it renews the [ready commands](#ready-commands).
 
 `parlens doctor` shows whether the running service has the same version as the installed package. Your config, logs and rooms are kept.
 
@@ -486,7 +489,8 @@ Run these steps in order (if you used a virtual environment, replace `parlens` w
 5. Optional — delete files left on disk:
    - Config, logs and rooms are stored in `~/.parlens/` by default (`~/.parlens/config.json` and `~/.parlens/logs/`, with rooms in `~/.parlens/logs/rooms/`). If you upgraded from `agy-lens` and only `~/.agy-lens/` exists, that folder is used instead; a source checkout defaults to `logs/` in its own folder.
    - If you set `log_dir` in `config.json` (or `PARLENS_LOG_DIR`), logs and rooms are in that folder instead (and if you used `PARLENS_CONFIG`, your config file is at that path).
-   - You may delete these folders when you are done, but **this deletes your conversation history and rooms for good**.
+   - If you removed Parlens from Claude by hand, delete the folder `~/.claude/commands/parlens` too.
+   - You may delete the folders with config and logs when you are done, but **this deletes your conversation history and rooms for good**.
 
 ---
 

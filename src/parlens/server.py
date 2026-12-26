@@ -24,11 +24,11 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .backends import AGENT_NAMES
 from .caller import UNKNOWN_NAME, caller_from_context
-from .commands import add_commands
 from .config import BridgeConfig, ConfigError, load_config
 from .diff import Changes, collect
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmCall, NpmManager
 from .processes import NESTED_TEXT
+from .prompts import add_commands
 from .room import ADDRESSING_RULE, quote_labels, room_members, speaker_label
 from .service import ServiceClient, load_or_create_token
 from .permissions import can_ask

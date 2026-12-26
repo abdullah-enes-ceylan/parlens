@@ -52,7 +52,7 @@ parlens service stop
 | File in `src/parlens` | What it does |
 | --- | --- |
 | `server.py` | The MCP tools. |
-| `commands.py` | The ready commands (MCP prompts). |
+| `commands.py`, `prompts.py` | The ready commands: their texts and the files for Claude Code, and the same as MCP prompts. |
 | `runner.py` | Starts agents, watches them, stops them, keeps the jobs. |
 | `backends.py` | What is special about each agent: its command line and its output. |
 | `room.py` | Rooms: messages, whose turn it is, what each agent gets to read. |

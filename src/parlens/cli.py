@@ -518,6 +518,7 @@ def main(argv: list[str] | None = None) -> int:
     p_connect.add_argument("apps", nargs="*", metavar="app", help=f"{', '.join(APPS)} (default: ask).")
     p_connect.add_argument("--remove", action="store_true", help="Remove Parlens from the app instead.")
     p_connect.add_argument("-y", "--yes", action="store_true", help="Don't ask.")
+    p_connect.add_argument("--no-commands", action="store_true", help="Don't add the ready commands (/parlens:review-plan ...) to Claude.")
     p_connect.add_argument("--file", default=None, help="Config file to change (claude-desktop and cursor).")
 
     p_autostart = sub.add_parser("autostart", help="Start the Parlens service when you log in.")
@@ -595,7 +596,7 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.command == "connect":
         from .connect import connect_command
-        return connect_command(args.apps, remove=args.remove, sure=args.yes, file=args.file)
+        return connect_command(args.apps, remove=args.remove, sure=args.yes, file=args.file, commands=not args.no_commands)
 
     if args.command == "autostart":
         from .autostart import autostart_command

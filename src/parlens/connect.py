@@ -2,7 +2,8 @@
 
 Apps with a command for it (Claude Code, Codex, Antigravity CLI) are changed through that command,
 the others (Claude Desktop, Cursor) by changing their JSON file. An entry that already starts
-Parlens is never doubled, and its own settings stay.
+Parlens is never doubled, and its own settings stay. The Claude apps also get the ready commands
+(see commands.py), one set for both.
 """
 
 from __future__ import annotations
@@ -18,9 +19,11 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+from .commands import COMMAND_NAMES, commands_folder, commands_state, remove_commands, write_commands
 from .config import ConfigError, default_config_home, discover_agy_path, find_config_file, write_config_file
 
 NAME = "parlens"
+CLAUDE_APPS = ("claude", "claude-desktop")  # they read the same folder for commands
 CODEX_TOOL_TIMEOUT_S = 3600  # Codex stops a tool after 60 seconds by default
 
 
@@ -275,8 +278,9 @@ def _entry_for(app: App, entry: dict[str, Any]) -> dict[str, Any]:
     return {**entry, "env": {**entry.get("env", {}), "PATH": path}} if path else entry
 
 
-def connect(app: App, entry: dict[str, Any], sure: bool = False, file: Path | None = None) -> bool:
-    """Add Parlens to one app; whether it has Parlens afterwards. `sure`: don't ask."""
+def connect(app: App, entry: dict[str, Any], sure: bool = False, file: Path | None = None, commands: bool = False) -> bool:
+    """Add Parlens to one app; whether it has Parlens afterwards. `sure`: don't ask. `commands`:
+    the app will get the ready commands as well, so name them in the question."""
     file = file or app.file()
     if file is None or not (app.found() or file.parent.is_dir()):
         raise ConfigError(f"{app.name} was not found on this computer.")
@@ -301,6 +305,8 @@ def connect(app: App, entry: dict[str, Any], sure: bool = False, file: Path | No
             raise ConfigError(f"{app.name} has an entry named `{NAME}` that doesn't start Parlens. Rename or remove it first: {file}")
         if not sure:
             print(f"{app.name}: adds `{NAME}` to {file}\n  it starts: {entry['command']} -m parlens")
+            if commands:
+                print(f"  and the commands {COMMAND_NAMES} to {commands_folder()}")
             if not ask("Go on?"):
                 print("Left as it is.")
                 return False
@@ -326,6 +332,41 @@ def disconnect(app: App, sure: bool = False, file: Path | None = None) -> None:
     print(f"{app.name}: Parlens is removed. {app.restart}")
 
 
+def _sync_commands(sure: bool) -> bool:
+    """Give Claude the ready commands or renew them; False if that failed."""
+    state = commands_state()
+    if state == "current" or (state == "none" and not sure and not ask(f"Add the commands {COMMAND_NAMES} to Claude?")):
+        return True
+    try:
+        write_commands()
+    except OSError as e:
+        print(f"The ready commands could not be written to {commands_folder()}: {e}")
+        return False
+    print(f"The commands {COMMAND_NAMES} are {'added' if state == 'none' else 'up to date again'}. Start a new Claude session to see them.")
+    return True
+
+
+def _drop_commands(files: dict[str, Path | None]) -> bool:
+    """Take the ready commands away once no Claude app has Parlens; False if that failed."""
+    if commands_state() == "none":
+        return True
+    try:
+        for app_id in CLAUDE_APPS:
+            if connected_as(APPS[app_id], files.get(app_id)):
+                print(f"The commands {COMMAND_NAMES} stay, {APPS[app_id].name} uses them.")
+                return True
+    except ConfigError as e:
+        print(f"The commands {COMMAND_NAMES} stay, because it isn't clear whether {APPS[app_id].name} still uses them: {e}")
+        return True
+    try:
+        remove_commands()
+    except OSError as e:
+        print(f"The ready commands could not be removed from {commands_folder()}: {e}")
+        return False
+    print(f"The commands {COMMAND_NAMES} are removed.")
+    return True
+
+
 def _state(app: App) -> str:
     try:
         there = connected_as(app)
@@ -340,7 +381,8 @@ def _named(ids: list[str]) -> list[App]:
     return [APPS[i] for i in dict.fromkeys(ids)]
 
 
-def _choose(remove: bool) -> list[App]:
+def _choose(remove: bool, commands: bool) -> list[App] | None:
+    """The apps to change; None if the user wants none."""
     found = [app for app in APPS.values() if app.found()]
     if not found:
         print(f"None of these apps was found: {', '.join(a.name for a in APPS.values())}.")
@@ -352,18 +394,29 @@ def _choose(remove: bool) -> list[App]:
     if not open_:
         print("Nothing to do.")
         return []
+    if commands and not remove and not {*CLAUDE_APPS}.isdisjoint(open_):
+        print(f"Claude also gets the commands {COMMAND_NAMES}.")
     try:
         answer = input(f"{'Remove Parlens from' if remove else 'Add Parlens to'} which ones? [{' '.join(open_)}]: ")
     except EOFError:
         print()
-        return []
+        return None
     chosen = re.split(r"[\s,]+", answer.strip().lower()) if answer.strip() else open_
     if chosen in (["n"], ["no"], ["none"]):
-        return []
+        return None
     return _named(chosen)
 
 
-def connect_command(ids: list[str], remove: bool = False, sure: bool = False, file: str | None = None) -> int:
+def _has_parlens(app: App, file: Path | None = None) -> bool:
+    try:
+        return connected_as(app, file) is not None
+    except ConfigError:  # said elsewhere
+        return False
+
+
+def connect_command(
+    ids: list[str], remove: bool = False, sure: bool = False, file: str | None = None, commands: bool = True
+) -> int:
     named = _named(ids)
     path = Path(file).expanduser() if file else None
     if path and (len(named) != 1 or named[0].program):
@@ -374,17 +427,26 @@ def connect_command(ids: list[str], remove: bool = False, sure: bool = False, fi
 
         print(f"Parlens isn't set up yet. Run this first: {_own_command('init')}")
         return 1
-    apps = named or _choose(remove)
+    apps = named or _choose(remove, commands)
+    if apps is None:
+        return 0
     failed = False
+    had = {app.id for app in APPS.values() if app.id in CLAUDE_APPS and _has_parlens(app, path if app in named else None)}
     for app in apps:
         try:
             if remove:
                 disconnect(app, sure or not ids, path)
             else:
-                connect(app, new_entry(config), sure or not ids, path)
+                connect(app, new_entry(config), sure or not ids, path, commands and app.id in CLAUDE_APPS)
         except (ConfigError, OSError) as e:
             print(f"{app.name}: {e}" if app.name not in str(e) else str(e))
             failed = True
+    claude = [app for app in (apps if remove else named or APPS.values()) if app.id in CLAUDE_APPS]
+    if remove and claude:
+        failed |= not _drop_commands({app.id: path for app in named})
+    elif commands and (having := {app.id for app in claude if _has_parlens(app, path)}):
+        # Whoever just added Parlens has seen the commands in that question.
+        failed |= not _sync_commands(sure or bool(having - had))
     return int(failed)
 
 
@@ -402,7 +464,8 @@ def offer(config: Path) -> bool:
         return False
     names = [a.name for a in apps]
     listed = " and ".join(filter(None, [", ".join(names[:-1]), names[-1]]))
-    if not ask(f"Add Parlens to {listed}?"):
+    claude = [app for app in apps if app.id in CLAUDE_APPS]
+    if not ask(f"Add Parlens to {listed}?" + (f" Claude also gets the commands {COMMAND_NAMES}." if claude else "")):
         return False
     for app in apps:
         try:
@@ -410,4 +473,6 @@ def offer(config: Path) -> bool:
         except (ConfigError, OSError) as e:
             print(f"{app.name}: {e}")
             done = False
+    if any(_has_parlens(app) for app in claude):
+        _sync_commands(sure=True)
     return done
