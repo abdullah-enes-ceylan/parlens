@@ -4,6 +4,7 @@
 
 ### Added
 
+- Ready commands, which you pick from the menu of your app instead of typing the request: *Review this plan* lets another agent look for faults in a plan before any code is written, *Review my changes* does the same with your git changes, and *Ask the others* puts the question at hand to the other agents and compares their answers. In Claude Code type `/` and look for `review_plan`, `review_changes` and `ask_others`. Other apps show them if they support MCP prompts.
 - The viewer shows how much of each agent's quota is left and when it is renewed, at the bottom of the menu; a click shows every limit. Looking costs no quota. Antigravity is asked directly and Codex's numbers are from its last use on this computer. Claude's are from its last run through Parlens, so what you use in the Claude app is missing there; the time they are from stands next to them.
 
 ## 3.2.0

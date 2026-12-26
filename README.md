@@ -288,6 +288,20 @@ Features included in the viewer:
 | `npm_stop` *(optional)* | Stop a background `dev` / `preview` server and its process tree. |
 | `npm_status` *(optional)* | List managed background npm processes. |
 
+### Ready commands
+
+Some requests are ready to pick, as MCP prompts. In Claude Code type `/` and a part of the name:
+
+| Command | What happens |
+| --- | --- |
+| `/mcp__parlens__review_plan` | Another agent checks the plan you are working on against the project, before any code is written. |
+| `/mcp__parlens__review_changes` | Another agent reviews your git changes, see [below](#reviewing-your-changes). |
+| `/mcp__parlens__ask_others` | The other agents all get the question you are discussing, and their answers are compared. Only there with two or more agents. |
+
+After a review the app you use checks each finding itself and changes nothing until you say so. You can name the agent, `/mcp__parlens__review_plan codex`, or add a note in quotes, `/mcp__parlens__review_changes "look at the login"`; without quotes Claude Code passes on only the first word. If your entry for Parlens has another name, it stands in place of `parlens`.
+
+Whether another app shows these commands depends on its support for MCP prompts. You can always ask in your own words instead.
+
 ### Reviewing your changes
 
 Ask for example: *"Let Codex review my changes."* The app you ask calls `adversarial_review` with `changes`, and Parlens collects them from git:

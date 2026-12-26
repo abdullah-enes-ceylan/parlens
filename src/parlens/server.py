@@ -24,6 +24,7 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .backends import AGENT_NAMES
 from .caller import UNKNOWN_NAME, caller_from_context
+from .commands import add_commands
 from .config import BridgeConfig, ConfigError, load_config
 from .diff import Changes, collect
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmCall, NpmManager
@@ -707,6 +708,9 @@ def create_server(
             for m, info in s["by_model"].items():
                 lines.append(f"  - {m}: {info['count']} calls, {info['tokens']:,} tokens, avg {info['avg_s']}s")
         return "\n".join(lines)
+
+    if not runner.nested():  # an agent we started can't hand out work
+        add_commands(mcp, agents)
 
     # --- Room tools ----------------------------------------------------------
     # Not inside an agent we started: one that posts into rooms itself could loop.

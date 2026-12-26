@@ -3212,6 +3212,89 @@ class TestAskAgents(unittest.TestCase):
             self.assertEqual("ask_agents" in mcp.instructions, there)
 
 
+class TestReadyCommands(unittest.TestCase):
+    """MCP prompts: Claude Code shows them as commands (commands.py)."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+
+    def _server(self, *agents: str):
+        from parlens.server import create_server
+
+        paths = {f"{a}_path": sys.executable for a in agents}
+        cfg = BridgeConfig(**{"agy_path": None, **paths}, allowed_roots=[self.root], log_dir=self.root / "logs")
+        with mock.patch("parlens.runner.discover_claude_path", side_effect=lambda path: path), \
+                mock.patch("parlens.runner.discover_codex_path", side_effect=lambda path: path):
+            mcp, runner, *_ = create_server(cfg)
+        self.addCleanup(runner.cleanup_all)
+        return mcp
+
+    def _ask(self, mcp, name: str = "", **arguments: str):
+        """The list of commands, or the text of one."""
+        import asyncio
+
+        from mcp import Client
+
+        async def go():
+            async with Client(mcp) as c:
+                if not name:
+                    return (await c.list_prompts()).prompts
+                return (await c.get_prompt(name, arguments)).messages
+
+        got = asyncio.run(go())
+        if not name:
+            return {p.name: p for p in got}
+        self.assertEqual([m.role for m in got], ["user"])
+        return got[0].content.text
+
+    def test_which_commands_there_are(self) -> None:
+        found = self._ask(self._server("agy", "claude", "codex"))
+        self.assertEqual(list(found), ["review_plan", "review_changes", "ask_others"])
+        for name, prompt in found.items():
+            self.assertTrue(prompt.title and prompt.description, name)
+            args = [(a.name, bool(a.required), bool(a.description)) for a in prompt.arguments or []]
+            self.assertEqual(args, [] if name == "ask_others" else [("agent", False, True)])
+        self.assertEqual(list(self._ask(self._server("claude"))), ["review_plan", "review_changes"])  # nobody else to ask
+        self.assertEqual(self._ask(self._server()), {})
+        with mock.patch.dict(os.environ, {"PARLENS_NESTED": "1"}):  # an agent of ours can't hand out work
+            self.assertEqual(self._ask(self._server("agy", "claude", "codex")), {})
+
+    def test_the_agent_or_a_note_after_the_command(self) -> None:
+        mcp = self._server("agy", "codex")
+        for name in ("review_plan", "review_changes"):
+            plain = self._ask(mcp, name)
+            self.assertNotIn("`agent`", plain)
+            for said, meant in (("codex", "codex"), (" Codex ", "codex"), ("agy", "agy"), ("Antigravity", "agy")):
+                text = self._ask(mcp, name, agent=said)
+                self.assertIn(f"`agent` = '{meant}'", text)
+                self.assertNotIn("I added", text)
+            for said in ("codex, look at security", "claude"):  # Claude isn't installed here: let the model say so
+                text = self._ask(mcp, name, agent=said)
+                self.assertIn(f"I added: {said}", text)
+                self.assertNotIn("`agent` =", text)
+            self.assertEqual(self._ask(mcp, name, agent="  "), plain)
+        # Without agy the tool would take the first one, which may be the asking model itself.
+        self.assertIn("one that isn't you", self._ask(self._server("claude", "codex"), "review_plan"))
+        self.assertNotIn("isn't you", self._ask(self._server("claude"), "review_plan"))
+
+    def test_the_texts_name_only_what_exists(self) -> None:
+        import asyncio
+
+        mcp = self._server("agy", "claude", "codex")
+        tools = {t.name: set(t.input_schema["properties"]) for t in asyncio.run(mcp.list_tools())}
+        for name, tool in (("review_plan", "adversarial_review"), ("review_changes", "adversarial_review"), ("ask_others", "ask_agents")):
+            text = self._ask(mcp, name, **({} if name == "ask_others" else {"agent": "codex"}))
+            named = set(re.findall(r"`(\w+)`", text))
+            self.assertIn(tool, named)
+            self.assertEqual(named - {tool} - tools[tool], set(), name)
+            self.assertIn("`folder`", text)
+            # As the first message of a conversation it was answered in German once.
+            self.assertTrue(text.endswith("if this is its first message, in English."), text[-80:])
+        self.assertIn("`changes` = 'auto'", self._ask(mcp, "review_changes"))
+
+
 class TestNestedAgents(unittest.TestCase):
     """An agent that Parlens started must not start further agents through Parlens."""
 
