@@ -27,6 +27,7 @@ from .config import IS_WINDOWS, ConfigError, add_allowed_root
 from .filelock import file_lock
 from .live import LiveBoard, _ends_with_newline, tail_lines
 from .permissions import DECISIONS, answer_request, find_request, open_requests, still_the_same
+from .quota import QuotaBoard
 
 log = logging.getLogger("parlens.viewer")
 
@@ -4291,6 +4292,7 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
     ) -> None:
         self.store = store
         self.runner = runner
+        self.quota = QuotaBoard(runner) if runner else None
         self.npm_mgr = npm_mgr
         self.room_mgr = room_mgr
         # Write requests must carry this token (X-Parlens-Token) when it is set; the page gets
@@ -4546,6 +4548,9 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             return
         if path == "/api/stats":
             self._send_json(store.compute_stats())
+            return
+        if path == "/api/quota":
+            self._send_json(self.server.quota.snapshot() if self.server.quota else {"refreshing": False, "agents": []})
             return
         if path == "/api/jobs":
             self._send_json([j for j in self.server.merged_jobs() if not _is_room_item(j)])

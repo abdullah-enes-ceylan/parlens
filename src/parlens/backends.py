@@ -9,6 +9,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 import tomllib
 from dataclasses import dataclass
 from pathlib import Path
@@ -16,6 +17,7 @@ from typing import Any
 
 from .config import IS_WINDOWS, configured_program, find_program
 from .processes import agent_env
+from .quota import parse_claude
 
 # Agent id -> the name people see. Logged events carry the id as `agent`; older ones have none
 # and are all agy's.
@@ -381,9 +383,10 @@ class ClaudeStream:
 
     Events (one JSON object per line, field `type`): system/init (session_id, model),
     assistant (message.model, message.content[]: thinking / tool_use / text), user
-    (tool results), result (result, is_error, subtype, session_id, modelUsage) and other
-    system notices. Keeps the live step for the viewer and the text written so far, so a
-    turn stopped by the watchdog or the user still leaves its partial reply.
+    (tool results), rate_limit_event (see quota.py), result (result, is_error, subtype,
+    session_id, modelUsage) and other system notices. Keeps the live step for the viewer and
+    the text written so far, so a turn stopped by the watchdog or the user still leaves its
+    partial reply.
     """
 
     def __init__(self) -> None:
@@ -393,6 +396,7 @@ class ClaudeStream:
         self.steps = 0
         self.current = "starting claude"
         self.result: dict[str, Any] | None = None
+        self.quota: tuple[list[dict[str, Any]], float] | None = None  # what is left, and when Claude said so
 
     def feed(self, line: str) -> tuple[str | None, bool]:
         """Consume one line; return (label for the live view or None, whether a step finished)."""
@@ -426,6 +430,9 @@ class ClaudeStream:
                     self.current = "writing the reply"
         elif kind == "user":
             self.current = "reading the tool result"
+        elif kind == "rate_limit_event":
+            if limits := parse_claude(ev.get("rate_limit_info")):
+                self.quota = (limits, time.time())
         elif kind == "result":
             self.result = ev
             self.session_id = ev.get("session_id") or self.session_id

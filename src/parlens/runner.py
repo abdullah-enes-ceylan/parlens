@@ -50,6 +50,7 @@ from .live import HEARTBEAT_S, LiveBoard
 from .permissions import FolderPermissions
 from .processes import NESTED_TEXT, agent_env, ancestors, marked_nested, start_tracked, stop_tracked
 from .project_trust import unknown_agy_programs, unknown_claude_settings
+from .quota import remember
 
 log = logging.getLogger("parlens.runner")
 
@@ -567,6 +568,7 @@ class AgyRunner:
         self._models_cache: tuple[float, str] | None = None
         self._models_cache_ttl_s = 300.0
         self._agy_help: str | None = None  # `agy --help`, read once
+        self._usage_job: JobRecord | None = None  # a running `agy usage`
         self.agy = AgyBackend(self)
         self.backends: dict[str, Backend] = {"agy": self.agy}
         if claude := discover_claude_path(config.claude_path):
@@ -885,16 +887,19 @@ class AgyRunner:
             raise BridgeError(f"Invalid conversation_id (must be UUID): {conversation_id!r}")
         if agent not in self.backends:
             raise BridgeError(f"{name} CLI not found. Install it, or set {agent}_path in config.json, and restart Parlens.")
-        if agent == "agy" and (not self.config.agy_path or not Path(self.config.agy_path).is_file()):
+        if agent == "agy" and not self.agy_installed():
             raise BridgeError(
                 f"Antigravity CLI (agy) not found ({self.config.agy_path!r}). "
                 "Ensure `agy` is installed and on PATH or set agy_path in config.json."
             )
         return cwd
 
+    def agy_installed(self) -> bool:
+        return bool(self.config.agy_path and Path(self.config.agy_path).is_file())
+
     def available_agents(self) -> list[str]:
         """Agents an MCP client can use here: installed and not turned off."""
-        installed = [a for a in self.backends if a != "agy" or (self.config.agy_path and Path(self.config.agy_path).is_file())]
+        installed = [a for a in self.backends if a != "agy" or self.agy_installed()]
         return [a for a in installed if a not in self.config.disabled_agents]
 
     # --- Event emission -----------------------------------------------------
@@ -1368,6 +1373,9 @@ class AgyRunner:
             e.partial = stream.partial_text
             e.model = getattr(stream, "model", None) or req.model
             raise e from None
+        finally:  # a run that failed because the quota is used up says so too
+            if said := getattr(stream, "quota", None):
+                remember(self.config.log_dir, backend.id, *said)
 
         elapsed = time.monotonic() - started
         files = changes_since(self._before.get(turn_id), cwd)
@@ -1793,9 +1801,28 @@ class AgyRunner:
         self._codex_models, self._codex_models_at = models, time.monotonic()
         return models
 
-    def cleanup_all(self) -> None:
+    def agy_usage(self) -> str | None:
+        """What `agy usage --json` prints (see quota.py). It starts no model and costs no quota.
+
+        None if this agy has no such command: it could take the word for a prompt."""
+        if not self.agy_installed() or not self._agy_is_current():
+            return None
+        if not re.search(r"^\s+usage\s", self._agy_help or "", re.MULTILINE):
+            return None
+        job = JobRecord("usage", "usage", "", None, "plan", "", time.monotonic(), time.time())
         with self._jobs_lock:
-            jobs = list(self._jobs.values())
+            if self._publisher_stop.is_set():  # Parlens is stopping
+                return None
+            self._usage_job = job
+        rc, out, _ = self._exec_process([str(self.config.agy_path), "usage", "--json"], Path.home(), 10, job=job)
+        if rc != 0:
+            raise BridgeError(f"agy usage failed (exit {rc})")
+        return out
+
+    def cleanup_all(self) -> None:
+        self._publisher_stop.set()
+        with self._jobs_lock:
+            jobs = [*self._jobs.values(), *([self._usage_job] if self._usage_job else [])]
         for job in jobs:
             with job.lock:
                 proc = job.proc
@@ -1803,7 +1830,6 @@ class AgyRunner:
             if proc is not None:
                 kill_process_tree(proc)
         self._executor.shutdown(wait=False, cancel_futures=True)
-        self._publisher_stop.set()
         self.permissions.close()
         try:
             with self._publish_lock:  # not while it is being written

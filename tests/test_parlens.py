@@ -8714,5 +8714,319 @@ class TestService(unittest.TestCase):
                     self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
+class TestQuota(unittest.TestCase):
+    """How much of each agent's quota is left (quota.py)."""
+
+    NOW = 1_798_240_000.0
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.codex_home = self.root / "codex"
+        self.log_dir = self.root / "logs"
+        agy = self.root / "agy.exe"
+        agy.write_text("stub", encoding="utf-8")
+        for patch in (
+            mock.patch.dict(os.environ, {"CODEX_HOME": str(self.codex_home)}),
+            mock.patch("parlens.runner.discover_claude_path", return_value="claude"),
+            mock.patch("parlens.runner.discover_codex_path", return_value="codex"),
+        ):
+            patch.start()
+            self.addCleanup(patch.stop)
+        self.cfg = BridgeConfig(agy_path=str(agy), allowed_roots=[self.root], log_dir=self.log_dir)
+
+    def _runner(self) -> AgyRunner:
+        runner = AgyRunner(self.cfg)
+        runner._agy_help = "--print --settings\n  usage           Show account quota usage\n"
+        self.addCleanup(runner.cleanup_all)
+        return runner
+
+    @staticmethod
+    def _iso(when: float) -> str:
+        return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(when))
+
+    def _agy(self, *groups: tuple, **more) -> str:
+        """Output of `agy usage --json`; a group is (id, name, weekly left, five hours left, reset)."""
+        made = []
+        for gid, name, weekly, hours, reset in groups:
+            buckets = [{"id": f"{gid}-weekly", "window": "weekly", "remaining_fraction": weekly},
+                       {"id": f"{gid}-5h", "window": "5h", "remaining_fraction": hours}]
+            for bucket in buckets if reset else []:
+                bucket["reset_time"] = self._iso(reset)
+            made.append({"name": name, "description": "words", "buckets": buckets})
+        return json.dumps({"response": "text", "command": {"name": "usage", "data": {"groups": made, **more}}})
+
+    def _codex(self, day: str, name: str, *events: dict | None, mtime: float | None = None, after: str = "") -> Path:
+        path = self.codex_home / "sessions" / day / f"rollout-{name}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        lines = [json.dumps({"timestamp": self._iso(self.NOW - 60), "type": "event_msg", "payload": {"type": "user_message", "message": "secret words"}})]
+        for limits in events:
+            lines.append(json.dumps({"timestamp": self._iso(mtime or self.NOW), "type": "event_msg",
+                                     "payload": {"type": "token_count", "info": {}, "rate_limits": limits}}))
+        path.write_text("\n".join(lines) + "\n" + after, encoding="utf-8")
+        os.utime(path, (mtime or self.NOW,) * 2)
+        return path
+
+    def _limits(self, used: float = 8.0, minutes: int = 43200, resets: float | None = None, **more) -> dict:
+        return {"limit_id": "codex", "primary": {"used_percent": used, "window_minutes": minutes,
+                "resets_at": int(resets or self.NOW + 9000)}, "secondary": None, "plan_type": "free", **more}
+
+    def _claude(self, hours: float = 0.26, week: float = 0.08, resets: float | None = None) -> dict:
+        reset = int(resets or self.NOW + 9000)
+        return {"type": "rate_limit_event", "rate_limit_info": {
+            "status": "allowed", "resetsAt": reset, "rateLimitType": "five_hour", "unifiedWindows": {
+                "five_hour": {"utilization": hours, "resetsAt": reset, "status": "allowed"},
+                "seven_day": {"utilization": week, "resetsAt": reset + 500_000, "status": "allowed"}}}}
+
+    def test_agy_output(self) -> None:
+        from parlens.quota import parse_agy
+
+        reset = self.NOW + 3600
+        got = parse_agy(self._agy(("gemini", "Gemini Models", 0.6834, 0.9381, reset), ("3p", "Claude and GPT models", 1, 1, None)))
+        self.assertEqual([(q["group"], q["main"], q["minutes"], q["left"], q["resets_at"]) for q in got], [
+            ("Gemini Models", True, 10080, 68, reset), ("Gemini Models", True, 300, 94, reset),
+            ("Claude and GPT models", False, 10080, 100, None), ("Claude and GPT models", False, 300, 100, None)])
+        for text in ("", "not json", "[]", "{}", '{"command": null}', '{"command": {"data": {"groups": [1, {"buckets": [2, {}]}]}}}',
+                     self._agy(("gemini", "Gemini Models", "0.5", None, None)), self._agy(("gemini", "Gemini Models", 68, -1, None)),
+                     self._agy(("gemini", "Gemini Models", True, float("nan"), None))):
+            self.assertEqual(parse_agy(text), [], text)
+
+    def test_claude_event(self) -> None:
+        from parlens.quota import parse_claude
+
+        got = parse_claude(self._claude(0.93)["rate_limit_info"])
+        self.assertEqual([(q["minutes"], q["left"]) for q in got], [(300, 7), (10080, 92)])
+        self.assertEqual(parse_claude(self._claude(1.04)["rate_limit_info"])[0]["left"], 0)  # a little over
+        for info in (None, [], {}, {"unifiedWindows": []}, {"unifiedWindows": {"five_hour": 3, "new_window": {"utilization": 0.1}}},
+                     {"unifiedWindows": {"five_hour": {"utilization": 26}}}):  # percent instead of a share: no guessing
+            self.assertEqual(parse_claude(info), [], info)
+
+    def test_codex_reads_the_file_that_changed_last(self) -> None:
+        from parlens.quota import read_codex
+
+        self.assertIsNone(read_codex())  # no folder at all
+        self._codex("2026/12/26", "new-name", self._limits(50), mtime=self.NOW - 5000)
+        # A conversation that goes on writes into its old file, in the folder of an old day.
+        self._codex("2026/12/01", "old-name", self._limits(1), self._limits(8), mtime=self.NOW - 10)
+        limits, seen = read_codex()
+        self.assertEqual([(q["minutes"], q["left"]) for q in limits], [(43200, 92)])
+        self.assertEqual(seen, self.NOW - 10)
+
+    def test_codex_file_without_limits(self) -> None:
+        from parlens.quota import read_codex
+
+        self._codex("2026/12/25", "a", self._limits(30, 300, secondary={"used_percent": 60, "window_minutes": 10080}), mtime=self.NOW - 900)
+        self._codex("2026/12/26", "b", None, mtime=self.NOW - 20, after='{"type": "token_count", "rate_limits": {"primary"')
+        self._codex("2026/12/26", "c", self._limits(99, limit_id="codex_other"), mtime=self.NOW - 10)  # of one model only
+        self._codex("2026/12/26", "d", self._limits(77), mtime=self.NOW - 5, after="x" * 300_000)  # too far from the end
+        limits, seen = read_codex()
+        self.assertEqual([(q["minutes"], q["left"], q["resets_at"]) for q in limits], [(300, 70, self.NOW + 9000), (10080, 40, None)])
+        self.assertEqual(seen, self.NOW - 900)
+
+    def test_claude_is_remembered_even_if_the_run_fails(self) -> None:
+        from parlens.quota import recall
+
+        runner = self._runner()
+        events = [*claude_events("x")[:1], self._claude(1.0)]
+        for end in ({"rc": 1}, {"raise_exc": BridgeError("Timeout: it took too long")}):
+            with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(events, **end)):
+                with self.assertRaises(BridgeError):
+                    runner.ask_sync("hi", str(self.root), agent="claude")
+            limits, seen = recall(self.log_dir, "claude")
+            self.assertEqual([q["left"] for q in limits], [0, 92])
+            self.assertAlmostEqual(seen, time.time(), delta=30)
+            (self.log_dir / "quota-claude.json").unlink()
+
+    def test_a_run_goes_on_if_nothing_can_be_remembered(self) -> None:
+        runner = self._runner()
+        with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream([self._claude(), *claude_events("fine")])), \
+                mock.patch("parlens.quota._replace_with_retry", side_effect=PermissionError("in use")):
+            self.assertIn("fine", runner.ask_sync("hi", str(self.root), agent="claude"))
+
+    def test_older_news_never_replaces_newer(self) -> None:
+        from parlens.quota import parse_claude, recall, remember
+
+        def _left() -> int:
+            return recall(self.log_dir, "claude")[0][0]["left"]
+
+        remember(self.log_dir, "claude", parse_claude(self._claude(0.5)["rate_limit_info"]), self.NOW)
+        remember(self.log_dir, "claude", parse_claude(self._claude(0.2)["rate_limit_info"]), self.NOW - 60)
+        self.assertEqual(_left(), 50)
+        with mock.patch("parlens.quota.file_lock") as lock:  # somebody else keeps the lock
+            lock.return_value.__enter__.return_value = False
+            remember(self.log_dir, "claude", parse_claude(self._claude(0.9)["rate_limit_info"]), self.NOW + 60)
+        self.assertEqual(_left(), 50)
+        remember(self.log_dir, "claude", parse_claude(self._claude(0.6)["rate_limit_info"]), self.NOW + 60)
+        self.assertEqual(_left(), 40)
+        ahead = time.time() + 86_400  # the clock was wrong then: it must not block what comes now
+        remember(self.log_dir, "claude", parse_claude(self._claude(0.1)["rate_limit_info"]), ahead)
+        remember(self.log_dir, "claude", parse_claude(self._claude(0.4)["rate_limit_info"]), time.time())
+        self.assertEqual(_left(), 60)
+        for broken in ("", "{", "[]", '{"observed_at": "x", "limits": []}', '{"observed_at": 5, "limits": [{"left": "a"}]}'):
+            (self.log_dir / "quota-claude.json").write_text(broken, encoding="utf-8")
+            self.assertIsNone(recall(self.log_dir, "claude"), broken)
+        remember(self.log_dir, "claude", parse_claude(self._claude(0.7)["rate_limit_info"]), self.NOW)  # and it recovers
+        self.assertEqual(_left(), 30)
+
+    def _board(self, runner: AgyRunner, answer):
+        """A board whose agy says `answer` (text, exception or function), and the calls to it."""
+        from parlens.quota import QuotaBoard
+
+        calls: list[list[str]] = []
+
+        def _exec(cmd, cwd, timeout_s, job=None):
+            calls.append(cmd[1:])
+            if callable(answer):
+                return 0, answer(), ""
+            if isinstance(answer, Exception):
+                raise answer
+            return 0, answer, ""
+
+        patch = mock.patch.object(runner, "_exec_process", side_effect=_exec)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return QuotaBoard(runner), calls
+
+    def _settled(self, board, now: float | None = None) -> dict:
+        """The board's answer once agy has said its part."""
+        for _ in range(200):
+            got = board.snapshot(now)
+            if not got["refreshing"]:
+                return {a["agent"]: a for a in got["agents"]}
+            time.sleep(0.01)
+        self.fail("agy is asked for ever")
+
+    def test_board_shows_all_agents(self) -> None:
+        from parlens.quota import parse_claude, remember
+
+        runner = self._runner()
+        self.cfg.disabled_agents = ["claude", "codex"]  # turned off for MCP clients only; rooms still use them
+        self._codex("2026/12/26", "a", self._limits(8, email="me@example.com"))
+        remember(self.log_dir, "claude", parse_claude(self._claude()["rate_limit_info"]), self.NOW - 60)
+        board, calls = self._board(runner, self._agy(("gemini", "Gemini Models", 0.5, 0.9, self.NOW + 50), account="me@example.com"))
+        first = board.snapshot(self.NOW)
+        self.assertEqual([a["agent"] for a in first["agents"] if a["agent"] != "agy"], ["codex", "claude"])  # doesn't wait for agy
+        got = self._settled(board, self.NOW)
+        self.assertEqual(list(got), ["agy", "codex", "claude"])
+        self.assertEqual({n: a["observed_at"] for n, a in got.items()}, {"agy": self.NOW, "codex": self.NOW, "claude": self.NOW - 60})
+        self.assertEqual([q["left"] for q in got["claude"]["limits"]], [74, 92])
+        for agent in got.values():
+            self.assertEqual(set(agent), {"agent", "observed_at", "limits"})
+            for limit in agent["limits"]:
+                self.assertEqual(set(limit), {"group", "main", "minutes", "left", "resets_at"})
+        shown = json.dumps(got) + (self.log_dir / "quota-claude.json").read_text(encoding="utf-8")
+        for private in ("example.com", "secret words", "free"):
+            self.assertNotIn(private, shown)
+        self.assertEqual(calls, [["usage", "--json"]])
+
+    def test_a_limit_whose_time_has_passed_is_unknown(self) -> None:
+        from parlens.quota import parse_claude, remember
+
+        self._codex("2026/12/26", "a", self._limits(85, resets=self.NOW - 1, secondary={"used_percent": 5, "window_minutes": 300}),
+                    mtime=self.NOW - 301 * 60)  # the second one doesn't say when: at the latest after its length
+        remember(self.log_dir, "claude", parse_claude(self._claude(0.9, 0.23, resets=self.NOW - 1)["rate_limit_info"]), self.NOW - 90)
+        board, _ = self._board(self._runner(), "{}")
+        got = self._settled(board, self.NOW)
+        self.assertEqual([q["left"] for q in got["codex"]["limits"]], [None, None])
+        self.assertEqual([q["left"] for q in got["claude"]["limits"]], [None, 77])
+        self.assertNotIn("agy", got)  # nothing it says is understood
+
+    def test_agy_is_asked_once_and_not_too_often(self) -> None:
+        go, runner = threading.Event(), self._runner()
+        self.addCleanup(go.set)
+        text = self._agy(("gemini", "Gemini Models", 0.5, 0.9, self.NOW + 200))
+        board, calls = self._board(runner, lambda: go.wait(5) and text)
+        for _ in range(5):
+            self.assertTrue(board.snapshot(self.NOW)["refreshing"])
+        go.set()
+        self._settled(board, self.NOW)
+        self._settled(board, self.NOW + 199)
+        self.assertEqual(len(calls), 1)
+        self._settled(board, self.NOW + 201)  # a limit was renewed meanwhile
+        self.assertEqual(len(calls), 2)
+        self._settled(board, self.NOW + 250)
+        self.assertEqual(len(calls), 2)
+        self._settled(board, self.NOW + 502)
+        self.assertEqual(len(calls), 3)
+
+    def test_agy_that_fails_is_left_alone_for_a_while(self) -> None:
+        board, calls = self._board(self._runner(), BridgeError("agy said: me@example.com"))
+        with self.assertLogs("parlens.quota", "WARNING") as logged:
+            self.assertEqual(self._settled(board, self.NOW), {})
+            self.assertEqual(self._settled(board, self.NOW + 100), {})
+        self.assertEqual(len(calls), 1)
+        self.assertNotIn("example.com", "\n".join(logged.output))
+
+    def test_agy_without_the_command_is_never_asked(self) -> None:
+        # An older agy could take "usage" for a prompt, and that would cost quota.
+        for text in ("--print --settings\n  update   Update CLI\n", "--print --settings  shows the usage of it\n"):
+            runner = self._runner()
+            runner._agy_help = text
+            board, calls = self._board(runner, self._agy(("gemini", "Gemini Models", 0.5, 0.9, None)))
+            self.assertEqual((self._settled(board, self.NOW), calls), ({}, []))
+        runner = self._runner()
+        runner.config.agy_path = str(self.root / "gone.exe")
+        board, calls = self._board(runner, "{}")
+        self.assertEqual((self._settled(board, self.NOW), calls), ({}, []))
+
+    def test_agents_that_are_not_installed(self) -> None:
+        from parlens.quota import parse_claude, remember
+
+        self._codex("2026/12/26", "a", self._limits())
+        remember(self.log_dir, "claude", parse_claude(self._claude()["rate_limit_info"]), self.NOW)
+        with mock.patch("parlens.runner.discover_claude_path", return_value=None), \
+                mock.patch("parlens.runner.discover_codex_path", return_value=None):
+            runner = self._runner()
+        board, _ = self._board(runner, "{}")
+        self.assertEqual(self._settled(board, self.NOW), {})
+
+    def test_stopping_parlens_ends_the_question(self) -> None:
+        runner = self._runner()
+        script = self.root / "slow.py"
+        script.write_text("import time; time.sleep(60)", encoding="utf-8")
+        real, started = subprocess.Popen, []
+
+        def _slow(cmd, **options):
+            started.append(real([sys.executable, str(script)], **options))
+            return started[-1]
+
+        failed: list[Exception] = []
+
+        def _ask() -> None:
+            try:
+                runner.agy_usage()
+            except BridgeError as e:
+                failed.append(e)
+
+        with mock.patch("parlens.runner.subprocess.Popen", side_effect=_slow):
+            asking = threading.Thread(target=_ask)
+            asking.start()
+            _wait_for(lambda: runner._usage_job and runner._usage_job.proc, step=0.01)
+        runner.cleanup_all()
+        asking.join(8)
+        self.assertFalse(asking.is_alive())
+        self.assertIsNotNone(started[0].poll())
+        self.assertEqual(len(failed), 1)
+        self.assertIsNone(runner.agy_usage())  # none after that either
+
+    def test_page_can_ask(self) -> None:
+        def _get(runner) -> dict:
+            srv = start_viewer_in_background(ViewerStore(self.log_dir), host="127.0.0.1", port=0, runner=runner)
+            try:
+                with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/api/quota", timeout=3) as r:
+                    return json.loads(r.read().decode("utf-8"))
+            finally:
+                srv.shutdown()
+                srv.server_close()
+
+        self._codex("2026/12/26", "a", self._limits(resets=time.time() + 900), mtime=time.time())
+        runner = self._runner()
+        runner.config.agy_path = None
+        got = _get(runner)
+        self.assertEqual((got["refreshing"], got["agents"][0]["agent"], got["agents"][0]["limits"][0]["left"]), (False, "codex", 92))
+        self.assertEqual(_get(None), {"refreshing": False, "agents": []})
+
+
 if __name__ == "__main__":
     unittest.main()
