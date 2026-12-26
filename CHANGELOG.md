@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- The viewer shows how much of each agent's quota is left and when it is renewed, at the bottom of the menu; a click shows every limit. Looking costs no quota. Antigravity is asked directly and Codex's numbers are from its last use on this computer. Claude's are from its last run through Parlens, so what you use in the Claude app is missing there; the time they are from stands next to them.
+
 ## 3.2.0
 
 ### Added

@@ -1814,7 +1814,8 @@ class AgyRunner:
             if self._publisher_stop.is_set():  # Parlens is stopping
                 return None
             self._usage_job = job
-        rc, out, _ = self._exec_process([str(self.config.agy_path), "usage", "--json"], Path.home(), 10, job=job)
+        # Mostly it takes three seconds, now and then much longer.
+        rc, out, _ = self._exec_process([str(self.config.agy_path), "usage", "--json"], Path.home(), 30, job=job)
         if rc != 0:
             raise BridgeError(f"agy usage failed (exit {rc})")
         return out

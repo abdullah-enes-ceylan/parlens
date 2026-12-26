@@ -246,6 +246,7 @@ How the service fits with your MCP client:
 
 Features included in the viewer:
 - Instant incremental SSE stream (no full-file re-reads)
+- **Quota left** of each agent and when it is renewed. Looking costs no quota; Claude's number is from its last run through Parlens
 - Three **themes**, each with its own layout: Plain (dark, plain boxes), Soft (light, wide cards) and Chat (dark green, bubbles)
 - **EN / TR** language switch
 - Live numbers for the open conversation: messages, tokens, average time and errors; cache hits and running tasks when you point at them

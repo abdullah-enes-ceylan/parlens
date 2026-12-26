@@ -30,6 +30,7 @@ from .live import _read_with_retry, _replace_with_retry
 log = logging.getLogger("parlens.quota")
 
 AGY_EVERY_S = 300.0
+AGY_RETRY_S = 60.0  # after it failed
 CODEX_FILES = 5  # look into this many of the newest session files
 CODEX_TAIL_BYTES = 262_144  # the numbers follow every answer, so they stand near the end
 HOURS_5, WEEK = 300, 10_080  # minutes
@@ -199,25 +200,26 @@ class QuotaBoard:
         self._agy: tuple[list[Limit], float] | None = None
         self._asked_at: float | None = None
         self._asking = False
+        self._failed = False
 
     def _agy_is_due(self, now: float) -> bool:
-        if self._asked_at is None or not 0 <= now - self._asked_at < AGY_EVERY_S:
+        if self._asked_at is None or not 0 <= now - self._asked_at < (AGY_RETRY_S if self._failed else AGY_EVERY_S):
             return True
         limits = self._agy[0] if self._agy else []
         return any(q["resets_at"] and self._asked_at < q["resets_at"] <= now for q in limits)
 
     def _ask_agy(self, now: float) -> None:
-        said = None
+        said, failed = None, False
         try:
             text = self._runner.agy_usage()
             limits = parse_agy(text) if text else []
             said = (limits, now) if limits else None
         except Exception as e:  # its text could hold what agy printed
             log.warning("agy did not say how much quota is left: %s", type(e).__name__)
-            said = self._agy
+            said, failed = self._agy, True
         finally:
             with self._lock:
-                self._agy, self._asking = said, False
+                self._agy, self._failed, self._asking = said, failed, False
 
     def snapshot(self, now: float | None = None) -> dict[str, Any]:
         """What is known now. Doesn't wait for agy: `refreshing` says that it is being asked."""

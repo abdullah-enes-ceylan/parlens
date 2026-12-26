@@ -1049,6 +1049,20 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .conv-more .btn { width: 100%; }
   .sidebar-foot { display: flex; flex-wrap: wrap; align-items: center; gap: 4px; flex-shrink: 0; }
   .side-stats { display: none; flex: 1 1 100%; font-size: 13.5px; color: var(--muted); }
+  .quota {
+    flex: 1 1 100%; min-width: 0; display: flex; flex-direction: column; gap: 3px; padding: 8px; text-align: left;
+    border: 0; border-radius: var(--radius); background: transparent; font-size: 13px;
+  }
+  .quota:hover { background-image: linear-gradient(var(--hover), var(--hover)); }
+  .quota-title { font-size: 12px; color: var(--muted); }
+  .quota-line { display: grid; grid-template-columns: 17px minmax(0, 1fr) auto minmax(48px, auto); align-items: center; column-gap: 8px; font-variant-numeric: tabular-nums; }
+  .quota-name { display: flex; gap: 6px; min-width: 0; }
+  .quota-name > span:first-child { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .quota-when, .quota-asof { color: var(--muted); font-size: 12px; white-space: nowrap; }
+  .quota-when { text-align: right; }
+  .quota-asof { grid-column: 2 / -1; }
+  .quota-unknown { color: var(--muted); }
+  .quota .low, .quota-box .low, .quota-mark { color: var(--warn-text); font-weight: 600; }
 
   /* Main area */
   .main { flex: 1; display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--main); }
@@ -1312,6 +1326,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   .ask-buttons { display: flex; justify-content: flex-end; gap: 8px; }
   .ask.themes { width: min(800px, calc(100vw - 32px)); }
   .themes h2 { margin: 0 0 16px; font-size: 20px; line-height: 1.25; font-weight: 600; }
+  .themes .quota-hint { margin: -10px 0 18px; color: var(--muted); }
+  .ask.themes.quota-dialog { width: min(440px, calc(100vw - 32px)); }
+  .quota-list { display: flex; flex-direction: column; gap: 20px; }
+  .quota-box { display: grid; grid-template-columns: minmax(0, 1fr) minmax(72px, auto) minmax(92px, auto); gap: 4px 16px; align-items: baseline; font-variant-numeric: tabular-nums; }
+  .quota-box .quota-head { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+  .quota-box .quota-left { text-align: right; }
+  .quota-box .quota-group, .quota-box .quota-note { grid-column: 1 / -1; color: var(--muted); font-size: 13px; }
   .theme-list { display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 14px; }
   .theme-card {
     padding: 10px 10px 13px; display: flex; flex-direction: column; gap: 11px; text-align: left;
@@ -1421,6 +1442,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   [data-theme="soft"] .sidebar-foot .btn { min-height: 40px; background-color: var(--muted-bg); font-size: 14px; }
   [data-theme="soft"] #themeBtn { flex: 1 1 100%; justify-content: flex-start; padding: 0 14px; background-color: var(--popover); font-weight: 600; }
   [data-theme="soft"] #autoScrollBtn { flex: 1; }
+  [data-theme="soft"] .quota { padding: 11px 14px; gap: 4px; background-color: var(--popover); font-size: 14px; }
+  [data-theme="soft"] .quota-title { font-size: 13px; font-weight: 600; }
   [data-theme="soft"] .main { border-radius: var(--radius-box); overflow: hidden; }
   [data-theme="soft"] .topbar { padding: 20px var(--pad) 12px; }
   [data-theme="soft"] .crumb-text { font-size: 24px; line-height: 1.2; font-weight: 700; }
@@ -1506,6 +1529,8 @@ HTML_PAGE = r"""<!DOCTYPE html>
   [data-theme="chat"] .sidebar-foot .btn { min-height: 37px; border-radius: 99px; font-size: 14px; }
   [data-theme="chat"] #themeBtn { flex: 1; }
   [data-theme="chat"] .side-stats { display: block; }
+  [data-theme="chat"] .quota { padding: 11px 15px; gap: 5px; border-radius: 16px; background-color: var(--card); font-size: 14px; }
+  [data-theme="chat"] .quota-title, [data-theme="chat"] .quota-when, [data-theme="chat"] .quota-asof { font-size: 13px; }
   [data-theme="chat"] .topbar { padding: 12px var(--pad); background: var(--sidebar); min-height: 70px; }
   [data-theme="chat"] .crumb-text { font-size: 18px; line-height: 1.3; }
   [data-theme="chat"] .crumb-sub { font-size: 13.5px; }
@@ -1617,6 +1642,7 @@ HTML_PAGE = r"""<!DOCTYPE html>
     <div id="convList" class="conv-list"></div>
 
     <div class="sidebar-foot">
+      <button id="quotaBtn" class="quota" aria-haspopup="dialog" hidden></button>
       <div id="sideStats" class="side-stats"></div>
       <button id="themeBtn" class="btn sm" aria-haspopup="dialog"></button>
       <button id="autoScrollBtn" class="btn sm"></button>
@@ -1747,6 +1773,13 @@ HTML_PAGE = r"""<!DOCTYPE html>
   <div class="theme-foot"><span id="themeNote"></span><button id="themeClose" class="btn"></button></div>
 </dialog>
 
+<dialog id="quotaDialog" class="ask themes quota-dialog" translate="no" aria-labelledby="quotaTitle">
+  <h2 id="quotaTitle"></h2>
+  <p id="quotaHint" class="quota-hint"></p>
+  <div id="quotaList" class="quota-list"></div>
+  <div class="theme-foot"><span></span><button id="quotaClose" class="btn"></button></div>
+</dialog>
+
 <dialog id="askDialog" class="ask" translate="no" aria-labelledby="askText">
   <form method="dialog">
     <p id="askText"></p>
@@ -1796,6 +1829,18 @@ const I18N = {
     tokens: "tokens",
     msgCount: "{n} messages",
     errCount: "{n} failed",
+    quota: "Quota left",
+    quotaHint: "How much is left of each limit, and when it is renewed.",
+    quotaAsOf: "as of {t}",
+    quotaUnknown: "unknown",
+    quotaRenewed: "renewed",
+    quotaWeek: "Weekly",
+    quotaDays: "{n} days",
+    quotaHours: "{n} hours",
+    quotaMinutes: "{n} minutes",
+    quotaOtherLow: "Another limit is almost used up",
+    quotaGroups: { "Gemini Models": "Gemini models" },
+    quotaClaude: "What you use in the Claude app is not seen here, so less may be left.",
     sideStream: "{t} tokens, {s} s on average, {n} failed",
     sideRoom: "This room: {t} tokens, {s} s on average",
     thisRoom: "This room",
@@ -1992,6 +2037,18 @@ const I18N = {
     tokens: "token",
     msgCount: "{n} mesaj",
     errCount: "{n} hata",
+    quota: "Kalan kota",
+    quotaHint: "Her sınırdan ne kadar kaldığı ve ne zaman yenileneceği.",
+    quotaAsOf: "{t} itibarıyla",
+    quotaUnknown: "bilinmiyor",
+    quotaRenewed: "yenilendi",
+    quotaWeek: "Haftalık",
+    quotaDays: "{n} günlük",
+    quotaHours: "{n} saatlik",
+    quotaMinutes: "{n} dakikalık",
+    quotaOtherLow: "Başka bir sınır bitmek üzere",
+    quotaGroups: { "Gemini Models": "Gemini modelleri", "Claude and GPT models": "Claude ve GPT modelleri" },
+    quotaClaude: "Claude uygulamasında harcadığın burada görünmez, yani daha az kalmış olabilir.",
     sideStream: "{t} token, ortalama {s} sn, {n} hata",
     sideRoom: "Bu odada {t} token, ortalama {s} sn",
     thisRoom: "Bu oda",
@@ -2214,6 +2271,7 @@ const state = {
   roomPicks: null,        // agents chosen for a new room
   roomBusy: {},           // agent -> whether it is working
   roomMeta: null,         // selected room, incl. per-agent settings
+  quota: [],              // /api/quota: what is left, per agent
   roomOptions: null,      // /api/room-options
   roomOptionsLoading: false,
   roomOpenAgent: "",      // whose settings are open
@@ -2325,6 +2383,12 @@ const els = {
   roomSendLbl: document.getElementById("roomSendLbl"),
   npmLogTabs: document.getElementById("npmLogTabs"),
   themeDialog: document.getElementById("themeDialog"),
+  quotaBtn: document.getElementById("quotaBtn"),
+  quotaDialog: document.getElementById("quotaDialog"),
+  quotaTitle: document.getElementById("quotaTitle"),
+  quotaHint: document.getElementById("quotaHint"),
+  quotaList: document.getElementById("quotaList"),
+  quotaClose: document.getElementById("quotaClose"),
   themeTitle: document.getElementById("themeTitle"),
   themeList: document.getElementById("themeList"),
   themeNote: document.getElementById("themeNote"),
@@ -2815,6 +2879,7 @@ function updateLabels() {
   els.tabLogs.textContent = t(short ? "tabLogsShort" : "tabLogs");
   updateHeading();
   renderThemes();
+  renderQuota();
   els.newRoomToggleBtn.textContent = t("newRoom");
   els.roomRenameBtn.textContent = t("roomRename");
   els.roomDeleteBtn.textContent = t("roomDelete");
@@ -4139,6 +4204,80 @@ els.themeBtn.onclick = () => {
 els.themeClose.onclick = () => els.themeDialog.close();
 els.themeDialog.onclick = (e) => { if (e.target === els.themeDialog) els.themeDialog.close(); };  // beside it
 
+// --- What is left of each agent's quota (quota.py) --------------------------
+const QUOTA_LOW = 10;  // percent
+const isLow = (q) => q.left !== null && q.left < QUOTA_LOW;
+const percent = (n) => (n / 100).toLocaleString(locale(), { style: "percent" });
+const isoOf = (sec) => new Date(sec * 1000).toISOString();
+function quotaMoment(sec) {  // always with the time of day
+  const day = fmtConvDate(isoOf(sec)), time = fmtTime(isoOf(sec));
+  return day === time ? time : `${day} ${time}`;
+}
+function quotaWindow(minutes) {
+  if (minutes === 10080) return t("quotaWeek");
+  if (minutes % 1440 === 0) return fill("quotaDays", { n: minutes / 1440 });
+  return minutes % 60 === 0 ? fill("quotaHours", { n: minutes / 60 }) : fill("quotaMinutes", { n: minutes });
+}
+function leftHtml(q) {  // `left` is null if the limit was renewed since: nobody said how much is left now
+  return q ? `<span class="quota-left${isLow(q) ? " low" : ""}">${escHtml(percent(q.left))}</span>` : `<span class="quota-left quota-unknown">${escHtml(t("quotaUnknown"))}</span>`;
+}
+// One line per agent: the limit that ends first; of two that are equal, the one that is renewed later.
+function quotaLine(a) {
+  const { name, logo } = agentOf(a);
+  const known = a.limits.filter(q => q.main && q.left !== null).sort((x, y) => x.left - y.left || (y.resets_at || 0) - (x.resets_at || 0));
+  const mark = a.limits.some(q => !q.main && isLow(q)) ? `<span class="quota-mark" title="${escHtml(t("quotaOtherLow"))}">!</span>` : "";
+  // Claude's number is as old as its last run here; agy is asked every few minutes, unless it fails.
+  const old = a.agent === "claude" || (a.agent === "agy" && Date.now() / 1000 - a.observed_at > 900);
+  return `<span class="quota-line">${roleMark("agent", logo)}<span class="quota-name"><span>${escHtml(name)}</span> ${mark}</span>
+    ${leftHtml(known[0])}<span class="quota-when">${known[0]?.resets_at ? escHtml(fmtConvDate(isoOf(known[0].resets_at))) : ""}</span>
+    ${old ? `<span class="quota-asof">${escHtml(fill("quotaAsOf", { t: quotaMoment(a.observed_at) }))}</span>` : ""}</span>`;
+}
+function quotaDetails(a) {
+  const { name, logo } = agentOf(a);
+  let group = "";
+  const rows = a.limits.map(q => {
+    const head = q.group && q.group !== group ? `<span class="quota-group">${escHtml(Object.hasOwn(t("quotaGroups"), q.group) ? t("quotaGroups")[q.group] : q.group)}</span>` : "";
+    group = q.group;
+    const when = q.left === null ? t("quotaRenewed") : q.resets_at ? quotaMoment(q.resets_at) : "";
+    return `${head}<span>${escHtml(quotaWindow(q.minutes))}</span> ${leftHtml(q.left === null ? null : q)}<span class="quota-when">${escHtml(when)}</span>`;
+  });
+  return `<section class="quota-box"><div class="quota-head"><span class="role" translate="no">${roleMark("agent", logo)}${escHtml(name)}</span>
+    <span class="quota-asof">${escHtml(fill("quotaAsOf", { t: quotaMoment(a.observed_at) }))}</span></div>
+    ${rows.join("")}${a.agent === "claude" ? `<span class="quota-note">${escHtml(t("quotaClaude"))}</span>` : ""}</section>`;
+}
+// --- (end of quota) ---
+function renderQuota() {
+  els.quotaBtn.hidden = !state.quota.length;
+  setHtml(els.quotaBtn, `<span class="quota-title">${escHtml(t("quota"))}</span>${state.quota.map(quotaLine).join("")}`);
+  els.quotaTitle.textContent = t("quota");
+  els.quotaHint.textContent = t("quotaHint");
+  els.quotaClose.textContent = t("close");
+  setHtml(els.quotaList, state.quota.map(quotaDetails).join(""));
+}
+els.quotaBtn.onclick = () => { setNavOpen(false); els.quotaDialog.showModal(); els.quotaClose.focus(); };
+els.quotaClose.onclick = () => els.quotaDialog.close();
+els.quotaDialog.onclick = (e) => { if (e.target === els.quotaDialog) els.quotaDialog.close(); };  // beside it
+
+// Asked every minute, and only while somebody can see it: the server asks agy because of it.
+let quotaTimer = null;
+async function pollQuota() {
+  let next = 60000;
+  if (!document.hidden) {
+    try {
+      const r = await fetch("/api/quota");
+      if (r.ok) {
+        const data = await r.json();
+        state.quota = data.agents;
+        if (data.refreshing) next = 2000;  // agy is still answering
+        renderQuota();
+      }
+    } catch (_) {}
+  }
+  clearTimeout(quotaTimer);
+  quotaTimer = setTimeout(pollQuota, next);
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) pollQuota(); });
+
 // What the open tab shows, with its search and filter.
 // The files that changed while an agent worked (see changes.py).
 const FILE_SIGNS = [["added", "+"], ["changed", "~"], ["deleted", "\u2212"]];
@@ -4193,7 +4332,7 @@ els.refreshLogBtn.onclick = loadNpmLogs;
 els.copyLogBtn.onclick = () => copyToClipboard(els.copyLogBtn, visibleLogText());
 
 document.addEventListener("keydown", (e) => {
-  if (els.askDialog.open || els.themeDialog.open) return;  // the browser handles their keys
+  if (els.askDialog.open || els.themeDialog.open || els.quotaDialog.open) return;  // the browser handles their keys
   const tag = (document.activeElement?.tagName || "").toLowerCase();
   if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !["input", "textarea", "select"].includes(tag)) {
     e.preventDefault();
@@ -4230,6 +4369,7 @@ render();
   connectSSE();
 })();
 pollJobs();
+pollQuota();
 </script>
 </body>
 </html>

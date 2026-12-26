@@ -5129,6 +5129,81 @@ class TestViewerPage(unittest.TestCase):
         out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
         self.assertEqual(json.loads(out), [350, 2000])  # the same message at the same height; the end stays the end
 
+    QUOTA_SETUP = """
+        process.env.TZ = 'Europe/Istanbul';
+        const agentOf = q => ({ name: q.agent, logo: q.agent }), roleMark = () => '', escHtml = s => String(s).replace(/</g, '&lt;');
+        const at = (d, h) => Date.UTC(2026, 11, d, h - 3) / 1000;
+        const RealDate = Date; let now = at(26, 12) * 1000;
+        Date = class extends RealDate { constructor(...a) { super(...(a.length ? a : [now])); } static now() { return now; } };
+        const q = (minutes, left, resets_at, main = true, group = '') => ({ minutes, left, resets_at, main, group });
+        const words = html => html.replace(/<[^>]*>/g, ' ').replace(/\\s+/g, ' ').trim();
+    """
+
+    def _quota_js(self, lang: str, script: str):
+        """Runs `script` with the page's own quota functions and texts; gives back what it logs."""
+        def part(start: str, end: str) -> str:
+            at = self.page.index(start)
+            return self.page[at:self.page.index(end, at)]
+
+        js = "\n".join([
+            part("const I18N = {", "\n};\n") + "\n};",
+            f"const state = {{ lang: '{lang}', quota: [] }};",
+            part("function t(k)", "\n// An error"), part("function fill(", "\n"), part("function fmtTime(", "function fmtFull("),
+            part("function fmtConvDate(", "function shortConvId("),
+            self.QUOTA_SETUP, part("// --- What is left of each agent's quota", "// --- (end of quota)"), script,
+        ])
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        return json.loads(out)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_quota_lines(self) -> None:
+        script = """
+            const line = (agent, limits, hour = 11, day = 26) => { const h = quotaLine({ agent, observed_at: at(day, hour), limits }); return [words(h), /class="[^"]*\\blow\\b/.test(h)]; };
+            console.log(JSON.stringify([
+              line('agy', [q(10080, 68, at(31, 0)), q(300, 90, at(26, 18)), q(300, 40, null, false)], 12),
+              line('agy', [q(10080, 68, at(31, 0)), q(300, 9, at(26, 18), false)], 12),   // the other group is almost used up
+              line('codex', [q(300, 0, at(26, 18)), q(10080, 0, at(29, 9))]),               // both used up: the later one counts
+              line('claude', [q(300, null, at(26, 10)), q(10080, 77, at(29, 9))]),
+              line('claude', [q(300, null, at(26, 10))], 9, 24),
+              line('codex', [q(43200, 100, null)]), line('codex', [q(43200, 10, at(28, 9))]),
+              line('agy', [q(300, 50, at(26, 18))], 10),                                      // agy didn't answer for two hours
+            ]));"""
+        self.assertEqual(self._quota_js("tr", script), [
+            ["agy %68 31 Ara", False], ["agy ! %68 31 Ara", False], ["codex %0 29 Ara", True], ["claude %77 29 Ara 11:00 itibarıyla", False],
+            ["claude bilinmiyor 24 Ara 09:00 itibarıyla", False], ["codex %100", False], ["codex %10 28 Ara", False],
+            ["agy %50 18:00 10:00 itibarıyla", False]])
+        self.assertEqual(self._quota_js("en", script)[0], ["agy 68% Dec 31", False])
+        self.assertEqual(self._quota_js("en", script)[4], ["claude unknown as of Dec 24 09:00", False])
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_quota_details(self) -> None:
+        script = """
+            const d = quotaDetails({ agent: 'agy', observed_at: at(26, 11), limits: [q(10080, 68, at(31, 0), true, 'Gemini <b>'), q(300, 90, at(26, 18), true, 'Gemini <b>'), q(300, 7, null, false, 'Claude and GPT models')] });
+            const c = quotaDetails({ agent: 'claude', observed_at: at(25, 9), limits: [q(300, null, at(26, 10))] });
+            console.log(JSON.stringify([words(d), d.includes('Gemini <b>'), words(c), [300, 10080, 43200, 1440, 120, 45].map(quotaWindow)]));"""
+        agy, raw, claude, windows = self._quota_js("tr", script)
+        self.assertEqual(agy, "agy 11:00 itibarıyla Gemini &lt;b> Haftalık %68 31 Ara 00:00 5 saatlik %90 18:00 Claude ve GPT modelleri 5 saatlik %7")
+        self.assertFalse(raw)
+        self.assertRegex(claude, r"^claude 25 Ara 09:00 itibarıyla 5 saatlik bilinmiyor yenilendi Claude uygulamasında")
+        self.assertEqual(windows, ["5 saatlik", "Haftalık", "30 günlük", "1 günlük", "2 saatlik", "45 dakikalık"])
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_quota_is_asked_for_only_while_the_page_is_seen(self) -> None:
+        at = self.page.index("let quotaTimer")
+        js = """
+            const document = { hidden: false }, state = {}, waits = []; let asked = 0, answer = { refreshing: true, agents: ['x'] }, drawn = 0;
+            const setTimeout = (_, ms) => waits.push(ms), clearTimeout = () => {}, renderQuota = () => drawn++;
+            const fetch = async () => { asked++; if (!answer) throw new Error('off'); return { ok: true, json: async () => answer }; };
+        """ + self.page[at:self.page.index("\n}\n", at) + 3] + """
+            (async () => {
+              await pollQuota(); answer = { refreshing: false, agents: ['x', 'y'] }; await pollQuota();
+              document.hidden = true; await pollQuota(); document.hidden = false; answer = null; await pollQuota();
+              console.log(JSON.stringify([asked, drawn, waits, state.quota]));
+            })();"""
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        self.assertEqual(json.loads(out), [3, 2, [2000, 60000, 60000, 60000], ["x", "y"]])  # without an answer the old ones stay
+        self.assertIn('document.addEventListener("visibilitychange"', self.page)
+
     def test_a_message_names_only_who_wrote_it(self) -> None:
         # Not "Claude -> Antigravity": whom it is for is in the details.
         block = self.page[self.page.index("function messageHtml("):]
@@ -8954,8 +9029,10 @@ class TestQuota(unittest.TestCase):
         board, calls = self._board(self._runner(), BridgeError("agy said: me@example.com"))
         with self.assertLogs("parlens.quota", "WARNING") as logged:
             self.assertEqual(self._settled(board, self.NOW), {})
-            self.assertEqual(self._settled(board, self.NOW + 100), {})
-        self.assertEqual(len(calls), 1)
+            self.assertEqual(self._settled(board, self.NOW + 50), {})
+            self.assertEqual(len(calls), 1)
+            self._settled(board, self.NOW + 70)  # but not as long as after an answer: there is nothing to show
+            self.assertEqual(len(calls), 2)
         self.assertNotIn("example.com", "\n".join(logged.output))
 
     def test_agy_without_the_command_is_never_asked(self) -> None:
