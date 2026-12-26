@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- When Parlens was killed (a crash, or ended in the Task Manager), an agent it had started could work on unseen and change files. Agents now end with Parlens. What an agent left running on purpose, like a dev server, goes on once the agent is done.
+- After such an end, a question in a room stayed without an answer and without a word about it. The room now says which agents had not answered yet, and whether they may already have changed files.
+
 ## 3.5.0
 
 ### Changed

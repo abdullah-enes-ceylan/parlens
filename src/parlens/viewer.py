@@ -1992,6 +1992,8 @@ const I18N = {
     roomSettingsNote: "{a}: {s}. Applies from its next turn.",
     roomWaitingDesktop: "Waiting for Claude: ask Claude Desktop to read this room and answer in it.",
     roomFailed: "{a}, error: {r}",
+    roomInterrupted: "Parlens was closed before {a} had answered. Send the message again.",
+    roomInterruptedFiles: "It may already have changed files.",
     roomPartialAbove: "Its partial reply is above.",
     errors: {
       room_not_found: "This room is gone. It may have been deleted.",
@@ -2205,6 +2207,8 @@ const I18N = {
     roomSettingsNote: "{a}: {s}. Bir sonraki turundan itibaren geçerli.",
     roomWaitingDesktop: "Claude bekleniyor: Claude Desktop'tan bu odayı okuyup burada cevap vermesini iste.",
     roomFailed: "{a}, hata: {r}",
+    roomInterrupted: "{a} cevap veremeden Parlens kapandı. Mesajı yeniden gönder.",
+    roomInterruptedFiles: "Dosyalarda değişiklik yapmış olabilir.",
     roomPartialAbove: "Yarım kalan cevabı yukarıda.",
     errors: {
       room_not_found: "Bu oda artık yok. Silinmiş olabilir.",
@@ -3810,6 +3814,7 @@ function roomNoteText(m) {
     return ta("roomSettingsNote", agentName(m.agent)).replace("{s}", () => Object.entries(m.settings).map(([k, v]) => `${t("settingNames")[k] || k} ${(k === "mode" && t("roomModeLabels")[v]) || v || t("roomModelDefault")}`).join(", "));
   }
   if (m.waiting_desktop) return t("roomWaitingDesktop");
+  if (m.agent && m.interrupted) return ta("roomInterrupted", agentName(m.agent)) + (m.may_have_changed ? ` ${t("roomInterruptedFiles")}` : "");
   if (m.agent && m.failed) {
     return ta("roomFailed", agentName(m.agent)).replace("{r}", () => m.reason) + (m.partial_above ? ` ${t("roomPartialAbove")}` : "");
   }

@@ -312,6 +312,7 @@ def run_service(
         runner.cleanup_all()
         return 0
 
+    room_mgr.note_interrupted()
     stopping = threading.Event()
 
     def _shutdown() -> None:

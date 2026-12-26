@@ -577,6 +577,68 @@ class TestProcesses(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")
+class TestParlensIsKilled(unittest.TestCase):
+    """Parlens itself ends without being able to clean up: a crash, or the Task Manager."""
+
+    PROGRAM = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(40)"
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name).resolve()
+        self.addCleanup(self.tmp.cleanup)
+
+    def _pid(self, name: str) -> int:
+        file = self.root / name
+        self.assertTrue(_wait_for(lambda: file.exists() and file.read_text(), 15), f"{name} did not start")
+        pid = int(file.read_text())
+        self.addCleanup(self._end, pid)
+        return pid
+
+    @staticmethod
+    def _end(pid: int) -> None:
+        if _alive(pid):
+            os.kill(pid, signal.SIGTERM)
+            _wait_for(lambda: not _alive(pid))
+
+    def _parlens(self, agent: str, then: str = "") -> subprocess.Popen:
+        """A process that runs `agent` (Python code) the way Parlens does."""
+        import parlens
+
+        (self.root / "program.py").write_text(self.PROGRAM, encoding="utf-8")
+        (self.root / "agent.py").write_text(
+            "import subprocess, sys\n"
+            "quiet = dict.fromkeys(('stdin', 'stdout', 'stderr'), subprocess.DEVNULL)\n"
+            f"start = lambda name: subprocess.Popen([sys.executable, {str(self.root / 'program.py')!r}, name], **quiet)\n{agent}",
+            encoding="utf-8",
+        )
+        code = (
+            f"import os, sys; sys.path.insert(0, {str(Path(parlens.__file__).parents[1])!r})\n"
+            "from parlens.runner import exec_stream\n"
+            f"exec_stream([sys.executable, {str(self.root / 'agent.py')!r}], {str(self.root)!r}, label='agy')\n{then}"
+        )
+        proc = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, cwd=self.root)
+        self.addCleanup(proc.wait, 15)
+        self.addCleanup(proc.kill)
+        return proc
+
+    def test_the_agent_and_what_it_started_end_too(self) -> None:
+        proc = self._parlens("start('child'); exec(open('program.py').read().replace('sys.argv[1]', repr('agent')))")
+        agent, child = self._pid("agent"), self._pid("child")
+        self.assertTrue(_alive(agent) and _alive(child))
+        proc.kill()
+        self.assertTrue(_wait_for(lambda: not _alive(agent), 12), "the agent went on without Parlens")
+        self.assertTrue(_wait_for(lambda: not _alive(child), 12), "what the agent had started went on")
+
+    def test_what_a_finished_agent_left_running_is_spared(self) -> None:
+        # A dev server, for example. Only an agent that is still at work ends with Parlens.
+        proc = self._parlens("start('server')", then="open('done', 'w').close(); import time; time.sleep(1); os._exit(1)")
+        server = self._pid("server")
+        self.assertTrue(_wait_for((self.root / "done").exists, 15))
+        proc.wait(15)
+        time.sleep(1)
+        self.assertTrue(_alive(server), "the program was stopped")
+
+
 class TestReviewChanges(unittest.TestCase):
     """adversarial_review(changes=...): Parlens collects the git changes itself."""
 
@@ -8339,6 +8401,66 @@ class TestRoomTurnOrder(RoomSettingsCase):
                 mock.patch.object(self.rm, "_load_index", side_effect=BridgeError("unreadable")):
             self.rm._finish_turn(rid2, "agy", failed=True)
         self.assertFalse(self.rm._busy[rid2]["agy"])
+
+
+class TestRoomAfterACrash(RoomSettingsCase):
+    """The service ended while agents worked: their questions must not stay without a word."""
+
+    def _room(self, submit=lambda room, agent: None) -> str:
+        patcher = mock.patch.object(self.rm, "_submit_turn", side_effect=submit)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        return self.rm.create_room("r", str(self.root))["room_id"]
+
+    def _restarted(self) -> RoomManager:
+        rm = RoomManager(self.cfg, self.runner)
+        self.addCleanup(rm.cleanup_all)
+        rm.note_interrupted()
+        return rm
+
+    def _notes(self, rm: RoomManager, rid: str) -> list[tuple[str, bool]]:
+        return [(m["agent"], m["may_have_changed"]) for m in rm.get_messages(rid) if m.get("interrupted")]
+
+    def test_every_agent_that_owed_an_answer_is_named_once(self) -> None:
+        rid = self._room()
+        self.rm.update_agent_settings(rid, "agy", mode="accept-edits")
+        self.rm.update_agent_settings(rid, "claude", mode="auto")
+        self.rm.post_user_message(rid, "@all fix the login bug")  # Claude waits for Antigravity
+        rm = self._restarted()
+        self.assertEqual(self._notes(rm, rid), [("agy", True), ("claude", False)])
+        note = rm.get_messages(rid)[-1]
+        self.assertEqual((note["sender"], note["status"]), ("system", "ERROR"))
+        self.assertIn("Claude", note["text"])
+        self.assertEqual(rm.get_room(rid)["busy"], {"agy": False, "claude": False})
+        self.assertEqual(len(self._notes(self._restarted(), rid)), 2)  # not again at the next start
+        # The agents hear of it with the next message.
+        self.assertIn("Parlens was closed", rm._build_room_context(rid, for_agent="Claude", own_sender="claude")[0])
+
+    def test_nothing_is_said_about_turns_that_ended(self) -> None:
+        rid = self._room()
+        self.rm.post_user_message(rid, "hello", target="claude")
+        self.rm._append_message(rid, {"sender": "claude", "text": "hi"})
+        self.rm._finish_turn(rid, "claude")
+        self.assertEqual(self._notes(self._restarted(), rid), [])
+        self.assertEqual([p.name for p in self.rm.rooms_dir.glob("open*")], [])
+
+    def test_a_broken_note_or_a_deleted_room_does_not_stop_the_start(self) -> None:
+        rid = self._room()
+        for text in ("{", "[1]", json.dumps({"gone1234": {"claude": "plan"}, rid: {"nobody": "plan", "claude": 5}}), json.dumps({rid: 7})):
+            with self.subTest(text=text):
+                self.rm.open_turns_path.write_text(text, encoding="utf-8")
+                self._restarted()
+                self.assertFalse(self.rm.open_turns_path.exists())
+
+    def test_the_service_looks_for_them_when_it_starts(self) -> None:
+        from parlens import service
+
+        rid = self._room()
+        self.rm.post_user_message(rid, "hello", target="claude")
+        cfg = dataclasses.replace(self.cfg, viewer_port=_free_port())
+        with mock.patch("parlens.service._setup_logging"), mock.patch("parlens.viewer._BridgeHTTPServer.serve_forever"):
+            self.assertEqual(service.run_service(cfg=cfg, console=False), 0)
+        self.assertEqual(self._notes(self.rm, rid), [("claude", False)])
 
 
 class TestErrorCodes(RoomSettingsCase):

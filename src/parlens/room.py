@@ -236,8 +236,70 @@ class RoomManager:
         self._jobs: dict[tuple[str, str], str] = {}
         # room_id -> (file size in bytes, line count) so _append_locked doesn't re-read the file
         self._room_lines: dict[str, tuple[int, int]] = {}
+        # Who still owes an answer, on disk for note_interrupted(): room_id -> agent -> its mode,
+        # or "" if its turn has not begun.
+        self.open_turns_path = self.rooms_dir / "open-turns.json"
+        self._open_turns: dict[str, dict[str, str]] = {}
+        self._open_turns_lock = threading.Lock()
+
+    def _save_open_turns(self) -> None:
+        with self._open_turns_lock:
+            with self._lock:
+                now: dict[str, dict[str, str]] = {}
+                for room_id in {*self._busy, *self._queued}:
+                    runs, busy = self._running.get(room_id, {}), self._busy.get(room_id, {})
+                    waiting = self._queued.get(room_id, {})
+                    owing = {
+                        a: str(runs.get(a, {}).get("settings", {}).get("mode") or "") if busy.get(a) else ""
+                        for a in ROOM_AGENTS if busy.get(a) or waiting.get(a)
+                    }
+                    if owing:
+                        now[room_id] = owing
+            if now == self._open_turns:
+                return
+            try:
+                if now:
+                    tmp = self.open_turns_path.with_name(f".{self.open_turns_path.name}.{os.getpid()}.tmp")
+                    tmp.write_text(json.dumps(now), encoding="utf-8")
+                    _replace_with_retry(tmp, self.open_turns_path)
+                else:
+                    self.open_turns_path.unlink(missing_ok=True)
+                self._open_turns = now
+            except OSError as e:
+                log.warning("could not note which agents are working in rooms: %s", e)
+
+    def note_interrupted(self) -> None:
+        """Say in the rooms which agents were still to answer when the last service ended without
+        being able to stop them (a crash, the Task Manager). Only for the service, once it has the port."""
+        try:
+            found = json.loads(_read_with_retry(self.open_turns_path))
+        except FileNotFoundError:
+            return
+        except (OSError, ValueError) as e:
+            log.warning("could not read %s: %s", self.open_turns_path, e)
+            found = {}
+        for room_id, agents in found.items() if isinstance(found, dict) else ():
+            for agent, mode in agents.items() if isinstance(agents, dict) else ():
+                if agent not in ROOM_AGENTS:
+                    continue
+                may_have_changed = mode in WRITE_MODES
+                text = f"Parlens was closed before {AGENT_NAMES[agent]} had answered. Send the message again."
+                if may_have_changed:
+                    text += " It may already have changed files."
+                try:
+                    self._append_message(room_id, {
+                        "sender": "system", "status": "ERROR", "agent": agent, "interrupted": True,
+                        "may_have_changed": may_have_changed, "text": text,
+                    })
+                except (BridgeError, OSError) as e:  # the room was deleted, for example
+                    log.warning("room %s: could not note that %s was interrupted: %s", room_id, agent, e)
+        try:
+            self.open_turns_path.unlink(missing_ok=True)
+        except OSError as e:
+            log.warning("could not remove %s: %s", self.open_turns_path, e)
 
     def _notify(self) -> None:
+        self._save_open_turns()
         with self._cond:
             self._version += 1
             self._cond.notify_all()

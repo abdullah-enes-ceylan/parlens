@@ -89,11 +89,18 @@ def _started_windows(pid: int) -> int | None:
         kernel.CloseHandle(handle)
 
 
-# --- Everything a process started (Windows) -------------------------------------------------
+# --- Everything a process started ------------------------------------------------------------
 # A POSIX process group reaches the children of a process that has already ended. Windows has job
 # objects for that: what a process in one starts is in it too.
+#
+# An agent must not go on when Parlens is killed: nobody sees what it does, and its folder counts
+# as free. Windows ends the job when the last handle to it is closed, so also when Parlens is gone.
+# Elsewhere a small shell waits for a line from Parlens and stops the group if the pipe closes
+# without one.
 
 _windows_jobs: weakref.WeakKeyDictionary[subprocess.Popen[Any], int] = weakref.WeakKeyDictionary()
+_guards: weakref.WeakKeyDictionary[subprocess.Popen[Any], subprocess.Popen[Any]] = weakref.WeakKeyDictionary()
+GUARD = 'read -r line && exit; kill -s TERM -- "-$1"; sleep 5; kill -s KILL -- "-$1"'
 
 
 def _job_functions() -> Any:
@@ -105,15 +112,50 @@ def _job_functions() -> Any:
     kernel.CreateJobObjectW.argtypes = [ctypes.c_void_p, wintypes.LPCWSTR]
     kernel.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     kernel.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel.SetInformationJobObject.argtypes = [wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD]
     kernel.CloseHandle.argtypes = [wintypes.HANDLE]
     return kernel
 
 
+def _end_with_parlens(job: int, on: bool) -> None:
+    """Whether Windows stops what is in the job once Parlens is gone."""
+    import ctypes
+    from ctypes import wintypes
+
+    class Limits(ctypes.Structure):  # JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+        _fields_ = [
+            ("PerProcessUserTimeLimit", ctypes.c_int64), ("PerJobUserTimeLimit", ctypes.c_int64),
+            ("LimitFlags", wintypes.DWORD), ("MinimumWorkingSetSize", ctypes.c_size_t),
+            ("MaximumWorkingSetSize", ctypes.c_size_t), ("ActiveProcessLimit", wintypes.DWORD),
+            ("Affinity", ctypes.c_size_t), ("PriorityClass", wintypes.DWORD), ("SchedulingClass", wintypes.DWORD),
+            ("IoInfo", ctypes.c_uint64 * 6), ("ProcessMemoryLimit", ctypes.c_size_t),
+            ("JobMemoryLimit", ctypes.c_size_t), ("PeakProcessMemoryUsed", ctypes.c_size_t),
+            ("PeakJobMemoryUsed", ctypes.c_size_t),
+        ]
+
+    limits = Limits(LimitFlags=0x2000 if on else 0)  # JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    if not _job_functions().SetInformationJobObject(job, 9, ctypes.byref(limits), ctypes.sizeof(limits)):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _start_guard(proc: subprocess.Popen[Any]) -> None:
+    try:
+        _guards[proc] = subprocess.Popen(
+            ["/bin/sh", "-c", GUARD, "parlens-guard", str(proc.pid)], stdin=subprocess.PIPE,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True, cwd="/",
+        )
+    except OSError as e:
+        log.warning("process %s would go on if Parlens were killed: %s", proc.pid, e)
+
+
 def start_tracked(cmd: list[str], **options: Any) -> subprocess.Popen[Any]:
-    """Popen; on Windows it also remembers what the process starts, for stop_tracked(). Nothing
-    is stopped when Parlens itself ends."""
+    """Popen for an agent: it ends with Parlens, however that ends, until let_go(). On Windows
+    it also remembers what the process starts, for stop_tracked(). Elsewhere the process needs a
+    group of its own (start_new_session)."""
     if sys.platform != "win32":
-        return subprocess.Popen(cmd, **options)
+        proc = subprocess.Popen(cmd, **options)
+        _start_guard(proc)
+        return proc
     import ctypes
 
     # It waits until it is in the job (CREATE_SUSPENDED): what it starts before that isn't in it.
@@ -130,8 +172,9 @@ def start_tracked(cmd: list[str], **options: Any) -> subprocess.Popen[Any]:
             if not kernel.AssignProcessToJobObject(job, handle):
                 raise ctypes.WinError(ctypes.get_last_error())
             _windows_jobs[proc] = job
+            _end_with_parlens(job, True)
         except OSError as e:
-            log.warning("process %s is not tracked; Stop may miss programs it leaves open: %s", proc.pid, e)
+            log.warning("process %s is not fully tracked; it or programs it leaves open may go on: %s", proc.pid, e)
         if status := ctypes.WinDLL("ntdll").NtResumeProcess(ctypes.c_void_p(handle)):
             raise OSError(f"the process could not be continued (0x{status & 0xFFFFFFFF:08x})")
     except BaseException:
@@ -144,6 +187,21 @@ def stop_tracked(proc: subprocess.Popen[Any]) -> None:
     """Stop a tracked process and all it started, also if it has ended itself."""
     if (job := _windows_jobs.get(proc)) is not None:
         _job_functions().TerminateJobObject(job, 1)
+
+
+def let_go(proc: subprocess.Popen[Any]) -> None:
+    """The agent has ended. What it left running on purpose, like a dev server, may outlive Parlens."""
+    if (job := _windows_jobs.get(proc)) is not None:
+        try:
+            _end_with_parlens(job, False)
+        except OSError as e:
+            log.warning("programs that process %s left open end with Parlens: %s", proc.pid, e)
+    if (guard := _guards.pop(proc, None)) is not None:
+        try:
+            guard.communicate(b"\n", timeout=5)
+        except (OSError, subprocess.TimeoutExpired) as e:
+            log.warning("the guard of process %s did not end: %s", proc.pid, e)
+            guard.kill()
 
 
 def _parents_linux() -> dict[int, int]:

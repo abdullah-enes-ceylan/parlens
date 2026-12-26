@@ -48,7 +48,7 @@ from .config import IS_WINDOWS, BridgeConfig, env, find_program
 from .filelock import file_lock
 from .live import HEARTBEAT_S, LiveBoard
 from .permissions import FolderPermissions
-from .processes import NESTED_TEXT, agent_env, ancestors, marked_nested, start_tracked, stop_tracked
+from .processes import NESTED_TEXT, agent_env, ancestors, let_go, marked_nested, start_tracked, stop_tracked
 from .project_trust import unknown_agy_programs, unknown_claude_settings
 from .quota import remember
 
@@ -184,7 +184,11 @@ def exec_stream(
         raise BridgeError(f"Failed to launch {label} ({cmd[0] if cmd else '?'}): {e}") from None
 
     if on_start is not None:
-        on_start(proc)  # may raise (e.g. cancelled before start); it kills proc itself
+        try:
+            on_start(proc)
+        except BaseException:  # e.g. cancelled before start; it has killed proc itself
+            let_go(proc)
+            raise
 
     lines: queue.Queue[tuple[str, str | None]] = queue.Queue()
     done = threading.Event()
@@ -279,6 +283,7 @@ def exec_stream(
         raise
     finally:
         done.set()
+        let_go(proc)
     return proc.returncode if proc.returncode is not None else -1, "".join(out_parts), "".join(err_parts)
 
 
