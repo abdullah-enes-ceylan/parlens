@@ -1828,6 +1828,7 @@ const I18N = {
     sec: "s",
     tokens: "tokens",
     msgCount: "{n} messages",
+    msgCountOne: "{n} message",
     errCount: "{n} failed",
     quota: "Quota left",
     quotaHint: "How much is left of each limit, and when it is renewed.",
@@ -1836,7 +1837,9 @@ const I18N = {
     quotaRenewed: "renewed",
     quotaWeek: "Weekly",
     quotaDays: "{n} days",
+    quotaDaysOne: "{n} day",
     quotaHours: "{n} hours",
+    quotaHoursOne: "{n} hour",
     quotaMinutes: "{n} minutes",
     quotaOtherLow: "Another limit is almost used up",
     quotaGroups: { "Gemini Models": "Gemini models" },
@@ -1924,7 +1927,8 @@ const I18N = {
     allKinds: "All events",
     errorsOnly: "Errors & Cancelled",
     fallbacksOnly: "Model Fallbacks",
-    sessions: "sessions",
+    sessions: "{n} sessions",
+    sessionsOne: "{n} session",
     emptyTitle: "No conversation events yet",
     emptyBody: "When your MCP client (Claude, Codex, ...) calls <code>ask_agy</code>, <code>analyze_files</code>, or <code>adversarial_review</code>, turns stream here live.",
     working: "{a} is working",
@@ -1948,7 +1952,8 @@ const I18N = {
     showMore: "Show more",
     loadingConv: "Loading conversation…",
     lastSignal: "last sign of life {t} ago",
-    stepsDone: "steps",
+    stepsDone: "{n} steps",
+    stepsDoneOne: "{n} step",
     noReply: "No response recorded — the process may have ended (e.g. bridge restarted).",
     totalAll: "all time",
     mcpClient: "MCP client",
@@ -2036,6 +2041,7 @@ const I18N = {
     sec: "sn",
     tokens: "token",
     msgCount: "{n} mesaj",
+    msgCountOne: "{n} mesaj",
     errCount: "{n} hata",
     quota: "Kalan kota",
     quotaHint: "Her sınırdan ne kadar kaldığı ve ne zaman yenileneceği.",
@@ -2044,7 +2050,9 @@ const I18N = {
     quotaRenewed: "yenilendi",
     quotaWeek: "Haftalık",
     quotaDays: "{n} günlük",
+    quotaDaysOne: "{n} günlük",
     quotaHours: "{n} saatlik",
+    quotaHoursOne: "{n} saatlik",
     quotaMinutes: "{n} dakikalık",
     quotaOtherLow: "Başka bir sınır bitmek üzere",
     quotaGroups: { "Gemini Models": "Gemini modelleri", "Claude and GPT models": "Claude ve GPT modelleri" },
@@ -2132,7 +2140,8 @@ const I18N = {
     allKinds: "Tüm olaylar",
     errorsOnly: "Hata & İptal",
     fallbacksOnly: "Model Fallback",
-    sessions: "oturum",
+    sessions: "{n} oturum",
+    sessionsOne: "{n} oturum",
     emptyTitle: "Henüz konuşma kaydı yok",
     emptyBody: "MCP istemcin (Claude, Codex, ...) <code>ask_agy</code>, <code>analyze_files</code> veya <code>adversarial_review</code> çağırdığında akış burada canlı görünür.",
     working: "{a} çalışıyor",
@@ -2156,7 +2165,8 @@ const I18N = {
     showMore: "Daha fazla göster",
     loadingConv: "Konuşma yükleniyor…",
     lastSignal: "son hareket {t} önce",
-    stepsDone: "adım",
+    stepsDone: "{n} adım",
+    stepsDoneOne: "{n} adım",
     noReply: "Yanıt kaydı yok — süreç sonlanmış olabilir (örn. köprü yeniden başlatıldı).",
     totalAll: "tüm zamanlar",
     mcpClient: "MCP istemcisi",
@@ -2754,7 +2764,7 @@ const count = (n) => n.toLocaleString(locale());
 // What a running agent does, as one line; amber once half of the watchdog window passed in silence.
 function showLive(el, run, elapsed, idle) {
   const parts = [run?.current || t("waiting")];
-  if (run) parts.push(`${run.steps || 0} ${t("stepsDone")}`);
+  if (run) parts.push(counted("stepsDone", run.steps || 0));
   if (!isNaN(elapsed)) parts.push(fmtDur(elapsed));
   if (idle >= 10) parts.push(t("lastSignal").replace("{t}", fmtDur(idle)));
   el.textContent = parts.join(" · ");
@@ -2959,13 +2969,14 @@ function renderKPIs(eventsForStats) {
   const kpi = (value, label, tip, cls = "") =>
     `<div class="kpi ${cls}" title="${escHtml(tip)}"><span class="kpi-val">${escHtml(value)}</span><span class="kpi-label">${escHtml(t(label))}</span></div>`;
   setHtml(els.kpiGrid, kpi(count(tokens), "kpiTokens", `${cachePct}% ${t("kpiCache")}${allTime}`)
-    + kpi(count(eventsForStats.length), "kpiMsgs", `${state.convTotal} ${t("sessions")}`)
+    + kpi(count(eventsForStats.length), "kpiMsgs", counted("sessions", state.convTotal))
     + kpi(seconds(average), "kpiLatency", `${state.runningJobsCount} ${t("kpiRunning")}`)
     + kpi(count(errs), "kpiErrors", `${cancelled} ${t("kpiCancelled")}`, errs ? "err" : ""));
   if (state.tab === "stream") els.sideStats.textContent = fill("sideStream", { t: count(tokens), s: seconds(average).split(" ")[0], n: count(errs) });
 }
 
 function fill(key, values) { return t(key).replace(/\{(\w+)\}/g, (_, k) => values[k]); }
+function counted(key, n) { return fill(n === 1 ? `${key}One` : key, { n }); }  // "1 step", "2 steps"
 
 function fmtConvDate(iso) {
   if (!iso) return "";
@@ -3004,7 +3015,7 @@ function renderSidebar() {
       attr: "conv", id: g.key, selected: state.selectedConv === g.key, tip: g.preview, letter: folderName(g.folder),
       name: `${folderName(g.folder)} · ${shortConvId(g.key)}`,
       time: `${failed ? `<span class="conv-err">${escHtml(fill("errCount", { n: g.errors }))} · </span>` : `<span class="conv-count">${g.count} · </span>`}${escHtml(fmtConvDate(g.last_ts))}`,
-      sub: `${failed ? `${failed}, ` : ""}${escHtml(fill("msgCount", { n: g.count }))}`,
+      sub: `${failed ? `${failed}, ` : ""}${escHtml(counted("msgCount", g.count))}`,
     });
   });
   if (state.convs.length < state.convTotal) {
@@ -3098,7 +3109,7 @@ function render() {
     } else if (ev.model) {
       info.push(badge(ev.model));
     }
-    if (typeof ev.steps === "number" && ev.steps > 0) info.push(badge(`${ev.steps} ${t("stepsDone")}`));
+    if (typeof ev.steps === "number" && ev.steps > 0) info.push(badge(counted("stepsDone", ev.steps)));
     if (ev.conversation_id) {
       info.push(`<span class="badge clickable" title="${escHtml(t("copyIdTip"))}" data-act="copy-id" role="button" tabindex="0" data-id="${escHtml(ev.conversation_id)}">${escHtml(ev.conversation_id.slice(0, 8))}</span>`);
     }
@@ -4215,8 +4226,8 @@ function quotaMoment(sec) {  // always with the time of day
 }
 function quotaWindow(minutes) {
   if (minutes === 10080) return t("quotaWeek");
-  if (minutes % 1440 === 0) return fill("quotaDays", { n: minutes / 1440 });
-  return minutes % 60 === 0 ? fill("quotaHours", { n: minutes / 60 }) : fill("quotaMinutes", { n: minutes });
+  if (minutes % 1440 === 0) return counted("quotaDays", minutes / 1440);
+  return minutes % 60 === 0 ? counted("quotaHours", minutes / 60) : fill("quotaMinutes", { n: minutes });
 }
 function leftHtml(q) {  // `left` is null if the limit was renewed since: nobody said how much is left now
   return q ? `<span class="quota-left${isLow(q) ? " low" : ""}">${escHtml(percent(q.left))}</span>` : `<span class="quota-left quota-unknown">${escHtml(t("quotaUnknown"))}</span>`;

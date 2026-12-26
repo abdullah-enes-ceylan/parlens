@@ -6,6 +6,10 @@
 
 - The ready commands also show in the Code tab of the Claude desktop app, where those of 3.3.0 were missing: `/parlens:review-plan`, `/parlens:review-changes` and `/parlens:ask-others`. You can write a whole note after them, and only you can start them. `parlens connect` adds them to Claude; if you have Parlens already, run `parlens connect claude` (or `claude-desktop`) once more. `--no-commands` leaves them out.
 
+### Fixed
+
+- The viewer in English said "1 steps" and "1 messages".
+
 ## 3.3.0
 
 ### Added

@@ -5358,7 +5358,7 @@ class TestViewerPage(unittest.TestCase):
         js = "\n".join([
             part("const I18N = {", "\n};\n") + "\n};",
             f"const state = {{ lang: '{lang}', quota: [] }};",
-            part("function t(k)", "\n// An error"), part("function fill(", "\n"), part("function fmtTime(", "function fmtFull("),
+            part("function t(k)", "\n// An error"), part("function fill(", "\n"), part("function counted(", "\n"), part("function fmtTime(", "function fmtFull("),
             part("function fmtConvDate(", "function shortConvId("),
             self.QUOTA_SETUP, part("// --- What is left of each agent's quota", "// --- (end of quota)"), script,
         ])
@@ -5384,6 +5384,15 @@ class TestViewerPage(unittest.TestCase):
             ["agy %50 18:00 10:00 itibarıyla", False]])
         self.assertEqual(self._quota_js("en", script)[0], ["agy 68% Dec 31", False])
         self.assertEqual(self._quota_js("en", script)[4], ["claude unknown as of Dec 24 09:00", False])
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_one_of_something_is_not_plural(self) -> None:
+        script = "console.log(JSON.stringify(['stepsDone', 'msgCount', 'sessions'].map(k => [0, 1, 2].map(n => counted(k, n))).concat([[1440, 60, 120].map(quotaWindow)])))"
+        self.assertEqual(self._quota_js("en", script), [
+            ["0 steps", "1 step", "2 steps"], ["0 messages", "1 message", "2 messages"],
+            ["0 sessions", "1 session", "2 sessions"], ["1 day", "1 hour", "2 hours"]])
+        self.assertEqual(self._quota_js("tr", script)[0], ["0 ad\u0131m", "1 ad\u0131m", "2 ad\u0131m"])
+        self.assertNotRegex(self.page, r'\$\{t\("(stepsDone|msgCount|sessions)"\)\}|fill\("(stepsDone|msgCount|sessions)"')
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_quota_details(self) -> None:
