@@ -19,6 +19,7 @@ from mcp.server.mcpserver import Context, MCPServer  # Context: needed at runtim
 from mcp.server.elicitation import AcceptedElicitation, DeclinedElicitation, ElicitationResult
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.server.mcpserver.resolve import Elicit, Resolve
+from mcp_types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from . import __version__
@@ -36,6 +37,21 @@ from .runner import MAX_PROMPT_BYTES, AgyRunner, BridgeError, FolderNotAllowed
 from .viewer import ViewerStore, start_viewer_in_background
 
 log = logging.getLogger("parlens")
+
+
+def _hints(*, reads: bool, breaks: bool, repeatable: bool, online: bool) -> ToolAnnotations:
+    return ToolAnnotations(read_only_hint=reads, destructive_hint=breaks, idempotent_hint=repeatable, open_world_hint=online)
+
+
+# What a tool does, for the app that calls it. Many apps run a tool that only reads without asking
+# the user, and Claude Code refuses all others in its plan mode. So a tool that can change files in
+# any of its modes is WORKS. All four are always given: an app takes a missing one for the worst.
+LOOKS = _hints(reads=True, breaks=False, repeatable=True, online=False)
+LOOKS_ONLINE = _hints(reads=True, breaks=False, repeatable=True, online=True)
+# Starts agents, but always in `plan` mode.
+CONSULTS = _hints(reads=True, breaks=False, repeatable=False, online=True)
+WORKS = _hints(reads=False, breaks=True, repeatable=False, online=True)
+STOPS = _hints(reads=False, breaks=True, repeatable=True, online=False)
 
 # For an agy that doesn't get git from Parlens (see agy_can_look in runner.py). Sent out for the
 # history, it tried, was refused, and needed another turn to say so.
@@ -215,14 +231,20 @@ def create_server(
 
     mcp.runner, mcp.service = runner, service
 
-    def _agy_tool(fn: Any) -> Any:
-        """Register a tool that only works with agy."""
-        return mcp.tool()(fn) if has_agy else fn
+    def _tool(title: str, hints: ToolAnnotations) -> Callable[[Any], Any]:
+        return mcp.tool(title=title, annotations=hints)
 
-    def _agent_tool(fn: Any) -> Any:
+    def _agy_tool(title: str, hints: ToolAnnotations) -> Callable[[Any], Any]:
+        """Register a tool that only works with agy."""
+        return _tool(title, hints) if has_agy else lambda fn: fn
+
+    def _agent_tool(title: str, hints: ToolAnnotations) -> Callable[[Any], Any]:
         """Register a tool whose `agent` can only be one that is installed and turned on."""
-        fn.__annotations__["agent"] = Literal[tuple(agents or ["agy"])]
-        return mcp.tool()(fn)
+        def register(fn: Any) -> Any:
+            fn.__annotations__["agent"] = Literal[tuple(agents or ["agy"])]
+            return _tool(title, hints)(fn)
+
+        return register
 
     def _wrap(fn: Any, *args: Any, **kwargs: Any) -> Any:
         try:
@@ -249,7 +271,7 @@ def create_server(
 
     # --- Core Antigravity tools ---------------------------------------------
 
-    @_agy_tool
+    @_agy_tool("Ask Antigravity", WORKS)
     async def ask_agy(
         prompt: str,
         folder: str,
@@ -294,7 +316,7 @@ def create_server(
             effort=effort,
         )
 
-    @_agy_tool
+    @_agy_tool("Ask Antigravity in the background", WORKS)
     def ask_agy_start(
         prompt: str,
         folder: str,
@@ -331,7 +353,7 @@ def create_server(
 
     if any(a != "agy" for a in agents):
 
-        @_agent_tool
+        @_agent_tool("Ask another agent", WORKS)
         async def ask_agent(
             agent: str,
             prompt: str,
@@ -369,7 +391,7 @@ def create_server(
                 tool_name="ask_agent", effort=effort, agent=agent,
             )
 
-        @_agent_tool
+        @_agent_tool("Ask another agent in the background", WORKS)
         def ask_agent_start(
             agent: str,
             prompt: str,
@@ -449,9 +471,9 @@ def create_server(
             return [a for a in runner.available_agents() if a != ("agy" if kind == "antigravity" else kind)]
 
         ask_agents.__annotations__["agents"] = Annotated[list[Literal[tuple(agents)]], Field(min_length=1)] | None
-        mcp.tool()(ask_agents)
+        _tool("Ask several agents", CONSULTS)(ask_agents)
 
-    @mcp.tool()
+    @_tool("Get the result of a background task", LOOKS)
     async def ask_agy_result(job_id: str, wait_s: int = 40) -> str:
         """Fetch the result of a background job started with ask_agy_start or ask_agent_start.
 
@@ -462,7 +484,7 @@ def create_server(
             return output
         return f"job_id={job_id} | status=DONE\n{output}"
 
-    @mcp.tool()
+    @_tool("Stop a background task", STOPS)
     def ask_agy_cancel(job_id: str) -> str:
         """Cancel a running background job and terminate its subprocess tree."""
         ok = runner.cancel_job(job_id)
@@ -470,7 +492,7 @@ def create_server(
             return f"job_id={job_id} | not running or unknown."
         return f"job_id={job_id} | status=CANCELLED"
 
-    @mcp.tool()
+    @_tool("List background tasks", LOOKS)
     def ask_agy_list() -> str:
         """List active and recent background jobs of every agent."""
         jobs = runner.list_jobs()
@@ -482,12 +504,12 @@ def create_server(
         ]
         return "\n".join(lines)
 
-    @_agy_tool
+    @_agy_tool("List Antigravity models", LOOKS_ONLINE)
     def agy_models(refresh: bool = False) -> str:
         """List available Antigravity models (cached; pass refresh=True to re-query)."""
         return _wrap(runner.list_models, refresh=refresh)
 
-    @_agy_tool
+    @_agy_tool("Compact an Antigravity conversation", WORKS)
     async def agy_compact(
         conversation_id: str, folder: str, access: FolderAccess,
         caller_model: str | None = None, ctx: Context | None = None,
@@ -512,7 +534,7 @@ def create_server(
 
     # --- Purpose-built delegation tools (read-only plan mode by default) ----
 
-    @_agent_tool
+    @_agent_tool("Let another agent analyze files", CONSULTS)
     async def analyze_files(
         folder: str,
         question: str,
@@ -561,7 +583,7 @@ def create_server(
             agent=agent,
         )
 
-    @_agent_tool
+    @_agent_tool("Let another agent review", CONSULTS)
     async def adversarial_review(
         folder: str,
         access: FolderAccess,
@@ -634,7 +656,7 @@ def create_server(
             agent=agent,
         )
 
-    @_agent_tool
+    @_agent_tool("Let another agent search the project", CONSULTS)
     async def deep_search(
         folder: str,
         query: str,
@@ -681,7 +703,7 @@ def create_server(
 
     # --- Session history & analytics tools ----------------------------------
 
-    @mcp.tool()
+    @_tool("List recent conversations", LOOKS)
     def agy_conversations(folder: str | None = None, limit: int = 15) -> str:
         """List recent conversations, each with its agent, so you can resume one with conversation_id."""
         eff_limit = max(1, min(int(limit), 50))
@@ -694,7 +716,7 @@ def create_server(
         ]
         return "\n".join(lines)
 
-    @mcp.tool()
+    @_tool("Show usage statistics", LOOKS)
     def agy_stats() -> str:
         """Return aggregated token usage, cache hit rate, latency, and error statistics from bridge logs."""
         s = store.compute_stats()
@@ -723,7 +745,7 @@ def create_server(
                 return False
             return True
 
-        @mcp.tool()
+        @_tool("List rooms", LOOKS)
         def room_list() -> str:
             """List the shared chat rooms (the user and two or more agents)."""
             rooms = (_wrap(service.call, "GET", "/api/rooms") or {}).get("rooms") or []
@@ -740,7 +762,7 @@ def create_server(
                 lines.append(f"({hidden} room{'s' if hidden > 1 else ''} in folders outside allowed_roots not shown)")
             return "\n".join(lines)
 
-        @mcp.tool()
+        @_tool("Read a room", LOOKS)
         def room_read(room_id: str, since_seq: int = 0) -> str:
             """Read messages from a shared room (optionally only messages after since_seq)."""
             path = f"/api/rooms/{urllib.parse.quote(room_id, safe='')}/messages?since_seq={max(0, int(since_seq))}"
@@ -758,7 +780,7 @@ def create_server(
                 lines.append(f"\n#{m['_seq']} [{speaker_label(m, room_members(meta))} | {m.get('ts', '')}]\n{quote_labels(str(m.get('text') or ''))}")
             return "\n".join(lines)
 
-        @mcp.tool()
+        @_tool("Post into a room", WORKS)
         def room_post(
             room_id: str,
             text: str,
@@ -796,7 +818,7 @@ def create_server(
     # Not inside an agent we started either: a read-only one could change files through scripts.
     if cfg.enable_npm_tools and not runner.nested():
 
-        @mcp.tool()
+        @_tool("Run an npm task", WORKS)
         async def npm_run(folder: str, task: str, access: FolderAccess) -> str:
             """Run an allowlisted npm task inside an allowed project folder.
 
@@ -808,17 +830,17 @@ def create_server(
             call = NpmCall()
             return await _in_thread(npm_mgr.run, folder, task, call, on_cancel=lambda: npm_mgr.cancel(call))
 
-        @mcp.tool()
+        @_tool("Read the log of an npm task", LOOKS)
         def npm_log(folder: str, task: str, lines: int = NPM_LOG_TAIL_DEFAULT) -> str:
             """Return the tail of an npm task log file (including background dev/preview servers)."""
             return _wrap(npm_mgr.log, folder, task, lines)
 
-        @mcp.tool()
+        @_tool("Stop an npm task", STOPS)
         def npm_stop(folder: str, task: str) -> str:
             """Stop a background npm task (dev/preview) along with its entire process tree."""
             return _wrap(npm_mgr.stop, folder, task)
 
-        @mcp.tool()
+        @_tool("List npm tasks", LOOKS)
         def npm_status() -> str:
             """List background npm processes managed by the bridge."""
             return npm_mgr.status()

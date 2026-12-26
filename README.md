@@ -294,6 +294,24 @@ Features included in the viewer:
 | `npm_stop` *(optional)* | Stop a background `dev` / `preview` server and its process tree. |
 | `npm_status` *(optional)* | List managed background npm processes. |
 
+### Which tools run without asking you
+
+Parlens tells your app which of its tools only read, and many apps run those without asking you first. The others can change files or stop something, and your app treats them as before. Seen with Claude Code 2.1.350, Codex 0.180.0 and Antigravity 1.6.4:
+
+| App | Tools that only read | The others |
+|---|---|---|
+| Claude Code, plan mode | run | refused |
+| Claude Code, default mode | as your permission rules say | as your permission rules say |
+| Codex | run | need your approval |
+| Antigravity, `auto` mode | run | need your approval |
+
+`analyze_files`, `adversarial_review`, `deep_search` and `ask_agents` count as reading too, because the agents they start can't change your project. They do use the quota of those agents, and what the agents read goes to the companies behind them. If you want to be asked each time:
+
+- Codex, in `~/.codex/config.toml` under `[mcp_servers.parlens]`: `default_tools_approval_mode = "prompt"`
+- Antigravity, in the `permissions` of its `settings.json`: `"ask": ["mcp(parlens/*)"]`
+
+A folder you haven't allowed is always asked about, whatever the app does.
+
 ### Ready commands
 
 Some requests are ready to pick. In Claude Code, in the terminal or in the Code tab of the desktop app, type `/` and a part of the name:

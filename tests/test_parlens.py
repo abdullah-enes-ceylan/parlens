@@ -3329,6 +3329,98 @@ class TestAskAgents(unittest.TestCase):
             self.assertEqual("ask_agents" in mcp.instructions, there)
 
 
+class TestToolHints(unittest.TestCase):
+    """What Parlens says about its tools (readOnlyHint ...). Apps decide by it whether to ask the
+    user, so a wrong "only reads" would let a tool change files without a question."""
+
+    # read-only, destructive, idempotent, open world
+    HINTS = {
+        (True, False, True, False): {
+            "ask_agy_result", "ask_agy_list", "agy_conversations", "agy_stats", "room_list", "room_read", "npm_log", "npm_status",
+        },
+        (True, False, True, True): {"agy_models"},
+        (True, False, False, True): {"analyze_files", "adversarial_review", "deep_search", "ask_agents"},
+        (False, True, False, True): {
+            "ask_agy", "ask_agy_start", "ask_agent", "ask_agent_start", "agy_compact", "room_post", "npm_run",
+        },
+        (False, True, True, False): {"ask_agy_cancel", "npm_stop"},
+    }
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+
+    def _server(self, **kw):
+        from parlens.server import create_server
+
+        cfg = BridgeConfig(**{
+            "agy_path": sys.executable, "claude_path": sys.executable, "codex_path": sys.executable,
+            "allowed_roots": [self.root], "log_dir": self.root / "logs", **kw,
+        })
+        mcp, runner = create_server(cfg)[:2]
+        self.addCleanup(runner.cleanup_all)
+        return mcp, runner
+
+    def _listed(self, mcp) -> dict:
+        """The tools as they reach a client, with the names of the protocol."""
+        import asyncio
+
+        from mcp import Client
+
+        async def go():
+            async with Client(mcp) as c:
+                return (await c.list_tools()).tools
+
+        return {t.name: t.model_dump(by_alias=True) for t in asyncio.run(go())}
+
+    def test_every_tool_says_what_it_does(self) -> None:
+        expected = {name: hints for hints, names in self.HINTS.items() for name in names}
+        seen: set[str] = set()
+        for opts, env in (
+            ({}, {}), ({"disabled_agents": ["agy"]}, {}), ({"disabled_agents": ["claude", "codex"]}, {}),
+            ({"enable_npm_tools": False}, {}), ({}, {"PARLENS_NESTED": "1"}),
+        ):
+            with self.subTest(**opts, **env), mock.patch.dict(os.environ, env):
+                tools = self._listed(self._server(**opts)[0])
+                for name, tool in tools.items():
+                    hints = tool["annotations"] or {}
+                    got = tuple(hints.get(h) for h in ("readOnlyHint", "destructiveHint", "idempotentHint", "openWorldHint"))
+                    self.assertEqual(got, expected.get(name), name)
+                    self.assertTrue(tool["title"], name)
+                self.assertEqual(len({t["title"] for t in tools.values()}), len(tools))
+                seen |= set(tools)
+        self.assertEqual(seen, set(expected))
+
+    def test_what_can_change_files_never_says_that_it_only_reads(self) -> None:
+        for name, tool in self._listed(self._server()[0]).items():
+            if {"mode", "trigger_agy"} & set(tool["inputSchema"]["properties"]) or name == "npm_run":
+                self.assertIs((tool["annotations"] or {}).get("readOnlyHint"), False, name)
+
+    def test_what_only_reads_starts_agents_read_only(self) -> None:
+        import asyncio
+
+        from mcp import Client
+
+        mcp, runner = self._server(default_mode="auto")
+        calls = (
+            ("analyze_files", {"question": "q"}), ("deep_search", {"query": "q"}), ("ask_agents", {"prompt": "q"}),
+            ("adversarial_review", {"focus": "f"}), ("adversarial_review", {"changes": "auto"}),
+        )
+        self.assertEqual({name for name, _ in calls}, self.HINTS[(True, False, False, True)])
+
+        async def call(tool: str, args: dict):
+            async with Client(mcp) as c:
+                return await c.call_tool(tool, {"folder": str(self.root), **args})
+
+        for tool, args in calls:
+            with self.subTest(tool=tool, **args), mock.patch.object(runner, "ask_sync", return_value="ok") as ask, \
+                    mock.patch("parlens.server.collect"), mock.patch("parlens.server._review_prompt", return_value="p"):
+                result = asyncio.run(call(tool, args))
+                self.assertFalse(result.is_error, result.content)
+                self.assertEqual({c.kwargs["mode"] for c in ask.call_args_list}, {"plan"})
+
+
 class TestReadyCommands(unittest.TestCase):
     """MCP prompts: Claude Code shows them as commands (commands.py)."""
 

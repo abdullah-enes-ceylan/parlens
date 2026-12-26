@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- Parlens now tells your app what each of its tools does: whether it only reads, can change something, may be repeated, or goes online. In Claude Code's plan mode another agent can now review your plan; before, Claude Code refused every tool of Parlens there. Claude Code also runs several reading tools at the same time. **Codex and Antigravity (in `auto` mode) now run the reading tools without asking you**, among them `analyze_files`, `adversarial_review`, `deep_search` and `ask_agents`, which use the quota of other agents but can't change your project. The README says how to be asked anyway.
+
 ## 3.4.0
 
 ### Added
