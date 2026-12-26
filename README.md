@@ -4,9 +4,11 @@
 
 Parlens connects the AI agents on your computer. Claude, Codex and Google Antigravity can hand work to each other, you can talk with all of them in one room, and you see every step live in your browser. It is an MCP server, so Cursor and other MCP clients can hand out work too.
 
-![The live viewer: Claude asked Antigravity for a review, got an answer, and asked again; the second task is still running](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/viewer.png)
+![Claude asks Codex whether a customer could be charged twice, Codex looks through the project and answers; then Claude, Codex and Antigravity answer a question in one room](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/parlens.gif)
 
-*Claude asked Antigravity to review a change, and Antigravity is checking the fix. (Sample data)*
+*Sample data*
+
+**Why?** Each agent is good at something else, but none of them sees what the others do, and you carry the text from one window to the next. With Parlens every one of them can ask every other, they only read unless you allow more, and nothing happens where you can't see it.
 
 ## What you can do with it
 
@@ -243,6 +245,10 @@ How the service fits with your MCP client:
 - **While the service is down**, an MCP server keeps a fallback viewer on the same port: the live stream of agy calls, no rooms (**Rooms** says the service isn't running). When the service starts, the fallback viewer hands it the port.
 - **Rooms run only in the service.** The `room_list` / `room_read` / `room_post` tools reach it over local HTTP and return a clear error while it is down.
 - **Token:** write requests (posting, settings, stop, shutdown) need the token in `log_dir/service.token`, created on first start. The viewer page carries it for its own requests; reading stays open. Use the same config (`PARLENS_CONFIG`) for the service and for your MCP client so they share `log_dir` and the token.
+
+![The live viewer: Claude asked Antigravity for a review, got an answer, and asked again; the second task is still running](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/viewer.png)
+
+*Claude asked Antigravity to review a change, and Antigravity is checking the fix. (Sample data)*
 
 Features included in the viewer:
 - Instant incremental SSE stream (no full-file re-reads)
