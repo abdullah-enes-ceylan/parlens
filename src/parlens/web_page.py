@@ -1,7 +1,7 @@
 """The viewer's page: web/page.html with the styles and scripts from the same folder put into it.
 
 The browser gets one page with one style and one script, not a file for each part. So only this
-script can run (its nonce, see PAGE_CSP in viewer.py), and a viewer that is still running while
+script can run (its nonce, see PAGE_CSP in viewer_http.py), and a viewer that is still running while
 Parlens is updated can't mix its old page with new scripts: the files are read once, at the start.
 
 The scripts share their names, as if they were one file. A `const` or `let` can be used while the

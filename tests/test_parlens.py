@@ -3124,7 +3124,7 @@ class TestAskAgent(unittest.TestCase):
     def test_viewer_knows_every_agent(self) -> None:
         from parlens.backends import AGENT_NAMES
         from parlens.config import KNOWN_AGENTS
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         self.assertEqual(set(KNOWN_AGENTS), set(AGENT_NAMES))
         table = re.search(r"const AGENTS = \{.*?\};", HTML_PAGE, re.S).group(0)
@@ -3254,7 +3254,7 @@ class TestChangedFiles(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_the_list_on_the_page(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         start = HTML_PAGE.index("const FILE_SIGNS")
         js = ("const escHtml = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/\"/g, '&quot;');"
@@ -5271,7 +5271,7 @@ class TestCaller(unittest.TestCase):
         old = {"caller": {"kind": "other", "name": "local-agent-mode-agy", "client": "local-agent-mode-agy"}}
         self.assertEqual(caller_name(old), "Claude")
         if shutil.which("node"):
-            from parlens.viewer import HTML_PAGE
+            from parlens.web_page import HTML_PAGE
 
             start = HTML_PAGE.index("const isClaudeApp")
             code = HTML_PAGE[start:HTML_PAGE.index("// The mark next to a name", start)]
@@ -5357,7 +5357,7 @@ class TestCaller(unittest.TestCase):
             runner.cleanup_all()
 
     def test_viewer_names_the_caller_and_is_protected_from_translation(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         self.assertNotIn("claudeToAgy", HTML_PAGE)
         self.assertNotIn('"Claude -> Antigravity"', HTML_PAGE)
@@ -5373,7 +5373,7 @@ class TestViewerPage(unittest.TestCase):
 
     @classmethod
     def setUpClass(cls) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         cls.page = HTML_PAGE
         cls.css = HTML_PAGE[HTML_PAGE.index("<style"):HTML_PAGE.index("</style>")]
@@ -6500,7 +6500,7 @@ class TestViewerSearch(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_page_search_kpi_and_follow_logic(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         script = HTML_PAGE[HTML_PAGE.index("<script"):HTML_PAGE.rindex("</script>")].split(">", 1)[1]
 
@@ -6587,7 +6587,7 @@ console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, 
         self.assertEqual(got["md"], [1, 2, 3])
 
     def test_room_layout_css_uses_flex_and_full_width_cards_on_narrow_screens(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         css = HTML_PAGE[HTML_PAGE.index("<style"):HTML_PAGE.index("</style>")]
         self.assertNotIn("calc(100vh - 104px)", css)
@@ -6606,7 +6606,7 @@ console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, 
             self.assertIn(f"max-width: {width}", rule[:rule.index("}")])
 
     def test_the_menu_button_looks_like_one_and_says_what_it_does(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         button = re.search(r'<button id="toggleSidebarBtn"[^>]*>.*?</button>', HTML_PAGE, re.S)[0]
         self.assertNotIn("ghost", button)  # it has a border like the other buttons
@@ -6614,13 +6614,13 @@ console.log(JSON.stringify({ kpi, follow, whileTyping, afterPause, afterEscape, 
         self.assertIn('t(open ? "menuHide" : "menuShow")', HTML_PAGE)
 
     def test_the_buttons_below_the_menu_have_a_border(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         for rule in re.findall(r"\.sidebar-foot \.btn(?:[:#.][\w-]+)* \{([^}]*)\}", HTML_PAGE):
             self.assertNotIn("transparent", rule)
 
     def test_the_asking_side_is_on_the_right_in_every_theme(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         css = HTML_PAGE[HTML_PAGE.index("<style"):HTML_PAGE.index("</style>")]
         for theme in ("plain", "soft", "chat"):
@@ -6685,7 +6685,7 @@ class TestRoomManager(unittest.TestCase):
 
     def test_the_screen_knows_every_name_the_rooms_know(self) -> None:
         from parlens.room import MENTION_ALL_RE, ROOM_AGENTS
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         shown = set(re.search(r"const MENTION_RE = .*?@\(([a-z|]+)\)", HTML_PAGE)[1].split("|"))
         known = {n for p in (MENTION_ALL_RE, *(a.mention for a in ROOM_AGENTS.values()))
@@ -6898,7 +6898,7 @@ class TestRoomManager(unittest.TestCase):
         )
 
     def test_viewer_models_api_and_dropdown_html(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         # Models are picked per agent in the room's settings bar, not in the create form.
         self.assertIn('id="roomSettings"', HTML_PAGE)
@@ -7929,7 +7929,7 @@ class TestRoomMembers(RoomSettingsCase):
 
     def test_the_page_knows_every_room_agent(self) -> None:
         from parlens.room import ROOM_AGENTS
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         table = re.search(r"const AGENTS = \{.*?\};", HTML_PAGE, re.S).group(0)
         for agent in ROOM_AGENTS:
@@ -8932,7 +8932,7 @@ class TestService(unittest.TestCase):
         self.assertEqual(self._post("/api/yield", {}, tok)[0], 200)
 
     def test_agent_logos_are_bundled_and_served_locally(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         self._service("tok")
         base = f"http://127.0.0.1:{self.cfg.viewer_port}/icons/"
@@ -8952,7 +8952,7 @@ class TestService(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_page_script_parses_and_markdown_keeps_code_as_it_is(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         script = HTML_PAGE[HTML_PAGE.index("<script"):HTML_PAGE.rindex("</script>")].split(">", 1)[1]
         (self.root / "page.js").write_text(script, encoding="utf-8")
@@ -8989,7 +8989,7 @@ class TestService(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_the_page_says_live_only_when_the_service_runs(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         # The viewer of an MCP server also answers while the service is off.
         start = HTML_PAGE.index("function connectionState(")
@@ -9017,7 +9017,7 @@ class TestService(unittest.TestCase):
                 self.assertIs(json.loads(r.read())["service"], is_service)
 
     def test_message_text_never_reaches_an_inline_event_handler(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         # Message text used to sit inside onclick="copyText(this, '...')": an apostrophe broke
         # the Copy button and a crafted message ran as code. Buttons now carry only data-*
@@ -9062,7 +9062,7 @@ class TestService(unittest.TestCase):
         self.assertEqual(srv.server_port, self.cfg.viewer_port)
 
     def test_viewer_serves_its_own_fonts_and_loads_nothing_from_outside(self) -> None:
-        from parlens.viewer import HTML_PAGE
+        from parlens.web_page import HTML_PAGE
 
         self.assertNotIn("googleapis", HTML_PAGE)
         self.assertNotIn("gstatic", HTML_PAGE)
@@ -9087,13 +9087,19 @@ class TestService(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 404)
             ctx.exception.close()
 
+    def test_the_log_of_calls_does_not_need_the_web_server(self) -> None:
+        code = "import sys, parlens.chat_store; print([m for m in sys.modules if m in ('http.server', 'parlens.viewer', 'parlens.viewer_http', 'parlens.web_page')])"
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+        r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+        self.assertEqual((r.stdout.strip(), r.returncode), ("[]", 0), r.stderr)
+
     def test_the_page_is_put_together_from_every_file_in_web(self) -> None:
-        from parlens import viewer, web_page
+        from parlens import web_page
 
         folder = Path(web_page.__file__).parent / "web"
         parts = [*web_page.STYLES, *web_page.SCRIPTS]
         self.assertEqual(sorted(["page.html", *parts]), sorted(p.name for p in folder.iterdir()))
-        page = viewer.HTML_PAGE
+        page = web_page.HTML_PAGE
         places = [page.index((folder / name).read_text(encoding="utf-8")) for name in parts]
         self.assertEqual(places, sorted(places))
         self.assertLess(places[len(web_page.STYLES) - 1], page.index("</style>"))

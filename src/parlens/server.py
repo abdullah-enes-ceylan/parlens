@@ -25,6 +25,7 @@ from pydantic import BaseModel, Field
 from . import __version__
 from .backends import AGENT_NAMES
 from .caller import UNKNOWN_NAME, caller_from_context
+from .chat_store import ViewerStore
 from .config import BridgeConfig, ConfigError, load_config
 from .diff import Changes, collect
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmCall, NpmManager
@@ -34,7 +35,7 @@ from .room import ADDRESSING_RULE, quote_labels, room_members, speaker_label
 from .service import ServiceClient, load_or_create_token
 from .permissions import can_ask
 from .runner import MAX_PROMPT_BYTES, AgyRunner, BridgeError, FolderNotAllowed
-from .viewer import ViewerStore, start_viewer_in_background
+from .viewer import start_viewer_in_background
 
 log = logging.getLogger("parlens")
 

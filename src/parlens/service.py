@@ -277,9 +277,10 @@ def run_service(
     cfg: BridgeConfig | None = None,
 ) -> int:
     """Run the Parlens service (viewer + rooms) in this process until stopped."""
+    from .chat_store import ViewerStore
     from .room import MAX_TURNS, RoomManager
     from .runner import AgyRunner
-    from .viewer import ViewerStore, _BridgeHTTPServer, _ViewerHandler
+    from .viewer_http import _BridgeHTTPServer, _ViewerHandler
 
     cfg = cfg or load_config()
     _setup_logging(cfg.log_dir, console)
