@@ -9087,6 +9087,21 @@ class TestService(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 404)
             ctx.exception.close()
 
+    def test_the_page_is_put_together_from_every_file_in_web(self) -> None:
+        from parlens import viewer, web_page
+
+        folder = Path(web_page.__file__).parent / "web"
+        parts = [*web_page.STYLES, *web_page.SCRIPTS]
+        self.assertEqual(sorted(["page.html", *parts]), sorted(p.name for p in folder.iterdir()))
+        page = viewer.HTML_PAGE
+        places = [page.index((folder / name).read_text(encoding="utf-8")) for name in parts]
+        self.assertEqual(places, sorted(places))
+        self.assertLess(places[len(web_page.STYLES) - 1], page.index("</style>"))
+        self.assertGreater(places[len(web_page.STYLES)], page.index("<script nonce="))
+        # Left for each load to fill in; a checkout on Windows may have other line ends.
+        self.assertEqual(sorted(re.findall(r"__PARLENS_\w+?__", page)), ["__PARLENS_NONCE__", "__PARLENS_TOKEN__"])
+        self.assertNotIn("\r", page)
+
     def test_failed_start_reports_the_logged_reason(self) -> None:
         from parlens.service import _last_error
 

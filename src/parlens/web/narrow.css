@@ -1,0 +1,31 @@
+  @media (max-width: 900px) {
+    :root { --pad: 18px; }
+    /* The sidebar slides over the page; the menu button opens it. */
+    .shell .sidebar, .shell .sidebar.collapsed {
+      position: fixed; inset: 0 auto 0 0; z-index: 60; width: min(310px, 86vw) !important; max-width: none; margin: 0;
+      opacity: 1; pointer-events: auto; transform: translateX(-100%); visibility: hidden; transition: transform 0.18s ease, visibility 0s 0.18s;
+    }
+    .shell.nav-open .sidebar { transform: none; visibility: visible; transition: transform 0.18s ease; box-shadow: var(--shadow-lg); }
+    .shell.nav-open .nav-backdrop { display: block; position: fixed; inset: 0; z-index: 55; background: var(--scrim); }
+    .resizer { display: none; }
+    .search { width: 150px; }
+    [data-theme="soft"] .shell { padding: 10px; }
+    [data-theme="soft"] .shell .sidebar { padding: 12px; }
+    [data-theme="soft"] .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
+    .room-form { grid-template-columns: minmax(0, 1fr); }
+    .room-form .field.folder, .room-form .field.agents { grid-column: auto; }
+  }
+  @media (max-width: 600px) {
+    :root { --pad: 14px; }
+    .shell .topbar { flex-wrap: wrap; padding: 10px var(--pad); gap: 8px; }
+    .topbar .crumb { flex: 1 1 calc(100% - 120px); }
+    .search { flex: 1 1 90px; }
+    .topbar .btn:not(.icon):not(.destructive) span:not(.pill-count) { display: none; }
+    .topbar .btn:not(.icon):not(.destructive) svg { display: block; }
+    [data-theme="plain"] .card { max-width: 95%; column-gap: 12px; padding: 10px 12px 11px; }
+    .agent-bar .rs-agent { position: static; }  /* its panel starts at the left edge, not at the agent */
+    .agent-bar .room-settings { position: relative; }
+    [data-theme="soft"] .crumb-text { font-size: 20px; }
+    [data-theme="soft"] .composer { margin: 0 10px 10px; }
+    .log-bar .select { min-width: 0; flex: 1 1 100%; }
+  }

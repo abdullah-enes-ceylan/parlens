@@ -1,0 +1,54 @@
+  /* --- Theme "plain": thin lines, no boxes, one dense row per message --- */
+  [data-theme="plain"] .sidebar { border-right: 1px solid var(--border); padding: 0 12px 12px; }
+  [data-theme="plain"] .sidebar-head { height: 56px; padding: 0 8px; }
+  [data-theme="plain"] .sidebar-nav { flex-direction: column; margin: 4px 0 22px; }
+  [data-theme="plain"] .nav-btn { padding: 7px 8px; }
+  [data-theme="plain"] .sidebar-label { padding: 0 0 6px 8px; min-height: 30px; font-size: 12px; }
+  [data-theme="plain"] #sessionCount { padding-right: 8px; }
+  [data-theme="plain"] .conv-item { padding: 6px 8px; }
+  [data-theme="plain"] .sidebar-foot { padding-top: 10px; font-size: 13px; }
+  [data-theme="plain"] .sidebar-foot .btn { background-color: var(--card); color: var(--text-secondary); }
+  [data-theme="plain"] .sidebar-foot .btn:hover { color: var(--text); }
+  [data-theme="plain"] #themeBtn { flex: 1 1 100%; }
+  [data-theme="plain"] #autoScrollBtn { flex: 1 1 auto; }
+  [data-theme="plain"] .topbar { border-bottom: 1px solid var(--border); }
+  [data-theme="plain"] .crumb { display: flex; align-items: baseline; gap: 12px; }
+  [data-theme="plain"] .crumb-text { flex: 0 0 auto; max-width: 75%; }
+  [data-theme="plain"] .crumb-sub { flex: 0 1 auto; min-width: 0; }
+  [data-theme="plain"] .kpi-grid { gap: 4px 32px; padding: 11px var(--pad); border-bottom: 1px solid var(--border); font-size: 13px; }
+  [data-theme="plain"] .kpi { display: flex; gap: 8px; }
+  [data-theme="plain"] .kpi-label { color: var(--muted); order: -1; }
+  [data-theme="plain"] .kpi-val { font-weight: 500; }
+  [data-theme="plain"] .offline-bar, [data-theme="plain"] .perm-bar:not(:empty) { border-bottom: 1px solid var(--border); }
+  [data-theme="plain"] .stream, [data-theme="plain"] .room-feed { gap: 14px; padding: 20px var(--pad); }
+  [data-theme="plain"] .card {
+    --surface: var(--card); align-self: flex-start; max-width: min(820px, 88%); padding: 11px 16px 13px;
+    border: 1px solid var(--border-strong); border-radius: 10px; background: var(--surface);
+    display: grid; grid-template-columns: auto minmax(0, 1fr); column-gap: 20px; row-gap: 5px;
+  }
+  [data-theme="plain"] .card > * { grid-column: 1 / -1; }
+  [data-theme="plain"] .card > .role { grid-column: 1; }
+  [data-theme="plain"] .card > .meta { grid-column: 2; justify-self: end; line-height: 21px; }
+  [data-theme="plain"] .card.side-r { align-self: flex-end; --surface: var(--mine); border-color: rgba(143, 184, 255, 0.3); }
+  [data-theme="plain"] .card.side-r > .meta { color: var(--mine-meta); }
+  [data-theme="plain"] .card-body :not(pre) > code, [data-theme="plain"] .card .badge { background: var(--code-bg); }
+  [data-theme="plain"] .card.msg-note { --surface: var(--main); border-style: dashed; }
+  [data-theme="plain"] .card.msg-note:not(.failed) .card-body { color: var(--muted); }
+  [data-theme="plain"] .card.pending { display: flex; padding: 7px 8px 7px 16px; }
+  [data-theme="plain"] .card.pending .btn.destructive { border-color: transparent; background: transparent; }
+  [data-theme="plain"] .role .suffix { display: none; }
+  [data-theme="plain"] .agent-bar { padding: 10px var(--pad); border-bottom: 1px solid var(--border); }
+  [data-theme="plain"] .agent-bar .rs-btn { min-height: 32px; border-radius: var(--radius); }
+  [data-theme="plain"] .composer { padding: 14px var(--pad) 20px; border-top: 1px solid var(--border); }
+  [data-theme="plain"] .room-side { padding: 18px 20px; gap: 26px; border-left: 1px solid var(--border); }
+  [data-theme="plain"] .room-side section { display: flex; flex-direction: column; gap: 6px; }
+  [data-theme="plain"] .room-side .rs-agent { border-bottom: 1px solid var(--border); }
+  [data-theme="plain"] .room-side .rs-btn { padding: 8px 0; }
+  [data-theme="plain"] .room-side .rs-now { margin-left: auto; }
+  [data-theme="plain"] .room-side .rs-panel { padding: 4px 0 14px; }
+  [data-theme="plain"] .room-side .rs-join { padding-top: 10px; }
+  [data-theme="plain"] .side-stat { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; color: var(--muted); }
+  [data-theme="plain"] .side-stat b { order: 1; font-weight: 400; color: var(--text); font-variant-numeric: tabular-nums; }
+  [data-theme="plain"] .log-bar { padding: 10px var(--pad); border-bottom: 1px solid var(--border); }
+  [data-theme="plain"] .log-pre { padding: 18px var(--pad); }
+

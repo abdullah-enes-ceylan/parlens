@@ -1,0 +1,191 @@
+<!DOCTYPE html>
+<html lang="en" data-theme="plain">
+<head>
+<meta charset="utf-8">
+<meta name="parlens-token" content="__PARLENS_TOKEN__">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Parlens · Live Viewer</title>
+<link rel="icon" type="image/svg+xml" href="/icons/parlens.svg">
+<link rel="preload" href="/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+<style>
+__PARLENS_STYLES__
+</style>
+</head>
+<body>
+<div class="shell" id="shell">
+  <aside class="sidebar" translate="no" id="sidebar">
+    <div class="sidebar-head" id="sidebarHead">
+      <div class="brand">Parlens</div>
+      <div id="statusPill" class="live-chip offline" role="status">
+        <span class="live-dot"></span><span id="statusText">...</span>
+      </div>
+    </div>
+
+    <nav class="sidebar-nav">
+      <button id="tabStream" class="nav-btn active" data-tab="stream"></button>
+      <button id="tabRoom" class="nav-btn" data-tab="room"></button>
+      <button id="tabLogs" class="nav-btn" data-tab="logs"></button>
+    </nav>
+
+    <div class="sidebar-label" id="sidebarLabel">
+      <span id="sidebarTitle">Conversations</span>
+      <span id="sessionCount" style="font-variant-numeric:tabular-nums">0</span>
+      <button id="newRoomToggleBtn" class="btn sm" aria-expanded="false" aria-controls="newRoomForm" hidden></button>
+    </div>
+    <div id="convList" class="conv-list"></div>
+
+    <div class="sidebar-foot">
+      <button id="quotaBtn" class="quota" aria-haspopup="dialog" hidden></button>
+      <div id="sideStats" class="side-stats"></div>
+      <button id="themeBtn" class="btn sm" aria-haspopup="dialog"></button>
+      <button id="autoScrollBtn" class="btn sm"></button>
+      <button id="langBtn" class="btn sm">EN</button>
+    </div>
+  </aside>
+  <div id="navBackdrop" class="nav-backdrop"></div>
+  <div id="sidebarResizer" class="resizer" role="separator" aria-orientation="vertical" aria-controls="sidebar" tabindex="0"></div>
+
+  <main class="main">
+    <header class="topbar" translate="no">
+      <button id="toggleSidebarBtn" class="btn icon menu-btn" aria-controls="sidebar">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="18" height="18" rx="2"/><path d="M9 3v18"/><path class="to-hide" d="M16.5 9l-3 3 3 3"/><path class="to-show" d="M13.5 9l3 3-3 3"/></svg>
+        <span id="menuLbl"></span>
+      </button>
+      <div class="crumb">
+        <h1 id="crumbText" class="crumb-text"></h1>
+        <div id="crumbSub" class="crumb-sub"></div>
+      </div>
+      <input id="searchInput" class="search" type="search">
+      <div class="popover-wrap" id="filterWrap">
+        <button id="filterBtn" class="btn" aria-expanded="false" aria-controls="filterPopover">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/></svg>
+          <span id="filterBtnLbl">Filter</span>
+          <span id="filterCount" class="pill-count" style="display:none">0</span>
+        </button>
+        <div id="filterPopover" class="popover">
+          <div class="field">
+            <label id="folderLbl" for="folderFilter">Folder</label>
+            <select id="folderFilter" class="select"></select>
+          </div>
+          <div class="field">
+            <label id="kindLbl" for="kindFilter">Event type</label>
+            <select id="kindFilter" class="select"></select>
+          </div>
+          <div class="popover-end"><button id="resetFiltersBtn" class="btn sm ghost">Reset</button></div>
+        </div>
+      </div>
+      <button id="exportBtn" class="btn">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4"/><polyline points="7 10 12 15 17 10"/><line x1="12" y1="15" x2="12" y2="3"/></svg>
+        <span id="exportBtnLbl">Export</span>
+      </button>
+      <div class="popover-wrap" id="roomMenuWrap" hidden>
+        <button id="roomMenuBtn" class="btn icon" aria-expanded="false" aria-controls="roomMenu">
+          <svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.8"/><circle cx="12" cy="12" r="1.8"/><circle cx="19" cy="12" r="1.8"/></svg>
+        </button>
+        <div id="roomMenu" class="popover menu">
+          <button id="roomRenameBtn" class="btn">Rename</button>
+          <button id="roomDeleteBtn" class="btn destructive">Delete</button>
+        </div>
+      </div>
+      <button id="roomStopBtn" class="btn destructive" hidden>Stop</button>
+    </header>
+
+    <div id="offlineBar" class="offline-bar" translate="no" role="status"></div>
+    <div id="permissionBar" class="perm-bar" translate="no" role="alert"></div>
+    <div class="content" id="contentScroll">
+      <div class="container">
+        <div id="streamSection">
+          <div id="kpiGrid" class="kpi-grid" translate="no"></div>
+          <div id="stream" class="stream"></div>
+        </div>
+
+        <div id="roomSection" class="room-panel">
+          <div id="agentBar" class="agent-bar" translate="no"></div>
+          <div id="newRoomForm" class="room-form" translate="no">
+            <div class="field">
+              <label id="roomNameLbl" for="roomNameInput">Room name</label>
+              <input id="roomNameInput" class="room-input">
+            </div>
+            <div class="field folder">
+              <label id="roomFolderLbl" for="roomFolderInput">Project folder</label>
+              <input id="roomFolderInput" class="room-input">
+            </div>
+            <div class="field agents">
+              <label id="roomAgentsLbl">Agents</label>
+              <span class="members" id="roomAgentPicks" role="group" aria-labelledby="roomAgentsLbl"></span>
+            </div>
+            <button id="createRoomBtn" class="btn primary">Create</button>
+          </div>
+
+          <div id="roomFeed" class="room-feed" role="log" tabindex="0"></div>
+
+          <div class="composer" translate="no">
+            <div class="composer-top">
+              <span class="seg-label" id="segLabel" aria-hidden="true"></span>
+              <div class="seg" id="roomTargetSeg" role="group"></div>
+              <span id="roomHint" class="room-hint" role="status"></span>
+            </div>
+            <div class="composer-row">
+              <textarea id="roomInput" rows="1"></textarea>
+              <button id="roomSendBtn" class="btn primary">
+                <svg viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 16V4M5 9l5-5 5 5"/></svg>
+                <span id="roomSendLbl">Send</span>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div id="logsSection" class="logs-panel">
+          <div class="log-bar" translate="no">
+            <div id="npmLogTabs" class="seg" role="group"></div>
+            <select id="npmLogSelect" class="select" hidden></select>
+            <div class="log-buttons">
+              <button id="refreshLogBtn" class="btn sm">Refresh</button>
+              <button id="copyLogBtn" class="btn sm">Copy</button>
+            </div>
+          </div>
+          <pre id="npmLogContent" class="log-pre" translate="no" tabindex="0"></pre>
+        </div>
+      </div>
+    </div>
+  </main>
+
+  <aside id="roomSide" class="room-side" translate="no">
+    <section id="sideAgents">
+      <h2 id="sideAgentsLbl">Agents</h2>
+      <div id="roomSettings" class="room-settings"></div>
+    </section>
+    <section id="sideFiles" class="side-files" hidden></section>
+    <section id="sideRoom"></section>
+  </aside>
+</div>
+
+<dialog id="themeDialog" class="ask themes" translate="no" aria-labelledby="themeTitle">
+  <h2 id="themeTitle"></h2>
+  <div id="themeList" class="theme-list" role="group" aria-labelledby="themeTitle"></div>
+  <div class="theme-foot"><span id="themeNote"></span><button id="themeClose" class="btn"></button></div>
+</dialog>
+
+<dialog id="quotaDialog" class="ask themes quota-dialog" translate="no" aria-labelledby="quotaTitle">
+  <h2 id="quotaTitle"></h2>
+  <p id="quotaHint" class="quota-hint"></p>
+  <div id="quotaList" class="quota-list"></div>
+  <div class="theme-foot"><span></span><button id="quotaClose" class="btn"></button></div>
+</dialog>
+
+<dialog id="askDialog" class="ask" translate="no" aria-labelledby="askText">
+  <form method="dialog">
+    <p id="askText"></p>
+    <input id="askInput" class="room-input" aria-labelledby="askText" maxlength="80">
+    <div class="ask-buttons">
+      <button id="askCancel" class="btn sm ghost" value="" formnovalidate></button>
+      <button id="askOk" class="btn sm primary" value="ok"></button>
+    </div>
+  </form>
+</dialog>
+
+<script nonce="__PARLENS_NONCE__">
+__PARLENS_SCRIPTS__
+</script>
+</body>
+</html>

@@ -57,7 +57,8 @@ parlens service stop
 | `backends.py` | What is special about each agent: its command line and its output. |
 | `room.py` | Rooms: messages, whose turn it is, what each agent gets to read. |
 | `service.py` | The background service with the viewer and the rooms. |
-| `viewer.py` | The log of all calls, the web server, and the page with its CSS and JavaScript. |
+| `viewer.py` | The log of all calls and the web server. |
+| `web/`, `web_page.py` | The page: its HTML, CSS and JavaScript, and how they are put together. |
 | `quota.py` | How much of each agent's quota is left. |
 | `diff.py` | The git changes for a review, and git itself in a folder that may be somebody else's. |
 | `agy_git.py` | Git for read-only Antigravity: the list of commands and options that may run. |
