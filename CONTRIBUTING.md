@@ -2,7 +2,7 @@
 
 Bug reports, ideas and pull requests are welcome.
 
-- **A fault:** [open an issue](https://github.com/abdullah-enes-ceylan/parlens/issues) with the steps that show it, your system and the output of `parlens doctor`. Check that for private paths first.
+- **A fault:** [open an issue](https://github.com/abdullah-enes-ceylan/parlens/issues/new/choose) with the steps that show it, your system and the output of `parlens doctor`. Check that for private paths first.
 - **A security problem:** please report it privately, see [SECURITY.md](SECURITY.md).
 - **A small fix:** send a pull request.
 - **Something larger, or a new feature:** open an issue first, so that we agree on it before you put work into it.

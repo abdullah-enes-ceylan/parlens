@@ -561,7 +561,7 @@ Run these steps in order (if you used a virtual environment, replace `parlens` w
 
 ## Questions and problems
 
-Please [open an issue](https://github.com/abdullah-enes-ceylan/parlens/issues). The output of `parlens doctor` helps; check it for private paths first.
+Please [open an issue](https://github.com/abdullah-enes-ceylan/parlens/issues/new/choose); a form asks for what is needed, in English or Turkish. The output of `parlens doctor` helps; check it for private paths first.
 
 ## Contributing
 

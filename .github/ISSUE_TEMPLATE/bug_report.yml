@@ -1,0 +1,64 @@
+name: Something doesn't work
+description: Report a fault in Parlens. English or Turkish, as you like.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for telling us! **Türkçe de yazabilirsiniz.**
+
+        Everything here is public. A security problem? Please [report it privately](https://github.com/abdullah-enes-ceylan/parlens/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened?
+      description: And what did you expect instead? If there was an error message, paste it. Pictures can be dropped in here.
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: How can we make it happen again?
+      placeholder: |
+        1. Open a room with Claude and Codex
+        2. Write "@all ..."
+        3. ...
+    validations:
+      required: true
+  - type: textarea
+    id: doctor
+    attributes:
+      label: Output of `parlens doctor`
+      description: |
+        Run `parlens doctor` in a terminal (if that isn't found: `python -m parlens doctor`) and paste what it prints. It says which version and which agents you have.
+        **Look through it first:** it names folders on your computer. Replace what you don't want to show, such as your user name.
+      render: text
+    validations:
+      required: true
+  - type: dropdown
+    id: system
+    attributes:
+      label: Your system
+      options:
+        - Windows
+        - macOS
+        - Linux
+        - WSL
+    validations:
+      required: true
+  - type: dropdown
+    id: agents
+    attributes:
+      label: Which agents does it happen with?
+      multiple: true
+      options:
+        - Claude
+        - Codex
+        - Antigravity
+        - OpenCode
+        - It has nothing to do with an agent
+  - type: input
+    id: app
+    attributes:
+      label: Where did you use Parlens?
+      placeholder: The page in the browser, Claude Code, Claude Desktop, Codex, Cursor, a terminal ...
