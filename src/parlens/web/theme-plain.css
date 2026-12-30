@@ -35,6 +35,7 @@
   [data-theme="plain"] .card.msg-note { --surface: var(--main); border-style: dashed; }
   [data-theme="plain"] .card.msg-note:not(.failed) .card-body { color: var(--muted); }
   [data-theme="plain"] .card.pending { display: flex; padding: 7px 8px 7px 16px; }
+  [data-theme="plain"] .card.pending .card-body { min-width: 200px; }  /* counts for the card's width, so a short text leaves room for the button */
   [data-theme="plain"] .card.pending .btn.destructive { border-color: transparent; background: transparent; }
   [data-theme="plain"] .role .suffix { display: none; }
   [data-theme="plain"] .agent-bar { padding: 10px var(--pad); border-bottom: 1px solid var(--border); }

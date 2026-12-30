@@ -16,6 +16,7 @@ If you use the ready commands in Claude, run `parlens connect claude` once more,
 
 ### Fixed
 
+- Rooms: a long name of a model no longer hides what the agent may do (`read-only`, `can edit`).
 - An answer is no longer lost when an agent reports its tokens in a form that Parlens doesn't know.
 - A setting of the wrong kind in `config.json`, such as a number for `default_model`, gives a clear message instead of an error in the middle of a call. `max_output_chars: 0`, which cut every answer away, is refused.
 

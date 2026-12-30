@@ -212,9 +212,11 @@ function renderRoomSettings() {
     const mustChoose = opts?.[id]?.needs_model && !cur.model;
     const warning = agentWarning(id) || (mustChoose ? ta("roomNeedsModel", agentName(id)) : "");
     const model = (id === "agy" ? agyBase(cur.model) : cur.model) || t(mustChoose ? "roomModelChoose" : "roomModelDefault");
-    const now = [shortModel(model), mustChoose ? "" : t("roomModeShort")[cur.mode] || cur.mode].filter(Boolean).join(state.theme === "plain" ? " · " : ", ");
-    const head = `<button class="rs-btn" data-agent="${escHtml(id)}" data-id="open" aria-expanded="${open}" aria-label="${escHtml(`${agentName(id)}: ${now}`)}"${warning ? ` title="${escHtml(warning)}"` : ""}>` +
-      `<span class="rs-mark">${agentMark(id)}</span><span class="rs-name">${escHtml(agentName(id))}</span><span class="rs-now">${warning ? '<span class="rs-warn">⚠ </span>' : ""}${escHtml(now)}</span></button>`;
+    // In parts, so that a long name of a model is cut and never what the agent may do.
+    const mode = mustChoose ? "" : (state.theme === "plain" ? " · " : ", ") + (t("roomModeShort")[cur.mode] || cur.mode);
+    const now = shortModel(model) + mode;
+    const head = `<button class="rs-btn" data-agent="${escHtml(id)}" data-id="open" aria-expanded="${open}" aria-label="${escHtml(`${agentName(id)}: ${now}`)}" title="${escHtml(warning || now)}">` +
+      `<span class="rs-mark">${agentMark(id)}</span><span class="rs-name">${escHtml(agentName(id))}</span><span class="rs-now">${warning ? '<span class="rs-warn">⚠ </span>' : ""}<span class="rs-model">${escHtml(shortModel(model))}</span><span class="rs-mode">${escHtml(mode)}</span></span></button>`;
     if (!open) return `<div class="rs-agent">${head}</div>`;
     let fields = `<span class="note">${escHtml(t(state.roomOptionsLoading ? "roomSettingsLoading" : "roomOptionsFailed"))}</span>`;
     if (opts) {

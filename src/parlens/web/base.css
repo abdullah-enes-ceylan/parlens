@@ -485,7 +485,9 @@
   .rs-agent { position: relative; }
   .rs-btn { width: 100%; display: flex; align-items: center; gap: 9px; border: 0; background: transparent; text-align: left; min-width: 0; }
   .rs-mark { display: flex; flex-shrink: 0; }
-  .rs-now { color: var(--muted); font-size: 12.5px; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .rs-now { display: flex; min-width: 0; color: var(--muted); font-size: 12.5px; white-space: pre; }
+  .rs-model { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
+  .rs-mode { flex-shrink: 0; }
   .rs-warn { color: var(--warn-text); }
   .rs-panel { display: flex; flex-direction: column; gap: 10px; }
   .rs-panel .note { font-size: 13px; color: var(--muted); }
