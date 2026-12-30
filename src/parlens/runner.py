@@ -49,7 +49,7 @@ from .filelock import file_lock
 from .live import HEARTBEAT_S, LiveBoard
 from .permissions import FolderPermissions
 from .processes import NESTED_TEXT, agent_env, ancestors, let_go, marked_nested, start_tracked, stop_tracked
-from .project_trust import unknown_agy_programs, unknown_claude_settings
+from .project_trust import unknown_agy_programs, unknown_claude_settings, unknown_git_programs
 from .quota import remember
 
 log = logging.getLogger("parlens.runner")
@@ -845,6 +845,20 @@ class AgyRunner:
             "Otherwise use another agent in `plan` mode: Claude and Codex don't start these programs."
         )
 
+    def _check_git_settings(self, cwd: Path, agent: str) -> None:
+        """git would start what they name as soon as the agent looks (see git_programs.py)."""
+        project, found = unknown_git_programs(cwd, self.config, agent)
+        if not found:
+            return
+        names = "\n".join(f"  {what}" for what in found[:10])
+        raise BridgeError(
+            f"{AGENT_NAMES[agent]} was not started. The .git folder of this project has settings that start programs on this "
+            f"computer, or lead outside of the project, as soon as somebody looks at it with git, also read-only:\n{names}\nin {project}\n"
+            "Projects from `git clone` never bring such settings; one that came as an archive can. Only the user can decide to "
+            "trust the project. Tell them; if they know it and these settings, they run this in a terminal (it applies at once):\n"
+            f"{allow_command(project, self.config, 'trust')}\nOtherwise use Antigravity in `plan` mode: it doesn't run the project's git settings."
+        )
+
     def is_model_blocked(self, model: str | None) -> bool:
         if not model:
             return False
@@ -897,6 +911,8 @@ class AgyRunner:
                 f"Antigravity CLI (agy) not found ({self.config.agy_path!r}). "
                 "Ensure `agy` is installed and on PATH or set agy_path in config.json."
             )
+        if agent != "agy" or mode == "auto":  # otherwise agy runs no git itself (see agy_git.py)
+            self._check_git_settings(cwd, agent)
         return cwd
 
     def agy_installed(self) -> bool:

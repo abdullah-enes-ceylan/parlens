@@ -129,6 +129,9 @@ class Git:
         lines = inside.stdout.decode("utf-8", "replace").splitlines()
         if not inside.returncode and lines[:1] == ["true"] and len(lines) > 1:
             self.top = Path(lines[1]).resolve()
+            begins = next((p for p in (folder, *folder.parents) if (p / ".git").exists()), self.top)
+            if os.path.normcase(begins.resolve()) != os.path.normcase(self.top):
+                raise BridgeError(OUTSIDE.format("work tree"))  # core.worktree can name any folder
             self._check_place(self.top)
         else:
             error = _last_line(inside.stderr)

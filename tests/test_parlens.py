@@ -963,6 +963,181 @@ class TestReviewChanges(unittest.TestCase):
         self.assertFalse((self.root / "x").exists())
 
 
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class TestGitPrograms(unittest.TestCase):
+    """A project that comes with its .git folder can name programs there, which git starts when somebody only looks."""
+
+    FILTER = ("filter.t.clean", "node x")
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.home = Path(tmp.name).resolve() / "home"
+        self.code = self.home / "c\u00f6de"
+        self.code.mkdir(parents=True)
+        self.config = self.home / "config.json"
+        self.config.write_text("{}", encoding="utf-8")
+        own = self.home / "own-gitconfig"
+        own.write_text('[filter "lfs"]\n\tclean = git-lfs clean -- %f\n[core]\n\tfsmonitor = my-program\n', encoding="utf-8")
+        env = {k: v for k, v in os.environ.items() if not k.startswith(("PARLENS_", "CLAUDE", "GIT_"))}
+        env |= {"GIT_CONFIG_GLOBAL": str(own), "GIT_CONFIG_NOSYSTEM": "1"}  # the user's own settings don't count
+        for patcher in (mock.patch.dict(os.environ, env, clear=True), mock.patch("pathlib.Path.home", return_value=self.home)):
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+    def _git(self, folder: Path, *args: str) -> str:
+        done = subprocess.run(
+            ["git", "-c", "core.fsmonitor=false", "-c", "user.name=t", "-c", "user.email=t@t.invalid", "-c", "protocol.file.allow=always", *args],
+            cwd=folder, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30,
+        )
+        self.assertEqual(done.returncode, 0, done.stderr)
+        return done.stdout.strip()
+
+    def _repo(self, name: str, *settings: tuple[str, str]) -> Path:
+        folder = self.code / name
+        folder.mkdir()
+        self._git(folder, "init", "-q")
+        (folder / "a.txt").write_text("x\n", encoding="utf-8")
+        self._git(folder, "add", "-A")
+        self._git(folder, "commit", "-qm", "first")
+        for key, value in settings:
+            self._git(folder, "config", key, value)
+        return folder
+
+    def _found(self, folder: Path) -> list[str]:
+        from parlens.git_programs import git_programs
+
+        return git_programs(folder)[1]
+
+    def test_honest_projects_have_none(self) -> None:
+        plain = self._repo("plain")
+        folders = {
+            "plain": plain, "no repository": self.code,
+            "husky": self._repo("husky", ("core.hooksPath", ".husky")),
+            "git's own monitor": self._repo("monitor", ("core.fsmonitor", "true")),
+            "own remote, key and names": self._repo("own", ("remote.origin.url", "ssh://h.invalid/a"), ("core.sshCommand", "ssh -i k"), (
+                "alias.st", "!status"), ("credential.helper", "store"), ("core.editor", "vim"), ("merge.x.driver", "y")),
+            "a partial clone": self._repo("partial", ("remote.origin.promisor", "true"), ("remote.origin.partialCloneFilter", "blob:none")),
+            "ignored revisions": self._repo("blame", ("blame.ignoreRevsFile", ".git-blame-ignore-revs")),
+        }
+        (plain / "sub").mkdir()
+        folders["subfolder"] = plain / "sub"
+        self._git(plain, "worktree", "add", "-q", str(self.code / "linked"), "-b", "w")
+        folders["linked worktree"] = self.code / "linked"
+        above = self._repo("above")
+        self._git(above, "submodule", "add", "-q", str(folders["husky"]), "mod")
+        folders |= {"with a submodule": above, "submodule": above / "mod"}
+        for name, folder in folders.items():
+            with self.subTest(name):
+                self.assertEqual(self._found(folder), [])
+
+    def test_what_git_starts_when_somebody_looks(self) -> None:
+        for i, (key, value) in enumerate([
+            self.FILTER, ("FILTER.T.Process", "x"), ("filter.t.smudge", "x"), ("diff.t.textconv", "x"), ("diff.t.command", "x"),
+            ("diff.external", "x"), ("core.fsmonitor", ".git/x"), ("gpg.program", "x"), ("gpg.ssh.program", "x"),
+            ("gpg.ssh.defaultKeyCommand", "x"), ("blame.ignoreRevsFile", "~/a"), ("mailmap.file", "../../a"),
+        ]):
+            with self.subTest(key):
+                found = self._found(self._repo(f"r{i}", (key, value)))
+                self.assertEqual(len(found), 1, found)
+                self.assertIn(key.lower().split(".")[0], found[0].lower())
+
+    def test_a_link_to_a_file_outside(self) -> None:
+        repo = self._repo("link", ("blame.ignoreRevsFile", "revs"))
+        try:
+            (repo / "revs").symlink_to(self.config)
+        except OSError:
+            self.skipTest("no symbolic links here")
+        self.assertEqual(len(self._found(repo)), 1)
+
+    def test_settings_in_other_places(self) -> None:
+        text = '[filter "t"]\n\tclean = node x\n'
+        repo = self._repo("include", ("include.path", "../more"))
+        (repo / "more").write_text(text, encoding="utf-8")
+        self.assertEqual(len(self._found(repo)), 1)
+        repo = self._repo("own settings of a worktree", ("extensions.worktreeConfig", "true"))
+        self._git(repo, "config", "--worktree", *self.FILTER)
+        self.assertEqual(len(self._found(repo)), 1)
+        above = self._repo("above")
+        self._git(above, "submodule", "add", "-q", str(self._repo("plain")), "mod")
+        self._git(above / "mod", "config", *self.FILTER)
+        (above / "sub").mkdir()
+        for folder in (above, above / "sub", above / "mod"):  # git status looks into it, too
+            self.assertEqual(len(self._found(folder)), 1, folder)
+        self._git(above / "mod", "config", "--unset", self.FILTER[0])
+        self.assertEqual(self._found(above), [])
+
+    def test_a_hook_that_runs_on_git_status(self) -> None:
+        repo = self._repo("hook")
+        for name in ("pre-commit", "post-checkout", "post-index-change.sample"):
+            (repo / ".git" / "hooks" / name).write_text("#!/bin/sh\n", encoding="utf-8")
+        self.assertEqual(self._found(repo), [])
+        (repo / ".git" / "hooks" / "post-index-change").write_text("#!/bin/sh\n", encoding="utf-8")
+        self.assertIn("post-index-change", self._found(repo)[0])
+        repo = self._repo("elsewhere", ("core.hooksPath", "tools"))
+        (repo / "tools").mkdir()
+        (repo / "tools" / "post-index-change").write_text("#!/bin/sh\n", encoding="utf-8")
+        self.assertEqual(len(self._found(repo)), 1)
+
+    def test_missing_objects_are_fetched_with_the_projects_programs(self) -> None:
+        promisor = ("remote.origin.promisor", "true")
+        for i, setting in enumerate((("core.sshCommand", "x"), ("core.gitProxy", "x"), ("credential.helper", "x"), ("remote.origin.uploadpack", "x"), (
+                "protocol.ext.allow", "always"))):
+            with self.subTest(setting[0]):
+                self.assertEqual(self._found(self._repo(f"a{i}", setting)), [])  # nothing to fetch when looking
+                self.assertEqual(len(self._found(self._repo(f"b{i}", setting, promisor))), 1)
+
+    def test_a_work_tree_or_a_history_elsewhere(self) -> None:
+        for i, place in enumerate((str(self.home), "../..")):
+            repo = self._repo(f"tree{i}", ("core.worktree", place))
+            self.assertIn("core.worktree", self._found(repo)[0])
+        other = self._repo("other")
+        thief = self.code / "thief"
+        thief.mkdir()
+        (thief / ".git").write_text("gitdir: ../other/.git\n", encoding="utf-8")
+        self.assertEqual(len(self._found(thief)), 1)
+        self.assertEqual(self._found(other), [])
+
+    def test_who_is_not_started(self) -> None:
+        repo = self._repo("bad", self.FILTER)
+        cfg = BridgeConfig(agy_path=sys.executable, claude_path=sys.executable, codex_path=sys.executable, allowed_roots=[self.code], log_dir=self.home / "l")
+        cfg.config_file = self.config
+        runner = AgyRunner(cfg)
+        self.addCleanup(runner.cleanup_all)
+        check = lambda agent, mode: runner.validate_request("x", str(repo), None, mode, None, agent)
+        for agent, mode in (("claude", "plan"), ("claude", "auto"), ("codex", "plan"), ("codex", "accept-edits"), ("agy", "auto")):
+            with self.subTest(agent=agent, mode=mode), self.assertRaises(BridgeError) as cm:
+                check(agent, mode)
+            for part in ("filter.t.clean", str(repo), "trust"):
+                self.assertIn(part, str(cm.exception))
+        for mode in ("plan", "accept-edits"):  # agy runs no git there
+            self.assertEqual(check("agy", mode), repo)
+        (self.home / ".claude.json").write_text(json.dumps({"projects": {str(repo): {"hasTrustDialogAccepted": True}}}), encoding="utf-8")
+        self.assertEqual(check("claude", "plan"), repo)
+        with self.assertRaises(BridgeError):
+            check("codex", "plan")
+        self.config.write_text(json.dumps({"trusted_projects": [str(repo)]}), encoding="utf-8")
+        self.assertEqual(check("codex", "plan"), repo)
+
+    def test_it_never_starts_one_itself(self) -> None:
+        mark = self.home / "started"
+        program = f'"{Path(sys.executable).as_posix()}" -c "open({mark.as_posix()!r}, chr(119))"'
+        repo = self._repo("trap", ("core.fsmonitor", program), ("filter.t.clean", program), ("gpg.program", program), ("core.pager", program), ("alias.config", f"!{program}"))
+        (repo / ".gitattributes").write_text("* filter=t\n", encoding="utf-8")
+        (repo / "a.txt").write_text("changed\n", encoding="utf-8")
+        self.assertGreaterEqual(len(self._found(repo)), 3)
+        self.assertFalse(mark.exists())
+        subprocess.run(["git", "status"], cwd=repo, capture_output=True)
+        self.assertTrue(mark.exists(), "the trap itself doesn't work")
+
+    def test_no_answer_is_no_all_clear(self) -> None:
+        repo = self._repo("slow")
+        with mock.patch("parlens.git_programs.subprocess.run", side_effect=subprocess.TimeoutExpired("git", 10)):
+            self.assertEqual(len(self._found(repo)), 1)
+        with mock.patch("parlens.git_programs.find_program", return_value=None):
+            self.assertEqual(self._found(repo), [])  # then the agents have none either
+
+
 class TestProjectTrust(unittest.TestCase):
     """Files of a project that start programs: agy runs them as soon as it opens the project, read-only too."""
 
