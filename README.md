@@ -4,7 +4,7 @@
 
 Parlens connects the AI agents on your computer. Claude, Codex, Google Antigravity and OpenCode can hand work to each other, you can talk with all of them in one room, and you see every step live in your browser. It is an MCP server, so Cursor and other MCP clients can hand out work too.
 
-![Claude asks Codex whether a customer could be charged twice, Codex looks through the project and answers; then Claude, Codex and Antigravity answer a question in one room](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/parlens.gif)
+![Claude asks Codex whether a customer could be charged twice, Codex looks through the project and answers; then Claude, Codex, Antigravity and OpenCode answer a question in one room](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/parlens.gif)
 
 *Sample data*
 
@@ -23,9 +23,9 @@ Parlens connects the AI agents on your computer. Claude, Codex, Google Antigravi
 
 Parlens runs on Windows, macOS and Linux. It runs on your own computer and uses the agent programs you are already signed in to.
 
-![A group room: two agents answered a question, and Codex is writing the test it was asked for](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/room.png)
+![A group room: three agents answered a question, and Codex is writing the test it was asked for](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/room.png)
 
-*A room with Claude, Codex and Antigravity. (Sample data)*
+*A room with Claude, Codex, Antigravity and OpenCode. (Sample data)*
 
 ---
 
