@@ -843,7 +843,7 @@ class RoomManager:
         guest: dict[str, Any] = {}
         if sender == "guest":
             who = describe_client(name) or {"name": UNKNOWN_NAME}
-            guest = {"name": who["name"], "kind": kind if kind in ("codex", "cursor") else "other"}
+            guest = {"name": who["name"], "kind": kind if kind in ("codex", "opencode", "cursor") else "other"}
         rec = self._append_message(room_id, {
             "sender": sender if sender in {"user", "guest", *(info.sender for info in ROOM_AGENTS.values())} else "claude",
             **guest,

@@ -375,11 +375,12 @@ def create_server(
             For tasks over ~45s, or to use several agents at once, use ask_agent_start.
 
             Args:
-                agent: 'agy' (Google Antigravity), 'claude' (Claude Code) or 'codex' (OpenAI Codex), as far as installed.
+                agent: 'agy' (Google Antigravity), 'claude' (Claude Code), 'codex' (OpenAI Codex) or 'opencode' (OpenCode,
+                    for models of other providers), as far as installed.
                 prompt: The task. The agent sees the folder but not your conversation, so say all it needs.
                 folder: Project directory inside allowed_roots.
                 model: Optional. agy: see agy_models. claude: an alias (opus, sonnet) or a full model id.
-                    codex: a full model id. Omit it unless the user named one.
+                    codex: a full model id. opencode: provider/model. Omit it unless the user named one.
                 mode: 'plan' (read-only, default), 'accept-edits' (can edit files), or 'auto'. Only one agent
                     at a time can change files in a folder.
                 timeout_s: Optional hard time limit in seconds. Omit it: a stuck agent is stopped anyway.
@@ -441,11 +442,14 @@ def create_server(
                 prompt: The question. The agents see the folder but not your conversation, so say all they need.
                 folder: Project directory inside allowed_roots.
                 agents: Which ones. Omit it to ask all that are installed, except yourself.
+                    ('opencode' only if the user has set opencode_model.)
                 timeout_s: Optional hard time limit in seconds. Omit it: a stuck agent is stopped anyway.
                 caller_model: Optional exact id of the model you are, shown in the live viewer.
                 effort: Optional reasoning effort: low|medium|high|xhigh|max.
             """
             chosen = list(dict.fromkeys(agents or _others(ctx)))
+            if not chosen:
+                raise ToolError("There is no other agent to ask without naming it in `agents`.")
             answers: dict[str, str] = {}
             failed: dict[str, str] = {}
 
@@ -471,7 +475,7 @@ def create_server(
 
         def _others(ctx: Context | None) -> list[str]:
             kind = (caller_from_context(ctx) or {}).get("kind")
-            return [a for a in runner.available_agents() if AGENTS[a].sender != kind]
+            return [a for a in runner.available_agents() if AGENTS[a].sender != kind and runner.backends[a].ready()]
 
         ask_agents.__annotations__["agents"] = Annotated[list[Literal[tuple(agents)]], Field(min_length=1)] | None
         _tool("Ask several agents", CONSULTS)(ask_agents)

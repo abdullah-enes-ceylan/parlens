@@ -81,6 +81,7 @@ _ASSETS = {
     "/fonts/Rubik-LatinExt.woff2": "font/woff2",
     "/icons/claude.svg": "image/svg+xml",
     "/icons/codex.svg": "image/svg+xml",
+    "/icons/opencode.svg": "image/svg+xml",
     "/icons/antigravity.svg": "image/svg+xml",
     "/icons/cursor.svg": "image/svg+xml",
     "/icons/parlens.svg": "image/svg+xml",

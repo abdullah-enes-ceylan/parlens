@@ -58,6 +58,7 @@ parlens service stop
 | `agents.py` | The list of agents, and what a new one needs. |
 | `backends.py` | What is special about Claude and Codex: their command lines and their output; what is the same for all agents. |
 | `agy_backend.py` | The same for Antigravity, with its models and their quota. |
+| `opencode_backend.py` | The same for OpenCode, with the rules that keep it read-only and the checks before it starts. |
 | `room.py` | Rooms: the messages, and whose turn it is. |
 | `room_agents.py` | The agents of a room: whom a message is for, their model, effort and mode. |
 | `room_context.py` | What an agent of a room gets to read. |

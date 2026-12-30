@@ -40,6 +40,7 @@ from .changes import Snapshot, changes_since, changes_text, snapshot
 from .config import BridgeConfig, env
 from .filelock import file_lock
 from .live import HEARTBEAT_S, LiveBoard
+from .opencode_backend import OpenCodeBackend, discover_opencode_path
 from .permissions import FolderPermissions
 from .proc_exec import exec_stream, kill_process_tree, popen_platform_kwargs
 from .processes import NESTED_TEXT, agent_env, ancestors, marked_nested
@@ -106,7 +107,7 @@ class JobRecord:
 
 
 # Agent id -> how it is run. (The order is that of AGENTS.)
-BACKENDS: dict[str, type[Backend]] = {b.id: b for b in (AgyBackend, ClaudeBackend, CodexBackend)}
+BACKENDS: dict[str, type[Backend]] = {b.id: b for b in (AgyBackend, ClaudeBackend, CodexBackend, OpenCodeBackend)}
 
 EventCallback = Callable[[dict[str, Any]], None]
 
@@ -155,6 +156,8 @@ class AgyRunner:
             self.backends["claude"] = ClaudeBackend(claude, config.room_claude_strict_mcp)
         if codex := discover_codex_path(config.codex_path):
             self.backends["codex"] = CodexBackend(codex)
+        if opencode := discover_opencode_path(config.opencode_path):
+            self.backends["opencode"] = OpenCodeBackend(opencode, self)
         # turn_id -> live progress of a running agy call (for the viewer)
         self._live: dict[str, dict[str, Any]] = {}
         # turn_id -> the MCP client behind a running call (see caller.py)
@@ -383,9 +386,11 @@ class AgyRunner:
     def check_room_folder(self, folder: str) -> None:
         """Like check_folder, for reading a room and writing in it: its folder may be gone by now."""
         path = Path(folder).expanduser().resolve()
-        roots = self.config.refresh_allowed_roots()
-        if not (any(path.is_relative_to(root) for root in roots) or self.permissions.is_allowed(path)):
-            raise FolderNotAllowed(path, self._not_allowed_text(path, roots))
+        if not self.folder_allowed(path):
+            raise FolderNotAllowed(path, self._not_allowed_text(path, self.config.refresh_allowed_roots()))
+
+    def folder_allowed(self, path: Path) -> bool:
+        return any(path.is_relative_to(root) for root in self.config.refresh_allowed_roots()) or self.permissions.is_allowed(path)
 
     def _not_allowed_text(self, path: Path, roots: list[Path]) -> str:
         allowed = ", ".join(str(r) for r in roots) or "none"
@@ -470,6 +475,7 @@ class AgyRunner:
                 f"Antigravity CLI (agy) not found ({self.config.agy_path!r}). "
                 "Ensure `agy` is installed and on PATH or set agy_path in config.json."
             )
+        backend.check_run(cwd, mode, model)
         return cwd
 
     def agy_installed(self) -> bool:
@@ -516,6 +522,8 @@ class AgyRunner:
         cwd: Path,
         timeout_s: int,
         job: JobRecord | None = None,
+        env: dict[str, str] | None = None,
+        label: str = "agy",
     ) -> tuple[int, str, str]:
         """Run subprocess via Popen so it can be cancelled cleanly from another thread."""
         try:
@@ -529,10 +537,11 @@ class AgyRunner:
                 encoding="utf-8",
                 errors="replace",
                 shell=False,
+                env=env,
                 **popen_platform_kwargs(),
             )
         except OSError as e:
-            raise BridgeError(f"Failed to launch agy ({self.config.agy_path}): {e}") from None
+            raise BridgeError(f"Failed to launch {label} ({cmd[0]}): {e}") from None
 
         if job is not None:
             with job.lock:
@@ -549,7 +558,7 @@ class AgyRunner:
                 proc.communicate(timeout=3)
             except Exception:
                 pass
-            raise BridgeError(f"Timeout: agy did not finish within {timeout_s}s.") from None
+            raise BridgeError(f"Timeout: {label} did not finish within {timeout_s}s.") from None
         finally:
             if job is not None:
                 with job.lock:
@@ -641,7 +650,10 @@ class AgyRunner:
         raw_caller = (caller_model or self.config.caller_model or "").strip()
         eff_caller = raw_caller[:64] if raw_caller else None
 
-        candidates = self.agy.candidates(model, eff_effort) if agent == "agy" else [(model, eff_effort)]
+        candidates = (
+            self.agy.candidates(model, eff_effort) if agent == "agy"
+            else [(model or self.backends[agent].default_model(), eff_effort)]
+        )
         display_model = candidates[0][0] or "default"
 
         if job is not None:
@@ -805,18 +817,6 @@ class AgyRunner:
 
         `before`: start time and end of the run this one goes on from (see GO_ON_PROMPT); the
         two are recorded as one turn."""
-        call = backend.command(req)
-        log.info(
-            "%s folder=%s mode=%s model=%s conv=%s timeout=%s watchdog=%ss",
-            tool_name, cwd, req.mode, req.model, req.session, req.timeout_s or "none", self.config.watchdog_idle_s,
-        )
-
-        stream = backend.new_stream()
-
-        def _on_line(raw: str) -> None:
-            label, step_done = stream.feed(raw)
-            self._live_signal(turn_id, label, step_done)
-
         started = before[0] if before else time.monotonic()
 
         def _record(event: str, status: str, text: str, **more: Any) -> None:
@@ -836,6 +836,22 @@ class AgyRunner:
                 "text": text,
                 **more,
             })
+
+        try:
+            call = backend.command(req)
+        except BridgeError as e:
+            _record("error", "ERROR", str(e))
+            raise
+        log.info(
+            "%s folder=%s mode=%s model=%s conv=%s timeout=%s watchdog=%ss",
+            tool_name, cwd, req.mode, req.model, req.session, req.timeout_s or "none", self.config.watchdog_idle_s,
+        )
+
+        stream = backend.new_stream()
+
+        def _on_line(raw: str) -> None:
+            label, step_done = stream.feed(raw)
+            self._live_signal(turn_id, label, step_done)
 
         try:
             returncode, stdout, stderr = self._exec_stream(
@@ -1014,7 +1030,7 @@ class AgyRunner:
         self, job: JobRecord, prompt: str, cwd: Path, model: str | None, mode: str, agent: str, tool: str
     ) -> None:
         job.folder, job.mode, job.agent, job.tool = str(cwd), mode, agent, tool
-        job.model = model or (self.config.default_model if agent == "agy" else None)
+        job.model = model or self.backends[agent].default_model()
         job.prompt_preview = prompt.strip().replace("\n", " ")[:100]
 
     def _prune_jobs(self) -> None:
@@ -1191,7 +1207,7 @@ class AgyRunner:
             return known
         models: list[str] = []
         try:
-            rc, out, err = self._exec_process(cmd, self.config.log_dir, 20)
+            rc, out, err = self._exec_process(cmd, self.config.log_dir, 20, label=backend.cli)
             if rc != 0:
                 raise BridgeError(truncate(err.strip(), 300))
             models = [m for m in backend.parse_models(out) if not self.is_model_blocked(m)]

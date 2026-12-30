@@ -211,6 +211,9 @@ class AgyBackend(Backend):
             and (req.mode != "plan" or self.is_current())
         )
 
+    def default_model(self) -> str | None:
+        return self.config.default_model
+
     def is_current(self) -> bool:
         """Whether agy has `--settings` (plan mode's write ban); such versions also read stdin."""
         if self.help_text is None:

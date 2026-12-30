@@ -25,4 +25,5 @@ AGENTS: dict[str, Agent] = {a.id: a for a in (
     Agent("agy", "Antigravity", "antigravity", ("agy", "antigravity", "gemini"), ("agy_conversation_id", "agy_last_seq")),
     Agent("claude", "Claude", "claude", ("claude",), ("claude_session_id", "claude_last_seq")),
     Agent("codex", "Codex", "codex", ("codex",), ("codex_session_id", "codex_last_seq")),
+    Agent("opencode", "OpenCode", "opencode", ("opencode",), ("opencode_session_id", "opencode_last_seq")),
 )}

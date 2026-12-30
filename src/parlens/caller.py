@@ -18,6 +18,7 @@ _KNOWN = (
     # The desktop app calls itself "local-agent-mode-" and the name of the server's entry in its settings.
     (re.compile(r"claude|local-agent-mode-", re.I), "claude", "Claude"),
     (re.compile(r"codex", re.I), "codex", "Codex"),
+    (re.compile(r"opencode", re.I), "opencode", "OpenCode"),
     (re.compile(r"cursor", re.I), "cursor", "Cursor"),
     (re.compile(r"antigravity", re.I), "antigravity", "Antigravity"),
 )

@@ -257,7 +257,7 @@ function callerName(ev) {
 
 function callerKind(ev) {
   if (!("caller" in ev) || isClaudeApp(ev)) return "claude";
-  return ["claude", "codex", "cursor", "antigravity"].includes(ev.caller?.kind) ? ev.caller.kind : "other";
+  return ["claude", "codex", "opencode", "cursor", "antigravity"].includes(ev.caller?.kind) ? ev.caller.kind : "other";
 }
 
 // The mark next to a name: the app's logo, or a dot where there is none (the user, unknown
@@ -272,6 +272,7 @@ const AGENTS = {
   agy: { name: "Antigravity", logo: "antigravity" },
   claude: { name: "Claude", logo: "claude" },
   codex: { name: "Codex", logo: "codex" },
+  opencode: { name: "OpenCode", logo: "opencode" },
 };
 function agentOf(ev) {
   const id = ev.agent || "agy";

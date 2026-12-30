@@ -71,6 +71,7 @@
     --focus: #8fb8ff;
     --name-claude: #f0a35e;
     --name-codex: #5fd0a5;
+    --name-opencode: #f0a3c4;
     --name-cursor: #b9a5f5;
     --name-antigravity: #6cb8f0;
     --name-other: #c9ccd1;
@@ -118,6 +119,7 @@
     --focus: #2446c8;
     --name-claude: #2446c8;
     --name-codex: #2446c8;
+    --name-opencode: #2446c8;
     --name-cursor: #2446c8;
     --name-antigravity: #2446c8;
     --name-other: #2446c8;
@@ -165,6 +167,7 @@
     --focus: #7fdcca;
     --name-claude: #f7bd8f;
     --name-codex: #8fdc9f;
+    --name-opencode: #f8bcd9;
     --name-cursor: #cdbcf8;
     --name-antigravity: #a5d1f8;
     --name-other: #e6eeec;
@@ -355,6 +358,7 @@
   .card { position: relative; flex-shrink: 0; min-width: 0; --surface: var(--main); }
   .from-claude { --caller: var(--name-claude); }
   .from-codex { --caller: var(--name-codex); }
+  .from-opencode { --caller: var(--name-opencode); }
   .from-cursor { --caller: var(--name-cursor); }
   .from-antigravity { --caller: var(--name-antigravity); }
   .from-other { --caller: var(--name-other); }
@@ -370,11 +374,10 @@
   .role-icon.codex { background-image: url("/icons/codex.svg"); }
   .role-icon.antigravity { background-image: url("/icons/antigravity.svg"); }
   .role-icon.parlens { background-image: url("/icons/parlens.svg"); }
-  .role-icon.cursor {  /* one-colour logo: takes the text colour, so it shows in every theme */
-    background: currentColor;
-    -webkit-mask: url("/icons/cursor.svg") center / contain no-repeat;
-    mask: url("/icons/cursor.svg") center / contain no-repeat;
-  }
+  /* one-colour logos: they take the text colour, so they show in every theme */
+  .role-icon.cursor, .role-icon.opencode { background: currentColor; -webkit-mask: var(--logo) center / contain no-repeat; mask: var(--logo) center / contain no-repeat; }
+  .role-icon.cursor { --logo: url("/icons/cursor.svg"); }
+  .role-icon.opencode { --logo: url("/icons/opencode.svg"); }
   .meta { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
   .meta > span + span::before { content: var(--sep); white-space: pre; }
 

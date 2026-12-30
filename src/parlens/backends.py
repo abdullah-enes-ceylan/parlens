@@ -194,6 +194,17 @@ class Backend:
         """Whether an agent that ended without a reply gets one more turn to write it."""
         return False
 
+    def default_model(self) -> str | None:
+        """The model for a call that names none, from Parlens's settings; None = the CLI's own."""
+        return None
+
+    def ready(self) -> bool:
+        """Whether it may be asked along with others by a call that doesn't name it."""
+        return True
+
+    def check_run(self, folder: Path, mode: str, model: str | None) -> None:
+        """Raise BridgeError for a run that can't work or isn't safe, before anything starts."""
+
     def can_look(self) -> bool:
         """Whether a read-only run of it can use git: the history, a diff, a search."""
         return True

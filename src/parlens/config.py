@@ -259,6 +259,7 @@ class BridgeConfig:
     agy_path: str | None = None
     claude_path: str | None = None
     codex_path: str | None = None
+    opencode_path: str | None = None
     allowed_roots: list[Path] = field(default_factory=list)
     # Agents that MCP clients may not use, although their CLI is installed (rooms are not affected).
     disabled_agents: list[str] = field(default_factory=list)
@@ -297,6 +298,9 @@ class BridgeConfig:
     room_agy_model: str = "helium"
     room_claude_model: str = "sonnet"
     room_codex_model: str = ""
+    # The model OpenCode runs on when a call or a room names none, as provider/model. Empty: it is only used when
+    # one is named. Left to itself it takes a free model, and some of those learn from what they are sent.
+    opencode_model: str = ""
     room_effort: str = "medium"
     # "haiku" is not here on purpose: claude 2.1.350 silently runs its default model for it.
     room_claude_models: list[str] = field(default_factory=lambda: ["fable", "opus", "sonnet"])
@@ -418,6 +422,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     agy_path = discover_agy_path(str(agy_override) if agy_override else None)
     claude_override = env("CLAUDE_PATH") or raw.get("claude_path")
     codex_override = env("CODEX_PATH") or raw.get("codex_path")
+    opencode_override = env("OPENCODE_PATH") or raw.get("opencode_path")
 
     env_disabled = env("DISABLED_AGENTS")
     disabled = _parse_csv(env_disabled) if env_disabled is not None else raw.get("disabled_agents") or []
@@ -434,6 +439,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         agy_path=agy_path,
         claude_path=str(claude_override) if claude_override else None,
         codex_path=str(codex_override) if codex_override else None,
+        opencode_path=str(opencode_override) if opencode_override else None,
         allowed_roots=resolved_roots,
         disabled_agents=disabled,
         default_mode=str(
@@ -460,6 +466,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         room_agy_model=str(env("ROOM_AGY_MODEL") or raw.get("room_agy_model") or "helium").strip(),
         room_claude_model=str(env("ROOM_CLAUDE_MODEL") or raw.get("room_claude_model") or "sonnet").strip(),
         room_codex_model=str(env("ROOM_CODEX_MODEL") or raw.get("room_codex_model") or "").strip(),
+        opencode_model=str(env("OPENCODE_MODEL") or raw.get("opencode_model") or "").strip(),
         room_effort=str(env("ROOM_EFFORT") or raw.get("room_effort") or "medium").strip().lower(),
         room_claude_models=(
             _str_list("room_claude_models", ["fable", "opus", "sonnet"], "ROOM_CLAUDE_MODELS")

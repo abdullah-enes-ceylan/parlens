@@ -28,6 +28,7 @@ if not os.environ.get("PARLENS_TEST_INSTALLED") and str(_SRC) not in sys.path:
 
 from parlens.config import BridgeConfig, load_config  # noqa: E402
 from parlens.npm_tools import extract_local_urls  # noqa: E402
+from parlens.opencode_backend import SESSION_LIMIT, OpenCodeBackend  # noqa: E402
 from parlens.room import RoomManager, SharedMessage, first_blocked_seq  # noqa: E402
 from parlens.room_agents import resolve_targets  # noqa: E402
 from parlens.backends import (  # noqa: E402
@@ -59,6 +60,13 @@ def _stream_lines(response: str, conv: str = "12345678-1234-1234-1234-123456789a
         json.dumps({"event": "result", "result": {"conversation_id": conv, "status": "SUCCESS", "response": response,
                                                   "usage": {"total_tokens": 42, "cache_read_tokens": 7}}}) + "\n",
     ]
+
+
+def setUpModule() -> None:
+    # Whether OpenCode is installed on this computer must make no difference; a test that needs it says so.
+    patcher = mock.patch("parlens.runner.discover_opencode_path", side_effect=lambda configured=None: configured)
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def _alive(pid: int) -> bool:
@@ -227,6 +235,27 @@ def codex_events(text="ok", session="s1", usage=None, error=None, extra=()):
     evs.append({"type": "item.completed", "item": {"id": "item_9", "type": "agent_message", "text": text, "phase": "final_answer"}})
     evs.append({"type": "turn.completed", "usage": usage or {"input_tokens": 100, "cached_input_tokens": 80, "output_tokens": 5}})
     return evs
+
+
+def opencode_events(text="ok", session="ses_d3bf17fc4ffeQVEk", tools=(), error=None, late_error=None):
+    """An `opencode run --format json` run, as parsed events (shapes captured from opencode 2.7.0).
+    `tools`: (name, status, input) of the tool calls, each a step of its own."""
+    def step(n, *parts, reason, tokens):
+        ids = {"sessionID": session, "messageID": f"msg_{n}"}
+        yield {"type": "step_start", "sessionID": session, "part": {**ids, "type": "step-start"}}
+        for kind, part in parts:
+            yield {"type": kind, "sessionID": session, "part": {**ids, **part}}
+        yield {"type": "step_finish", "sessionID": session, "part": {**ids, "type": "step-finish", "reason": reason, "cost": 0, "tokens": {
+            "input": tokens, "output": 5, "reasoning": 2, "cache": {"read": 50, "write": 1}}}}
+
+    evs = []
+    for n, (tool, status, given) in enumerate(tools):
+        part = {"type": "tool", "tool": tool, "state": {"status": status, "input": given}}
+        evs += step(n, ("text", {"type": "text", "text": "Looking."}), ("tool_use", part), reason="tool-calls", tokens=100)
+    if error is not None:
+        return [*evs, {"type": "error", "sessionID": session, "error": error}]
+    evs += step(99, ("text", {"type": "text", "text": text}), reason="stop", tokens=10)
+    return evs + ([{"type": "error", "sessionID": session, "error": late_error}] if late_error else [])
 
 
 def fake_exec_stream(events, seen=None, rc=0, err="", raise_exc=None):
@@ -3138,6 +3167,269 @@ class TestAskAgent(unittest.TestCase):
             self.assertRegex(table, rf'{agent}: \{{ name: "{name}"')
 
 
+class TestOpenCode(unittest.TestCase):
+    """OpenCode runs only with rules of ours that are known to be in force."""
+
+    SESSION = "ses_d3bf17fc4ffeQVEk"
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.proj = self.root / "proj"
+        (self.proj / ".git").mkdir(parents=True)
+        self.program = self.root / "opencode.exe"
+        self.program.write_text("stub", encoding="utf-8")
+        self.cfg = BridgeConfig(
+            agy_path=None, allowed_roots=[self.proj], log_dir=self.root / "logs", opencode_model="deepseek/deepseek-chat",
+        )
+        self.cfg.log_dir.mkdir()
+        self.events: list[dict] = []
+        self.runner = AgyRunner(self.cfg, on_event=self.events.append)
+        self.addCleanup(self.runner.cleanup_all)
+        self.backend = self.runner.backends["opencode"] = OpenCodeBackend(str(self.program), self.runner)
+        self.sessions: object = [{"id": self.SESSION, "directory": str(self.proj)}]
+        self.spoil = lambda rules: rules  # what this OpenCode makes of our rules
+        self.asked: list[list[str]] = []
+        patcher = mock.patch.object(self.runner, "_exec_process", side_effect=self._process)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _process(self, cmd, cwd, timeout_s, job=None, env=None, label="agy"):
+        self.asked.append(cmd[1:3])
+        self.assertIn("--standalone", cmd)  # else a server is left running
+        if cmd[1:3] == ["debug", "agents"]:
+            self.assertEqual(cwd, self.cfg.log_dir)  # not where a project's programs lie
+            agents = json.loads(env["OPENCODE_CONFIG_CONTENT"])["agents"]
+            default = [{"action": "*", "resource": "*", "effect": "allow"}]
+            return 0, json.dumps([{"id": k, "permissions": default + self.spoil(v["permissions"])} for k, v in agents.items()]), ""
+        if cmd[1:3] == ["session", "list"]:
+            self.assertEqual(cwd, self.proj)
+            return self.sessions if isinstance(self.sessions, tuple) else (0, json.dumps(self.sessions), "")
+        raise AssertionError(cmd)
+
+    def _ask(self, events=None, rc=0, mode="plan", folder=None, **kw):
+        self.seen: dict = {}
+        with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(opencode_events() if events is None else events, self.seen, rc=rc)):
+            return self.runner.ask_sync("Merhaba /x", str(folder or self.proj), mode=mode, agent="opencode", **kw)
+
+    def _config(self) -> dict:
+        return json.loads(self.seen["kw"]["env"]["OPENCODE_CONFIG_CONTENT"])
+
+    def test_how_it_is_started(self) -> None:
+        out = self._ask()
+        cmd, kw = self.seen["cmd"], self.seen["kw"]
+        self.assertEqual(cmd[:5], [str(self.program), "run", "--standalone", "--format", "json"])
+        value = lambda flag: cmd[cmd.index(flag) + 1]
+        self.assertEqual((value("--agent"), value("--model")), ("parlens-plan", "deepseek/deepseek-chat"))
+        self.assertIn("--title", cmd)  # else a second request to the model makes one up
+        self.assertNotIn("--session", cmd)
+        self.assertEqual(kw["stdin_text"], "Merhaba /x")
+        for name in ("OPENCODE_DISABLE_PROJECT_CONFIG", "OPENCODE_CONFIG_PROJECT_DISABLE", "OPENCODE_DISABLE_AUTOUPDATE", "PARLENS_NESTED"):
+            self.assertEqual(kw["env"][name], "1", name)
+        self.assertIn(f"conversation_id={self.SESSION}", out)
+        self.assertIn("<<< OpenCode response:\nok", out)
+        self.assertEqual(self.events[-1]["model"], "deepseek/deepseek-chat")
+        for mode in ("accept-edits", "auto"):
+            self._ask(mode=mode, model="openrouter/qwen/qwen3:free#high")
+            cmd = self.seen["cmd"]
+            self.assertEqual(cmd[cmd.index("--agent") + 1], f"parlens-{mode}")
+            self.assertEqual(cmd[cmd.index("--model") + 1], "openrouter/qwen/qwen3:free#high")
+
+    def test_rules(self) -> None:
+        self._ask()
+        rules = {k.removeprefix("parlens-"): [(r["action"], r["resource"], r["effect"]) for r in v["permissions"]]
+                 for k, v in self._config()["agents"].items()}
+
+        def allowed(mode: str, action: str, resource: str = "x") -> bool:
+            to_re = lambda p: "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in p)
+            last = [e for a, r, e in rules[mode] if re.fullmatch(to_re(a), action) and re.fullmatch(to_re(r), resource, re.I | re.S)][-1]
+            return last == "allow"
+
+        self.assertEqual(rules["plan"][0], ("*", "*", "deny"))
+        self.assertEqual(rules["accept-edits"][0], ("*", "*", "deny"))
+        for mode in ("plan", "accept-edits"):
+            for action in ("shell", "subagent", "execute", "webfetch", "websearch", "question", "external_directory", "mine_tool"):
+                self.assertFalse(allowed(mode, action), (mode, action))
+            for resource, ok in (("src/a.py", True), (".env", False), ("sub/.env.local", False), (".env.example", True)):
+                self.assertEqual(allowed(mode, "read", resource), ok, (mode, resource))
+        self.assertFalse(allowed("plan", "edit", "a.py"))
+        for resource, ok in (("a.py", True), (".gitignore", True), (".github/workflows/ci.yml", True), (".git/hooks/pre-commit", False),
+                             ("sub/.GIT/config", False), (".git", False), ("GIT~1/hooks/x", False), ("sub/GIT~1", False)):
+            self.assertEqual(allowed("accept-edits", "edit", resource), ok, resource)
+        self.assertTrue(allowed("auto", "shell"))
+        self.assertFalse(allowed("auto", "question"))  # nobody could answer
+
+    def test_nothing_starts_if_the_rules_are_not_in_force(self) -> None:
+        extra = {"action": "edit", "resource": "*", "effect": "allow"}
+        for name, spoil in (("dropped", lambda r: []), ("one added", lambda r: [*r, extra]), ("one missing", lambda r: r[1:]),
+                            ("a question added", lambda r: [*r, {**extra, "effect": "ask"}]),
+                            ("changed", lambda r: [{**r[0], "effect": "allow"}, *r[1:]])):
+            self.spoil = spoil
+            for mode in ("plan", "accept-edits"):
+                with self.subTest(name, mode=mode), self.assertRaisesRegex(BridgeError, "this version of OpenCode"):
+                    self._ask(mode=mode)
+                self.assertNotIn("cmd", self.seen)
+        self.assertEqual(self.events[-1]["event"], "error")  # the page shows why
+        for answer in ((1, "", "boom"), (0, "no json", ""), (0, "[]", ""), (0, '{"a": 1}', "")):
+            with self.subTest(answer=answer), mock.patch.object(self.runner, "_exec_process", return_value=answer), self.assertRaises(BridgeError):
+                self._ask()
+            self.assertNotIn("cmd", self.seen)
+        self.spoil = lambda rules: [*rules, {"action": "browser", "resource": "*", "effect": "deny"}]  # opencode 2.7.0 does that
+        self.asked.clear()
+        self._ask()
+        self._ask(mode="accept-edits")
+        self.assertEqual(self.asked, [["debug", "agents"]])  # once is enough ...
+        self.program.write_text("another version", encoding="utf-8")
+        self._ask()
+        self.assertEqual(len(self.asked), 2)  # ... for this program
+
+    def test_a_conversation_goes_on_only_in_its_folder(self) -> None:
+        self._ask(conversation_id=self.SESSION)
+        cmd = self.seen["cmd"]
+        self.assertEqual(cmd[cmd.index("--session") + 1], self.SESSION)
+        full = [{"id": f"ses_{i:012}", "directory": str(self.proj)} for i in range(SESSION_LIMIT)]
+        for sessions, missing in (([], True), ([{"id": self.SESSION, "directory": str(self.root)}], False), ((1, "", "boom"), False),
+                                  ((0, "no json", ""), False), ([{"id": self.SESSION}], False), (full, False)):
+            self.sessions = sessions
+            with self.subTest(str(sessions)[:80]), self.assertRaises(BridgeError) as cm:
+                self._ask(conversation_id=self.SESSION)
+            self.assertNotIn("cmd", self.seen)
+            self.assertEqual(self.backend.session_missing(str(cm.exception)), missing)  # then a room begins a new one
+        with self.assertRaisesRegex(BridgeError, "must be ses_"):
+            self._ask(conversation_id=SESSION)
+
+    def test_programs_in_the_project_are_not_started(self) -> None:
+        for name in ("git.exe", "RG.cmd", "git.bat", "rg.com"):
+            planted = self.proj / name
+            planted.write_text("x", encoding="utf-8")
+            with self.subTest(name):
+                with mock.patch("parlens.opencode_backend.IS_WINDOWS", True):
+                    for mode in ("plan", "auto"):
+                        with self.assertRaisesRegex(BridgeError, re.escape(name)):
+                            self._ask(mode=mode, conversation_id=self.SESSION)
+                self.assertEqual(self.asked, [])  # not even to look for the conversation
+                with mock.patch("parlens.opencode_backend.IS_WINDOWS", False):
+                    self._ask()
+            self.asked.clear()
+            planted.unlink()
+        (self.proj / "git.py").write_text("x", encoding="utf-8")
+        with mock.patch("parlens.opencode_backend.IS_WINDOWS", True):
+            self._ask()
+
+    def test_the_whole_repository_must_be_allowed(self) -> None:
+        sub = self.proj / "sub"
+        sub.mkdir()
+        self._ask(folder=sub)
+        self.cfg.allowed_roots = [sub]
+        with mock.patch.object(self.cfg, "refresh_allowed_roots", return_value=[sub]):
+            for mode in ("plan", "accept-edits"):
+                with self.subTest(mode=mode), self.assertRaisesRegex(BridgeError, "repository"):
+                    self._ask(folder=sub, mode=mode)
+            self._ask(folder=sub, mode="auto")  # has no limits anyway
+
+    def test_the_projects_instructions(self) -> None:
+        self._ask()
+        self.assertNotIn("instructions", self._config())
+        (self.proj / "CLAUDE.md").write_text("c", encoding="utf-8")
+        self._ask()
+        self.assertEqual(self._config()["instructions"], [(self.proj / "CLAUDE.md").as_posix()])
+        (self.proj / "AGENTS.md").write_text("a", encoding="utf-8")
+        self._ask()
+        self.assertEqual(self._config()["instructions"], [(self.proj / "AGENTS.md").as_posix()])
+        (self.proj / "AGENTS.md").unlink()
+        secret = self.root / "secret.txt"
+        secret.write_text("s", encoding="utf-8")
+        try:
+            (self.proj / "AGENTS.md").symlink_to(secret)
+        except OSError:
+            self.skipTest("no symbolic links here")
+        self._ask()
+        self.assertNotIn("secret", json.dumps(self._config()))
+        self.assertNotIn("AGENTS.md", json.dumps(self._config()))
+
+    def test_it_never_runs_on_a_model_nobody_chose(self) -> None:
+        self.assertTrue(self.backend.ready())
+        self.cfg.opencode_model = ""
+        self.assertFalse(self.backend.ready())
+        with self.assertRaisesRegex(BridgeError, "opencode_model"):
+            self._ask()
+        self.assertEqual((self.seen, self.asked, self.events), ({}, [], []))
+        self._ask(model="ollama/qwen3:8b")
+        for bad in ("gpt-5", "a b/c", "--help/x", "a/b;c", "a/%PATH%", "/x", "x/", "a/" + "b" * 300):
+            with self.subTest(bad), self.assertRaisesRegex(BridgeError, "Invalid model name"):
+                self._ask(model=bad)
+        self.cfg.opencode_model = "not a model"
+        with self.assertRaisesRegex(BridgeError, "opencode_model"):
+            self._ask()
+
+    def test_the_answer(self) -> None:
+        read = ("read", "completed", {"path": "src/a.py"})
+        out = self._ask(opencode_events("Son cevap: ğüş", tools=[read, ("write", "error", {"path": "x"})]))
+        self.assertIn("response:\nSon cevap: ğüş", out)
+        self.assertNotIn("Looking.", out)
+        last = self.events[-1]
+        self.assertEqual((last["status"], last["steps"], last["tokens"], last["cache_tokens"]), ("SUCCESS", 2, 234, 150))
+        stream = self.backend.new_stream()
+        labels = [stream.feed(json.dumps(e)) for e in opencode_events(tools=[read])]
+        self.assertIn(("read: src/a.py", True), labels)
+        self.assertTrue(stream.ended)
+        for line in ("", "no json", "[]", "3", '{"type": "text"}', '{"type": "tool_use", "part": 3}', '{"type": "step_finish", "part": {"tokens": 1}}', '{"type": "error"}'):
+            self.backend.new_stream().feed(line)
+
+    def test_errors(self) -> None:
+        from parlens.backends import QuotaError
+
+        limit = {"type": "provider.free-limit", "message": "Free usage limit reached. Connect a provider.", "status": 429}
+        with self.assertRaisesRegex(QuotaError, "Free usage limit"):
+            self._ask(opencode_events(error=limit), rc=1)
+        with self.assertRaisesRegex(BridgeError, "opencode models"):
+            self._ask(opencode_events(error={"type": "provider.no-route", "message": "Model unavailable: a/b"}), rc=1)
+        with self.assertRaises(BridgeError):
+            self._ask([], rc=3)
+        late = {"type": "unknown", "message": "a helper failed"}
+        self.assertIn("a helper failed", self._ask(opencode_events("done", late_error=late), rc=1, mode="auto"))
+
+    def test_a_forbidden_tool_that_ran_is_said(self) -> None:
+        for mode, tool in (("plan", "write"), ("plan", "shell"), ("accept-edits", "shell"), ("accept-edits", "new_tool")):
+            with self.subTest(mode=mode, tool=tool):
+                with self.assertRaisesRegex(BridgeError, f"`{tool}`"):
+                    self._ask(opencode_events(tools=[(tool, "completed", {})]), mode=mode)
+                self._ask(opencode_events(tools=[(tool, "error", {})]), mode=mode)  # it was refused
+        self._ask(opencode_events(tools=[("write", "completed", {}), ("edit", "completed", {})]), mode="accept-edits")
+        self._ask(opencode_events(tools=[("shell", "completed", {})]), mode="auto")
+
+    def test_its_models(self) -> None:
+        text = "deepseek/deepseek-chat\nollama/qwen3:8b\n\nsome notice\nopenrouter/a/b\n"
+        with mock.patch.object(self.runner, "_exec_process", return_value=(0, text, "")) as run:
+            self.assertEqual(self.runner.list_cli_models("opencode"), ["deepseek/deepseek-chat", "ollama/qwen3:8b", "openrouter/a/b"])
+        self.assertIn("--standalone", run.call_args.args[0])
+
+    def test_not_asked_along_unless_a_model_is_set(self) -> None:
+        import asyncio
+
+        from mcp import Client
+
+        from parlens.server import create_server
+
+        self.cfg.viewer_enabled = False
+        with mock.patch("parlens.runner.discover_opencode_path", return_value=str(self.program)), \
+                mock.patch("parlens.runner.discover_claude_path", return_value="claude"), mock.patch("parlens.runner.discover_codex_path", return_value=None):
+            mcp, runner, *_ = create_server(self.cfg)
+        self.addCleanup(runner.cleanup_all)
+
+        async def ask(**args) -> list[str]:
+            with mock.patch.object(runner, "ask_sync", return_value="ok") as run:
+                async with Client(mcp) as client:
+                    await client.call_tool("ask_agents", {"prompt": "p", "folder": str(self.proj), **args})
+            return sorted(c.kwargs["agent"] for c in run.call_args_list)
+
+        self.assertEqual(asyncio.run(ask()), ["claude", "opencode"])
+        self.cfg.opencode_model = ""
+        self.assertEqual(asyncio.run(ask()), ["claude"])
+        self.assertEqual(asyncio.run(ask(agents=["claude", "opencode"])), ["claude", "opencode"])
+
+
 class TestChangedFiles(unittest.TestCase):
     """The list of files that changed while an agent worked."""
 
@@ -4980,7 +5272,8 @@ class TestConfigSafety(unittest.TestCase):
 
     def test_init_with_a_custom_path_tells_the_client_about_it(self) -> None:
         target = self.root / "mine.json"
-        rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj), "-o", str(target))
+        with mock.patch("parlens.cli.path_for_apps", return_value=None):  # it depends on what is installed here
+            rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj), "-o", str(target))
         self.assertEqual(rc, 0, out)
         snippet = json.loads(out[out.index("{\n"):out.rindex("}") + 1])
         self.assertEqual(snippet["mcpServers"]["parlens"]["env"], {"PARLENS_CONFIG": str(target)})
@@ -5402,7 +5695,7 @@ class TestViewerPage(unittest.TestCase):
     THEMES = ("plain", "soft", "chat")
 
     def test_text_is_readable_in_every_theme(self) -> None:
-        names = [f"name-{k}" for k in ("claude", "codex", "cursor", "antigravity", "other")]
+        names = [f"name-{k}" for k in ("claude", "codex", "opencode", "cursor", "antigravity", "other")]
         for theme in self.THEMES:
             c = self._colours(theme)
             pairs = [(text, back, 4.5) for back in ("bg", "main", "sidebar", "card", "popover", "muted-bg")
@@ -7790,7 +8083,7 @@ class TestRoomMembers(RoomSettingsCase):
         del self.runner.backends["claude"]
         self._room("agy", "claude")  # Claude can also answer through Claude Desktop
         installed = {a["id"]: a["installed"] for a in self.rm.settings.capabilities()["agents"]}
-        self.assertEqual(installed, {"agy": True, "claude": False, "codex": False})
+        self.assertEqual(installed, {"agy": True, "claude": False, "codex": False, "opencode": False})
 
     def test_an_agent_joins_later(self) -> None:
         started = self._starts()
