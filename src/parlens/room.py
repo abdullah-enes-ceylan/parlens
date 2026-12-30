@@ -271,6 +271,8 @@ class RoomManager:
         if model:
             self.settings.check_model(agent, model, ids)
         levels = ROOM_AGENTS[agent].backend.effort_levels
+        if effort and not levels:
+            raise BridgeError(f"{AGENT_NAMES[agent]} has no effort levels.", code="effort_invalid", effort=effort)
         if effort and effort not in levels:
             raise BridgeError(f"Invalid effort: {effort}. Allowed: {', '.join(levels)}", code="effort_invalid", effort=effort)
 

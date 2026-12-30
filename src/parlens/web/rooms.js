@@ -24,10 +24,11 @@ function optionTags(items, current) {
   ).join("");
 }
 
+// An agent's list of models can fail once; the server asks again after a while.
+const listMissing = (options) => Object.values(options || {}).some(o => o?.available && o.models && !o.models.length);
 async function loadRoomOptions(refresh = false) {
   if (state.roomOptionsLoading) return;
-  const codex = state.roomOptions?.codex;  // its list can fail once; the server asks again after a while
-  if (state.roomOptions && !refresh && !(codex?.available && !codex.models.length)) return;
+  if (state.roomOptions && !refresh && !listMissing(state.roomOptions)) return;
   state.roomOptionsLoading = true;
   roomSettingsSig = "";
   renderRoomSettings();
@@ -170,10 +171,11 @@ function renderRoomSettings() {
     const models = (o.models || []).map(m => ({ value: m, label: m }));
     // Claude always has a model here; another agent may run its own default one.
     if (id !== "claude") models.unshift({ value: "", label: t("roomModelDefault") });
+    const efforts = o.efforts || [];
     return {
       model: optionTags(models, cur.model || ""),
-      effort: optionTags((o.efforts || []).map(e => ({ value: e, label: e })), cur.effort || ""),
-      noModel: !o.available, noEffort: !o.available, noMode: !o.available,
+      effort: efforts.length || !o.available ? optionTags(efforts.map(e => ({ value: e, label: e })), cur.effort || "") : `<option>—</option>`,
+      noModel: !o.available, noEffort: !o.available || !efforts.length, noMode: !o.available,
     };
   };
   const members = roomMembers();

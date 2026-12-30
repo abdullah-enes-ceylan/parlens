@@ -598,7 +598,10 @@ class TestParlensIsKilled(unittest.TestCase):
     @staticmethod
     def _end(pid: int) -> None:
         if _alive(pid):
-            os.kill(pid, signal.SIGTERM)
+            try:
+                os.kill(pid, signal.SIGTERM)
+            except OSError:  # it has just ended by itself
+                return
             _wait_for(lambda: not _alive(pid))
 
     def _parlens(self, agent: str, then: str = "") -> subprocess.Popen:
@@ -4641,6 +4644,7 @@ class TestConfigAndValidation(unittest.TestCase):
     def test_is_quota_error(self) -> None:
         self.assertTrue(is_quota_error("HTTP 429 Too Many Requests"))
         self.assertTrue(is_quota_error("RESOURCE_EXHAUSTED"))
+        self.assertTrue(is_quota_error("Free usage limit reached. Connect a provider or subscribe to OpenCode Go to keep going, or switch models."))
         self.assertFalse(is_quota_error("SyntaxError: unexpected token"))
 
     def test_extract_local_urls(self) -> None:
@@ -7921,6 +7925,49 @@ class TestRoomMembers(RoomSettingsCase):
         self.assertEqual(post(path, {"agent": "agy", "member": False})[1]["members"], ["claude", "codex"])
         for bad in ({"agent": "gpt", "member": True}, {"agent": "agy"}, {"agent": "claude", "member": False}):
             self.assertEqual(post(path, bad)[0], 400, bad)
+
+    def test_an_agent_can_have_other_conversation_ids_and_no_effort_levels(self) -> None:
+        odd = {"session_re": re.compile(r"ses_\w+"), "session_form": "ses_...", "effort_levels": (), "can_look": lambda self: False}
+        with mock.patch.multiple(CodexBackend, **odd):
+            ask = lambda agent, session: self.runner.validate_request("hi", str(self.root), None, "plan", session, agent)
+            uuid_ = "1b23deb8-cf70-48fb-bf55-05698d5bdc8a"
+            self.assertEqual(ask("codex", "ses_d3bf17fc4ffeQVEk"), self.root)
+            self.assertEqual(ask("claude", uuid_), self.root)
+            for agent, session, form in (("codex", uuid_, "ses_..."), ("claude", "ses_d3bf17fc4ffeQVEk", "UUID"), ("agy", "ses_d3bf17fc4ffeQVEk", "UUID")):
+                with self.subTest(agent=agent), self.assertRaisesRegex(BridgeError, re.escape(f"Invalid conversation_id (must be {form})")):
+                    ask(agent, session)
+            self.assertEqual([self.runner.can_look(a) for a in ("claude", "codex")], [True, False])
+            self.assertIsNone(self.runner.normalize_effort(None, "codex"))
+            with self.assertRaisesRegex(BridgeError, "Codex has no effort levels"):
+                self.runner.normalize_effort("high", "codex")
+            rid = self._room("claude", "codex")
+            settings = self.rm.get_room(rid)["agents"]
+            self.assertEqual((settings["claude"]["effort"], settings["codex"]["effort"]), ("medium", None))
+            with self.assertRaisesRegex(BridgeError, "Codex has no effort levels") as cm:
+                self.rm.update_agent_settings(rid, "codex", effort="high")
+            self.assertEqual(cm.exception.code, "effort_invalid")
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_the_page_copes_with_an_agent_without_levels_or_models(self) -> None:
+        from parlens.web_page import HTML_PAGE
+
+        def part(start: str, end: str) -> str:
+            at = HTML_PAGE.index(start)
+            return HTML_PAGE[at:HTML_PAGE.index(end, at) + len(end)]
+
+        js = "\n".join([
+            "const t = (k) => k; const optionTags = (items) => items.map(i => i.value).join();",
+            "const opts = { codex: { available: true, models: ['m'], efforts: ['low'] }, odd: { available: true, models: ['m'], efforts: [] } };",
+            part("function shortConvId(", "\n}\n"), part("const otherSelects = ", "\n  };\n"), part("const listMissing = ", "\n"),
+            """const got = ["codex", "odd"].map(id => otherSelects(id, {})).map(s => [s.effort, s.noEffort, s.noModel]);
+            const lists = [opts, { ...opts, odd: { available: true, models: [] } }, { odd: { available: false, models: [] } }, null].map(listMissing);
+            const names = ["1b23deb8-cf70", "ses_d3bf17fc4ffeQVEkNs28jhEzgC", "turn:x"].map(shortConvId);
+            console.log(JSON.stringify([got, lists, names]));""",
+        ])
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        self.assertEqual(json.loads(out), [
+            [["low", False, False], ["<option>\u2014</option>", True, False]], [False, True, False, False], ["1b23", "EzgC", "newSession"],
+        ])
 
     def test_codex_can_go_back_to_its_default_model(self) -> None:
         rid = self._room("claude", "codex")

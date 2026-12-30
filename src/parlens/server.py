@@ -56,9 +56,9 @@ CONSULTS = _hints(reads=True, breaks=False, repeatable=False, online=True)
 WORKS = _hints(reads=False, breaks=True, repeatable=False, online=True)
 STOPS = _hints(reads=False, breaks=True, repeatable=True, online=False)
 
-# For an agy that doesn't get git from Parlens (see can_look in agy_backend.py). Sent out for the
-# history, it tried, was refused, and needed another turn to say so.
-AGY_NO_GIT = (
+# For an agent that can't use git (see Backend.can_look). Sent out for the history, agy tried,
+# was refused, and needed another turn to say so.
+NO_GIT = (
     "You cannot run commands, not even git: work from the files. If the answer needs the project's "
     "history or a diff you were not given, say so.\n\n"
 )
@@ -628,7 +628,7 @@ def create_server(
                 found = collect(cwd, what, max(0, min(MAX_REVIEW_BYTES, room)))
                 call.lead = found.lead()
                 return runner.ask_sync(
-                    prompt=_review_prompt(found, agent == "agy" and not runner.agy.can_look(), (focus or "").strip(), about), folder=str(cwd), model=model,
+                    prompt=_review_prompt(found, not runner.can_look(agent), (focus or "").strip(), about), folder=str(cwd), model=model,
                     mode="plan", timeout_s=timeout_s, caller_model=caller_model, tool_name="adversarial_review",
                     effort=effort, agent=agent, call=call, caller=caller,
                 )
@@ -637,13 +637,13 @@ def create_server(
             return await _in_thread(review, on_cancel=lambda: runner.cancel_call(call))
         if not (focus and focus.strip()):
             raise ToolError("Say what to review: `changes` for git changes (e.g. 'auto'), or `focus`.")
-        no_git = agent == "agy" and not await _in_thread(runner.agy.can_look)
+        no_git = not await _in_thread(runner.can_look, agent)
         target_block = f"Target / context:\n{target}\n\n" if target else ""
         prompt = (
             "Perform an adversarial, independent technical review (read-only). "
             "Prioritize real bugs, security risks, edge cases, race conditions, and architectural flaws. "
             "Group findings by severity (Critical / High / Medium / Low) with concrete fixes.\n\n"
-            f"{AGY_NO_GIT if no_git else ''}{target_block}Review focus:\n{focus}"
+            f"{NO_GIT if no_git else ''}{target_block}Review focus:\n{focus}"
         )
         return await _ask(
             ctx,
@@ -682,13 +682,13 @@ def create_server(
                 summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
             agent: Who does it: an installed agent (default: 'agy' when available, otherwise the first available).
         """
-        no_git = agent == "agy" and not await _in_thread(runner.agy.can_look)
+        no_git = not await _in_thread(runner.can_look, agent)
         prompt = (
             "Perform a thorough read-only search and investigation across this repository"
             f"{'' if no_git else ' (including git history/diff/blame if relevant)'}. "
             "Return a concise, evidence-backed summary with exact file paths and symbols"
             f"{'' if no_git else ', and commits'}.\n\n"
-            f"{AGY_NO_GIT if no_git else ''}Investigation query:\n{query}"
+            f"{NO_GIT if no_git else ''}Investigation query:\n{query}"
         )
         return await _ask(
             ctx,

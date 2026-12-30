@@ -149,7 +149,8 @@ function fmtConvDate(iso) {
 }
 
 function shortConvId(key) {
-  return (key.startsWith("turn:") || key.startsWith("seq:")) ? t("newSession") : key.slice(0, 4);
+  return (key.startsWith("turn:") || key.startsWith("seq:")) ? t("newSession")
+    : key.startsWith("ses_") ? key.slice(-4) : key.slice(0, 4);  // those begin with the time, so nearly the same
 }
 
 const TONES = 6;

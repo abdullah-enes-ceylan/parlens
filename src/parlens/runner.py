@@ -20,7 +20,6 @@ from .agents import AGENTS
 from .agy_backend import AgyBackend
 from .backends import (
     AGENT_NAMES,
-    CONVERSATION_RE,
     WRITE_MODES,
     AgentOutcome,
     AgentRequest,
@@ -453,8 +452,8 @@ class AgyRunner:
             raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}")
         if agent == "agy":
             self._check_project_programs(cwd)
+        backend = self.backends.get(agent, self.agy)
         if model is not None:
-            backend = self.backends.get(agent, self.agy)
             if not backend.model_re.fullmatch(model):
                 raise BridgeError(f"Invalid model name: {model!r}")
             if self.is_model_blocked(model):
@@ -462,8 +461,8 @@ class AgyRunner:
                     f"Model is blocked by bridge policy (quota protection): {model}. "
                     "Update blocked_model_patterns in config.json to allow it."
                 )
-        if conversation_id is not None and not CONVERSATION_RE.fullmatch(conversation_id):
-            raise BridgeError(f"Invalid conversation_id (must be UUID): {conversation_id!r}")
+        if conversation_id is not None and not backend.session_re.fullmatch(conversation_id):
+            raise BridgeError(f"Invalid conversation_id (must be {backend.session_form}): {conversation_id!r}")
         if agent not in self.backends:
             raise BridgeError(f"{name} CLI not found. Install it, or set {agent}_path in config.json, and restart Parlens.")
         if agent == "agy" and not self.agy_installed():
@@ -495,15 +494,18 @@ class AgyRunner:
 
     # --- Reasoning effort -----------------------------------------------------
 
+    def can_look(self, agent: str) -> bool:
+        """Whether a read-only run of this agent can use git."""
+        backend = self.backends.get(agent)
+        return backend is None or backend.can_look()
+
     def normalize_effort(self, effort: str | None, agent: str = "agy") -> str | None:
         """Validate an effort level; None = the agent's default. config.default_effort is agy's."""
         raw = (effort if effort is not None or agent != "agy" else self.config.default_effort) or ""
         level = raw.strip().lower()
         if not level:
             return None
-        levels = self.backends[agent].effort_levels
-        if level not in levels:
-            raise BridgeError(f"Invalid effort: {raw!r}. Allowed: {', '.join(levels)}")
+        self.backends[agent].check_effort(level)
         return level
 
     # --- Subprocess execution -----------------------------------------------

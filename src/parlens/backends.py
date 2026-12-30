@@ -34,7 +34,7 @@ def agent_name(event: dict[str, Any]) -> str:
 
 
 QUOTA_ERROR_RE = re.compile(
-    r"(quota|rate[\s_-]*limit|resource[\s_-]*exhausted|too many requests|\b429\b|capacity|overloaded)",
+    r"(quota|rate[\s_-]*limit|free usage limit|resource[\s_-]*exhausted|too many requests|\b429\b|capacity|overloaded)",
     re.I,
 )
 
@@ -163,7 +163,9 @@ class Backend:
     id: str
     cli: str  # the program's name in messages
     model_re = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-    effort_levels: tuple[str, ...] = ()
+    session_re = CONVERSATION_RE
+    session_form = "UUID"  # what its conversation ids look like, for messages
+    effort_levels: tuple[str, ...] = ()  # none: it can't be told how much to think
     timeout_grace_s = 0  # how much longer to wait than a CLI that has a time limit of its own
 
     @property
@@ -191,6 +193,16 @@ class Backend:
     def may_go_on(self, end: AgentOutcome, req: AgentRequest) -> bool:
         """Whether an agent that ended without a reply gets one more turn to write it."""
         return False
+
+    def can_look(self) -> bool:
+        """Whether a read-only run of it can use git: the history, a diff, a search."""
+        return True
+
+    def check_effort(self, level: str) -> None:
+        if not self.effort_levels:
+            raise BridgeError(f"{self.name} has no effort levels; leave `effort` out.")
+        if level not in self.effort_levels:
+            raise BridgeError(f"Invalid effort: {level!r}. Allowed: {', '.join(self.effort_levels)}")
 
     def models_command(self) -> list[str] | None:
         """What prints the models that the signed-in user can choose from, without using quota."""

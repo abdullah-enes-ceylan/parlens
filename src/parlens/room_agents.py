@@ -171,7 +171,7 @@ class RoomSettings:
         levels = ROOM_AGENTS[agent].backend.effort_levels
         return {
             "model": getattr(self.config, f"room_{agent}_model", None) or None,
-            "effort": effort if effort in levels else "medium",
+            "effort": effort if effort in levels else "medium" if "medium" in levels else None,
             "mode": self._default_mode(),
         }
 
