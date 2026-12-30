@@ -35,11 +35,11 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from .backends import BridgeError
 from .config import IS_WINDOWS, OPEN_VIEWER_TEXT, BridgeConfig, load_config, only_this_computer
 from .filelock import file_lock
 from .live import _read_with_retry, _replace_with_retry
 from .processes import NESTED_ENV
-from .runner import BridgeError
 
 log = logging.getLogger("parlens.service")
 

@@ -373,7 +373,7 @@ class TestProcesses(unittest.TestCase):
 
     @unittest.skipIf(sys.platform == "win32", "POSIX process groups")
     def test_children_are_stopped_even_if_their_parent_already_exited(self) -> None:
-        from parlens.runner import exec_stream
+        from parlens.proc_exec import exec_stream
 
         pid_file = self.root / "pid"
         child = "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); print('up', flush=True); time.sleep(60)"
@@ -382,7 +382,7 @@ class TestProcesses(unittest.TestCase):
             f"p = subprocess.Popen([sys.executable, '-c', {child!r}])\n"
             f"pathlib.Path({str(pid_file)!r}).write_text(str(p.pid))\n"
         )
-        with mock.patch("parlens.runner.KILL_GRACE_S", 0.5), self.assertRaises(WatchdogError):
+        with mock.patch("parlens.proc_exec.KILL_GRACE_S", 0.5), self.assertRaises(WatchdogError):
             exec_stream([sys.executable, "-c", code], self.root, label="agy", idle_s=2)
         self.assertTrue(self._wait_dead(pid_file), "the child kept running")
 
@@ -613,7 +613,7 @@ class TestParlensIsKilled(unittest.TestCase):
         )
         code = (
             f"import os, sys; sys.path.insert(0, {str(Path(parlens.__file__).parents[1])!r})\n"
-            "from parlens.runner import exec_stream\n"
+            "from parlens.proc_exec import exec_stream\n"
             f"exec_stream([sys.executable, {str(self.root / 'agent.py')!r}], {str(self.root)!r}, label='agy')\n{then}"
         )
         proc = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.DEVNULL, cwd=self.root)
@@ -4132,7 +4132,7 @@ class TestWatchdog(unittest.TestCase):
 
     @unittest.skipUnless(sys.platform == "win32", "Windows only")
     def test_an_agent_is_stopped_also_when_taskkill_fails(self) -> None:
-        from parlens import runner as r
+        from parlens import proc_exec as r
         from parlens.processes import start_tracked
 
         for error in (subprocess.TimeoutExpired("taskkill", 10), OSError("no taskkill")):
@@ -4146,17 +4146,17 @@ class TestWatchdog(unittest.TestCase):
                     self.assertIsNotNone(proc.poll())
 
     def test_an_answer_is_kept_if_the_agent_closes_its_output_but_does_not_end(self) -> None:
-        from parlens.runner import exec_stream
+        from parlens.proc_exec import exec_stream
 
         code = "import os, time; print('answer', flush=True); os.close(1); os.close(2); time.sleep(40)"
         python = getattr(sys, "_base_executable", None) or sys.executable  # a venv's own keeps the output open
         for answered in (True, False):
-            with self.subTest(answered=answered), mock.patch("parlens.runner.EXIT_GRACE_S", 0.5):
+            with self.subTest(answered=answered), mock.patch("parlens.proc_exec.EXIT_GRACE_S", 0.5):
                 rc, out, _ = exec_stream([python, "-c", code], self.root, label="agy", answered=lambda: answered)
                 self.assertEqual((rc == 0, out.strip()), (answered, "answer"))
 
     def test_shared_exec_stream_stdin_and_cancel(self) -> None:
-        from parlens.runner import exec_stream
+        from parlens.proc_exec import exec_stream
 
         code = "import sys; data = sys.stdin.read(); print('got', len(data))"
         rc, out, _ = exec_stream(self._py(code), self.root, label="claude", stdin_text="x" * 100_000, idle_s=30)
@@ -9092,6 +9092,13 @@ class TestService(unittest.TestCase):
         env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
         r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
         self.assertEqual((r.stdout.strip(), r.returncode), ("[]", 0), r.stderr)
+
+    def test_starting_programs_and_git_do_not_need_the_runner(self) -> None:
+        # agy starts a new `python -m parlens.agy_git` for every command it wants to run.
+        code = "import sys, parlens.proc_exec, parlens.terminal, parlens.agy_git, parlens.npm_tools; print('parlens.runner' in sys.modules)"
+        env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
+        r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
+        self.assertEqual((r.stdout.strip(), r.returncode), ("False", 0), r.stderr)
 
     def test_the_page_is_put_together_from_every_file_in_web(self) -> None:
         from parlens import web_page

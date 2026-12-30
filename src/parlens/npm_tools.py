@@ -13,9 +13,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .backends import BridgeError
 from .config import BridgeConfig, find_program
 from .live import tail_lines
-from .runner import BridgeError, kill_process_tree, popen_platform_kwargs
+from .proc_exec import kill_process_tree, popen_platform_kwargs
 
 log = logging.getLogger("parlens.npm")
 

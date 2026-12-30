@@ -273,7 +273,7 @@ def _offer_apps(config: Path) -> bool:
 def _own_command(*args: str) -> str:
     """How to run Parlens in this terminal. After `py -m pip install` on Windows the folder of the
     `parlens` command is often not on the PATH."""
-    from .runner import _console_python, terminal_line
+    from .terminal import _console_python, terminal_line
 
     return terminal_line([*(["parlens"] if shutil.which("parlens") else [_console_python(), "-m", "parlens"]), *args])
 

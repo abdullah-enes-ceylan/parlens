@@ -22,10 +22,11 @@ import threading
 from pathlib import Path
 
 from .backends import GIT_ANSWER as DONE
+from .backends import BridgeError
 from .changes import SKIPPED, _all_files
 from .diff import Git
 from .live import _replace_with_retry
-from .runner import BridgeError, _console_python
+from .terminal import _console_python
 
 MAX_OUTPUT = 60_000
 MAX_S = 20.0  # agy waits 30 s for a hook

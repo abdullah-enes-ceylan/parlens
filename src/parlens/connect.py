@@ -93,7 +93,7 @@ APPS = {app.id: app for app in (
 
 def new_entry(config: Path | None) -> dict[str, Any]:
     """How an app starts this Parlens. `config` is left out if Parlens finds it by itself."""
-    from .runner import _console_python
+    from .terminal import _console_python
 
     entry: dict[str, Any] = {"command": _console_python(), "args": ["-m", "parlens"]}
     if config and config.resolve() != (default_config_home() / "config.json").resolve():

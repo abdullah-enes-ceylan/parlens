@@ -17,8 +17,8 @@ import threading
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from .backends import BridgeError
 from .config import find_program
-from .runner import BridgeError
 
 MAX_S = 60.0  # for one git command
 MAX_COMMITS = 30
