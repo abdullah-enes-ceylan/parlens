@@ -132,6 +132,7 @@ class AgentRequest:
     # The project brings settings for Claude, and the user hasn't said that they trust it. They
     # can start programs (hooks) and allow commands.
     foreign_settings: bool = False
+    job: Any = None  # the runner's job, so that Stop also reaches what a backend runs before the agent
 
 
 @dataclass(frozen=True)

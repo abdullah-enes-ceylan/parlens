@@ -2,8 +2,12 @@
 
 OpenCode has no mode that only reads: its own plan agent may run any command. So Parlens brings
 agents of its own, one for each mode, whose rules OpenCode enforces. A setting that OpenCode
-doesn't know it leaves out without a word, and the agent may then do everything. So nothing starts
-before OpenCode itself has said that exactly these rules are in force.
+doesn't know it leaves out without a word, and the agent may then do everything. So nothing that
+has limits starts before OpenCode itself has said that exactly these rules are in force.
+
+How far its file tools reach is not only up to the rules: OpenCode lets them into the whole work tree
+that git names, and the .git/config of a stranger's project can name any folder. So where there
+are limits, OpenCode finds no git at all, and the folder is the limit.
 
 Seen with opencode 2.7.0 on Windows.
 """
@@ -20,7 +24,6 @@ from typing import TYPE_CHECKING, Any
 from .backends import AgentCommand, AgentOutcome, AgentRequest, Backend, BridgeError, _find_cli, truncate
 from .config import IS_WINDOWS
 from .processes import agent_env
-from .project_trust import REPOSITORY_SIGNS
 
 if TYPE_CHECKING:
     from .runner import AgyRunner
@@ -45,8 +48,14 @@ _READS = [
     _allow("read"), _deny("read", "*.env"), _deny("read", "*.env.*"), _allow("read", "*.env.example"),
     _allow("glob"), _allow("grep"),
 ]
-# A hook or a setting in .git starts programs. `~` is in the short names of Windows: GIT~1.
-_NOT_IN_GIT = [_deny("edit", p) for p in (".git", ".git/*", "*/.git", "*/.git/*", "*~?", "*~?/*")]
+# A hook or a setting in .git starts programs. The folder has more names than one: in capitals, which
+# macOS doesn't mind and OpenCode does; and on Windows GIT~1 and .git::$INDEX_ALLOCATION.
+_GIT = [f".{g}{i}{t}" for g in "gG" for i in "iI" for t in "tT"]
+_NOT_IN_GIT = [
+    _deny("edit", p) for p in (
+        *(p for git in _GIT for p in (git, f"{git}/*", f"*/{git}", f"*/{git}/*")), "*~?", "*~?/*", *(["??*:*"] if IS_WINDOWS else []),  # not the one in C:/
+    )
+]
 RULES: dict[str, list[Rule]] = {
     "plan": [*_READS, _deny("external_directory")],
     "accept-edits": [*_READS, _allow("edit"), *_NOT_IN_GIT, _deny("external_directory")],
@@ -90,11 +99,6 @@ def _in_force(rules: list[Rule], known: Any) -> bool:
     return bool(ends) and all(isinstance(r, dict) and r.get("effect") == "deny" for r in known[ends[-1]:])
 
 
-def _repository(folder: Path) -> Path:
-    """The root of the repository that `folder` is in, else the folder: so far OpenCode's file tools reach."""
-    return next((p for p in (folder, *folder.parents) if any((p / sign).exists() for sign in REPOSITORY_SIGNS)), folder)
-
-
 def _planted_programs(folder: Path) -> list[str]:
     """Files that OpenCode would start instead of git and ripgrep: on Windows it looks in the folder first."""
     if not IS_WINDOWS:
@@ -109,6 +113,8 @@ def _planted_programs(folder: Path) -> list[str]:
 
 def _instructions(folder: Path) -> list[str]:
     """The project's notes for agents. OpenCode leaves them out along with the project's settings."""
+    if re.search(r"[*?\[\]{}!]", folder.as_posix()):
+        return []  # OpenCode takes these signs for a pattern, or for something to fill in
     for name in ("AGENTS.md", "CLAUDE.md"):
         path = folder / name
         if path.is_symlink() or path.exists():
@@ -243,21 +249,19 @@ class OpenCodeBackend(Backend):
                 f"OpenCode was not started: it would run {', '.join(planted)} from {folder} instead of the real program. "
                 "Use another agent for this folder."
             )
-        root = _repository(folder)
-        if mode != "auto" and root != folder and not self.runner.folder_allowed(root):
-            raise BridgeError(
-                f"OpenCode was not started: it reaches the whole repository, {root}, and only {folder} is allowed. "
-                "Use another agent, or ask the user to allow the repository."
-            )
 
     # --- Starting it ----------------------------------------------------------------------
 
-    def _env(self, folder: Path | None = None) -> dict[str, str]:
+    def _env(self, folder: Path | None = None, *, git: bool = False) -> dict[str, str]:
         config: dict[str, Any] = {"agents": AGENTS, "snapshots": False}
         if folder is not None and (files := _instructions(folder)):
             config["instructions"] = files
+        env = agent_env()
+        if not git:
+            env.pop("GIT_WORK_TREE", None)
+            env["GIT_DIR"] = str(self.runner.config.log_dir.absolute() / "no-git-here")  # there is none
         return {
-            **agent_env(),
+            **env,
             "OPENCODE_CONFIG_CONTENT": json.dumps(config),
             # The project's settings could start programs and change the rules. (The first name wins if both are set.)
             "OPENCODE_CONFIG_PROJECT_DISABLE": "1", "OPENCODE_DISABLE_PROJECT_CONFIG": "1",
@@ -268,7 +272,7 @@ class OpenCodeBackend(Backend):
         folder = req.folder
         assert folder is not None
         if req.mode != "auto":
-            self.check_rules()
+            self.check_rules(req.job)
         # --standalone: else it leaves a server running that has other settings.
         cmd = [self.path, "run", "--standalone", "--format", "json", "--agent", f"parlens-{req.mode}"]
         model = req.model or self.default_model()
@@ -276,15 +280,15 @@ class OpenCodeBackend(Backend):
             raise BridgeError("No model is chosen for OpenCode.")
         cmd += ["--model", model]
         if req.session:
-            self._check_session(req.session, folder)
+            self._check_session(req.session, folder, req)
             cmd += ["--session", req.session]
         else:
             cmd += ["--title", "Parlens"]  # otherwise the model is asked a second time, for a title
-        return AgentCommand(cmd, req.prompt, self._env(folder))
+        return AgentCommand(cmd, req.prompt, self._env(folder, git=req.mode == "auto"))
 
-    def _ask(self, args: list[str], folder: Path) -> Any:
+    def _ask(self, args: list[str], folder: Path, job: Any = None, *, git: bool = False) -> Any:
         """What an OpenCode command that prints JSON says; BridgeError if it doesn't."""
-        rc, out, err = self.runner._exec_process([self.path, *args], folder, 30, env=self._env(), label=self.cli)
+        rc, out, err = self.runner._exec_process([self.path, *args], folder, 30, job=job, env=self._env(git=git), label=self.cli)
         try:
             if rc != 0:
                 raise ValueError(err.strip() or f"exit code {rc}")
@@ -292,7 +296,7 @@ class OpenCodeBackend(Backend):
         except ValueError as e:
             raise BridgeError(f"`opencode {' '.join(args[:2])}` failed: {truncate(str(e), 300)}") from None
 
-    def check_rules(self) -> None:
+    def check_rules(self, job: Any = None) -> None:
         """Refuse to go on unless OpenCode says that our agents have our rules."""
         try:
             stat = Path(self.path).stat()
@@ -303,7 +307,7 @@ class OpenCodeBackend(Backend):
             if self._checked == program:
                 return
             # In our own folder: here a project has no programs lying around.
-            said = self._ask(["debug", "agents", "--standalone"], self.runner.config.log_dir)
+            said = self._ask(["debug", "agents", "--standalone"], self.runner.config.log_dir, job)
             agents = {a.get("id"): a.get("permissions") for a in said if isinstance(a, dict)} if isinstance(said, list) else {}
             for mode in TOOLS:
                 if not _in_force(RULES[mode], agents.get(f"parlens-{mode}")):
@@ -313,20 +317,27 @@ class OpenCodeBackend(Backend):
                     )
             self._checked = program
 
-    def _check_session(self, session: str, folder: Path) -> None:
+    def _check_session(self, session: str, folder: Path, req: AgentRequest) -> None:
         """OpenCode would begin an empty conversation for an id it doesn't know, and go on with one
         from another folder over there; both without a word."""
-        known = self._ask(["session", "list", "--standalone", "--format", "json", "--max-count", str(SESSION_LIMIT)], folder)
-        if not isinstance(known, list):
-            raise BridgeError("`opencode session list` gave no list.")
-        found = next((s for s in known if isinstance(s, dict) and s.get("id") == session), None)
-        if found is None:
+        # With and without git a folder counts to another project, each with its own list.
+        for git in (req.mode == "auto", req.mode != "auto"):
+            known = self._ask(
+                ["session", "list", "--standalone", "--format", "json", "--max-count", str(SESSION_LIMIT)], folder, req.job, git=git
+            )
+            if not isinstance(known, list):
+                raise BridgeError("`opencode session list` gave no list.")
+            found = next((s for s in known if isinstance(s, dict) and s.get("id") == session), None)
+            if found is not None:
+                place = str(found.get("directory") or "")
+                if not place or os.path.normcase(Path(place).resolve()) != os.path.normcase(folder):
+                    raise BridgeError(
+                        f"This OpenCode conversation belongs to another folder: {place or 'unknown'}. Omit conversation_id here."
+                    )
+                return
             if len(known) >= SESSION_LIMIT:
                 raise BridgeError(f"OpenCode has too many conversations here to look for {session}.")
-            raise BridgeError(f"{_MISSING} {session} in this folder. Omit conversation_id to start a new one.")
-        place = str(found.get("directory") or "")
-        if not place or os.path.normcase(Path(place).resolve()) != os.path.normcase(folder):
-            raise BridgeError(f"This OpenCode conversation belongs to another folder: {place or 'unknown'}. Omit conversation_id here.")
+        raise BridgeError(f"{_MISSING} {session} in this folder. Omit conversation_id to start a new one.")
 
     # --- What came of it ------------------------------------------------------------------
 

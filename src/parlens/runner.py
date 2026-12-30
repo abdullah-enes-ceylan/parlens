@@ -783,6 +783,7 @@ class AgyRunner:
                         session=conversation_id, timeout_s=eff_timeout, raw_command=raw_command,
                         room=tool_name.startswith("room_"), folder=cwd,
                         foreign_settings=backend.id == "claude" and bool(unknown_claude_settings(cwd, self.config)),
+                        job=job,
                     ),
                     cwd=cwd,
                     turn_id=turn_id,
@@ -840,7 +841,10 @@ class AgyRunner:
         try:
             call = backend.command(req)
         except BridgeError as e:
-            _record("error", "ERROR", str(e))
+            stopped = job is not None and job.cancelled
+            _record("cancelled" if stopped else "error", "CANCELLED" if stopped else "ERROR", str(e))
+            if stopped:
+                e.reason = CANCELLED_TEXT
             raise
         log.info(
             "%s folder=%s mode=%s model=%s conv=%s timeout=%s watchdog=%ss",

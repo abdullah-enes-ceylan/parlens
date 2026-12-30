@@ -359,7 +359,7 @@ Tried on Windows with plain requests to read or write a file next to the folder.
 - If your own Antigravity settings allow reading everywhere (`read_file(*)`), that still applies.
 - If the folder itself is inside the system's temp folder, Antigravity can reach the rest of that temp folder too.
 - An older Antigravity without the `--settings` option is not limited; `agy update` helps.
-- OpenCode follows a link to another folder (a symbolic link, or a junction on Windows) that lies in the project: through it it can read outside, and with `accept-edits` also write there. In a folder that is part of a repository it reaches the whole repository, so Parlens starts it there only if you have allowed the repository.
+- OpenCode follows a link to another folder (a symbolic link, or a junction on Windows) that lies in the project: through it it can read outside, and with `accept-edits` also write there.
 
 So don't count on the list to keep files secret from an agent, and use `auto` only for tasks you would trust with your whole account.
 
@@ -476,7 +476,7 @@ Environment variable overrides are also supported:
 
 - **Choosing a model.** Parlens doesn't run OpenCode on a model that nobody chose. Choose one in the room's settings, name it in your request ("ask OpenCode with deepseek/deepseek-chat"), or set `opencode_model` in the config, e.g. `"opencode_model": "deepseek/deepseek-chat"`. Only with that setting does `ask_agents` ask OpenCode along with the others. Some models can be told how much to think, with an ending such as `#high`.
 - **Free models** have tight limits, and some providers learn from what they are sent. The room's settings and `parlens doctor` say so when the name of the model shows that it is free. Better don't use them for private code.
-- **Read-only** (`plan`) is enforced by OpenCode with rules that Parlens gives it: it can read and search files, but not change them, run commands, use the web, MCP tools or helpers of its own, nor open `.env` files (a search can still show a line of one that git doesn't ignore). It can't use git; for a review Parlens hands over the changes. With `accept-edits` it can also change files, but nothing in `.git`, and still runs no commands. `auto` has no limits.
+- **Read-only** (`plan`) is enforced by OpenCode with rules that Parlens gives it: it can read and search files, but not change them, run commands, use the web, MCP tools or helpers of its own, nor open `.env` files (a search can still show a line of one that git doesn't ignore). It can't use git, and is told that there is none, because a project's git settings could widen the folder it may read; for a review Parlens hands over the changes. With `accept-edits` it can also change files, but nothing in `.git`, and still runs no commands. `auto` has no limits.
 - **If OpenCode changes.** OpenCode leaves out settings it doesn't know without a word, and then these limits would be gone. So Parlens first asks each version of OpenCode which rules are in force, and doesn't start it if they aren't the right ones.
 - The project's `AGENTS.md` (or `CLAUDE.md`) is read. Your own OpenCode settings count too: your providers, and the plugins and MCP servers you have set up there start with it.
 

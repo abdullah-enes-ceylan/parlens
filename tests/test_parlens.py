@@ -3244,7 +3244,8 @@ class TestOpenCode(unittest.TestCase):
 
         def allowed(mode: str, action: str, resource: str = "x") -> bool:
             to_re = lambda p: "".join(".*" if c == "*" else "." if c == "?" else re.escape(c) for c in p)
-            last = [e for a, r, e in rules[mode] if re.fullmatch(to_re(a), action) and re.fullmatch(to_re(r), resource, re.I | re.S)][-1]
+            # OpenCode minds upper and lower case, except on Windows; the file system of macOS doesn't.
+            last = [e for a, r, e in rules[mode] if re.fullmatch(to_re(a), action) and re.fullmatch(to_re(r), resource, re.S)][-1]
             return last == "allow"
 
         self.assertEqual(rules["plan"][0], ("*", "*", "deny"))
@@ -3256,8 +3257,13 @@ class TestOpenCode(unittest.TestCase):
                 self.assertEqual(allowed(mode, "read", resource), ok, (mode, resource))
         self.assertFalse(allowed("plan", "edit", "a.py"))
         for resource, ok in (("a.py", True), (".gitignore", True), (".github/workflows/ci.yml", True), (".git/hooks/pre-commit", False),
-                             ("sub/.GIT/config", False), (".git", False), ("GIT~1/hooks/x", False), ("sub/GIT~1", False)):
+                             ("sub/.GIT/config", False), (".git", False), ("GIT~1/hooks/x", False), ("sub/GIT~1", False),
+                             (".Git/hooks/x", False), ("a/.giT", False), ("sub/legit/x", True), ("C:/p/a.py", True), ("/p/a.py", True),
+                             ("C:/p/.git/hooks/x", False), ("/p/.Git/config", False)):
             self.assertEqual(allowed("accept-edits", "edit", resource), ok, resource)
+        # Another name of the folder .git on Windows, where a file's own name can have no colon.
+        for place in ("", "sub/", "C:/p/"):
+            self.assertEqual(allowed("accept-edits", "edit", f"{place}.git::$INDEX_ALLOCATION/hooks/x"), sys.platform != "win32", place)
         self.assertTrue(allowed("auto", "shell"))
         self.assertFalse(allowed("auto", "question"))  # nobody could answer
 
@@ -3318,16 +3324,52 @@ class TestOpenCode(unittest.TestCase):
         with mock.patch("parlens.opencode_backend.IS_WINDOWS", True):
             self._ask()
 
-    def test_the_whole_repository_must_be_allowed(self) -> None:
+    def test_the_folder_is_the_limit_whatever_git_says(self) -> None:
+        # OpenCode lets its file tools into the whole work tree that git names, and a project's own
+        # .git/config can name any folder: core.worktree = the user's home.
         sub = self.proj / "sub"
         sub.mkdir()
-        self._ask(folder=sub)
         self.cfg.allowed_roots = [sub]
-        with mock.patch.object(self.cfg, "refresh_allowed_roots", return_value=[sub]):
+        with mock.patch.dict(os.environ, {"GIT_DIR": "x", "GIT_WORK_TREE": "/"}):
             for mode in ("plan", "accept-edits"):
-                with self.subTest(mode=mode), self.assertRaisesRegex(BridgeError, "repository"):
-                    self._ask(folder=sub, mode=mode)
-            self._ask(folder=sub, mode="auto")  # has no limits anyway
+                self._ask(folder=sub, mode=mode)
+                env = self.seen["kw"]["env"]
+                self.assertFalse(Path(env["GIT_DIR"]).exists())
+                self.assertTrue(Path(env["GIT_DIR"]).is_absolute())
+                self.assertNotIn("GIT_WORK_TREE", env)
+            self._ask(folder=sub, mode="auto")
+            self.assertEqual(self.seen["kw"]["env"]["GIT_DIR"], "x")  # there it may use git, and has no limits anyway
+
+    def test_a_conversation_is_found_in_whichever_mode_it_began(self) -> None:
+        # Without git OpenCode counts a folder to another project, with a list of its own.
+        for mode, began_with_git in (("plan", True), ("auto", False)):
+            def process(cmd, cwd, timeout_s, job=None, env=None, label="agy", *, wanted=began_with_git):
+                if cmd[1:3] != ["session", "list"]:
+                    return self._process(cmd, cwd, timeout_s, job, env, label)
+                return 0, json.dumps(self.sessions if ("GIT_DIR" not in env) == wanted else []), ""
+
+            with self.subTest(mode=mode), mock.patch.object(self.runner, "_exec_process", side_effect=process):
+                self._ask(mode=mode, conversation_id=self.SESSION)
+                self.assertIn("--session", self.seen["cmd"])
+
+    def test_stop_reaches_the_checks_before_it(self) -> None:
+        started, jobs = threading.Event(), []
+
+        def slow(cmd, cwd, timeout_s, job=None, env=None, label="agy"):
+            jobs.append(job)
+            started.set()
+            _wait_for(lambda: job.cancelled, 10)
+            raise BridgeError("Job was cancelled by user.")
+
+        with mock.patch.object(self.runner, "_exec_process", side_effect=slow), mock.patch("parlens.runner.exec_stream") as run:
+            job_id = self.runner.start_job("p", str(self.proj), agent="opencode")
+            self.assertTrue(started.wait(10))
+            self.runner.cancel_job(job_id)
+            with self.assertRaises(BridgeError) as cm:
+                self.runner.wait_job(job_id)
+        run.assert_not_called()
+        self.assertEqual((jobs[0].job_id, cm.exception.reason), (job_id, "status=CANCELLED: stopped by the user."))
+        self.assertEqual((self.events[-1]["event"], self.events[-1]["status"]), ("cancelled", "CANCELLED"))
 
     def test_the_projects_instructions(self) -> None:
         self._ask()
@@ -3338,6 +3380,11 @@ class TestOpenCode(unittest.TestCase):
         (self.proj / "AGENTS.md").write_text("a", encoding="utf-8")
         self._ask()
         self.assertEqual(self._config()["instructions"], [(self.proj / "AGENTS.md").as_posix()])
+        odd = self.proj / "a[bc]{d}"  # OpenCode takes such signs in a path for more than letters
+        odd.mkdir()
+        (odd / "AGENTS.md").write_text("a", encoding="utf-8")
+        self._ask(folder=odd)
+        self.assertNotIn("instructions", self._config())
         (self.proj / "AGENTS.md").unlink()
         secret = self.root / "secret.txt"
         secret.write_text("s", encoding="utf-8")
