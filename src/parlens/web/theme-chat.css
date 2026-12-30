@@ -50,7 +50,7 @@
   }
   [data-theme="chat"] .avatar .role-icon { width: 19px; height: 19px; }
   [data-theme="chat"] .avatar .role-icon.codex, [data-theme="chat"] .agent-bar .rs-mark .role-icon.codex { width: 28px; height: 28px; }  /* it has a wide margin of its own */
-  [data-theme="chat"] .avatar .role-icon.cursor { background: #142023; }
+  [data-theme="chat"] :is(.avatar, .agent-bar .rs-mark) :is(.role-icon.cursor, .role-icon.opencode) { background: #142023; }  /* on a white disc */
   [data-theme="chat"] .avatar .role-dot { background: #5a6b70; }
   [data-theme="chat"] .card.side-r { align-self: flex-end; margin-left: 0; margin-right: 44px; border-radius: 18px 5px 18px 18px; --surface: var(--mine); }
   [data-theme="chat"] .card.side-r > .avatar { left: auto; right: -44px; }

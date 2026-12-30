@@ -229,8 +229,9 @@ class OpenCodeBackend(Backend):
             model = self.default_model()
             if model is None:
                 raise BridgeError(
-                    "No model is chosen for OpenCode. Ask the user which one to use: `opencode models` in a terminal lists "
-                    "them. Then pass it as `model` (provider/model), or the user sets opencode_model in the Parlens config."
+                    "No model is chosen for OpenCode. In a room the user chooses one in OpenCode's settings there. For a call "
+                    "ask the user which one to use (`opencode models` in a terminal lists them) and pass it as `model` "
+                    "(provider/model), or the user sets opencode_model in the Parlens config."
                 )
             if not self.model_re.fullmatch(model) or self.runner.is_model_blocked(model):
                 raise BridgeError(f"opencode_model in the Parlens config can't be used: {model!r}. It has to be provider/model.")

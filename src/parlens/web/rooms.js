@@ -24,6 +24,33 @@ function optionTags(items, current) {
   ).join("");
 }
 
+// Free models have tight limits, and some learn from what they are sent. (Big Pickle doesn't say so in its name.)
+const FREE_MODEL_RE = /(?:^|[-_:/ ])free(?:$|[#:])|\/big-pickle\b/i;
+const MANY_MODELS = 15;  // from here on the list gets a search box
+
+// The <option>s for a list of model ids, grouped by provider where they name one ("provider/model").
+// `find`: only the ones with all these words. `none`: the label for no model, if that is possible.
+function modelTags(models, current, find = "", none = null) {
+  const words = find.toLowerCase().split(/\s+/).filter(Boolean);
+  const all = current && !models.includes(current) ? [current, ...models] : models;  // the current one always stays
+  const found = models.filter(m => words.every(w => m.toLowerCase().includes(w)));
+  const tag = (value, label) => `<option value="${escHtml(value)}"${value === current ? " selected" : ""}>${escHtml(label)}</option>`;
+  const groups = new Map();
+  for (const m of all) {
+    if (m !== current && !found.includes(m)) continue;
+    const at = m.indexOf("/");
+    const group = at > 0 ? m.slice(0, at) : "";
+    groups.set(group, (groups.get(group) || "") + tag(m, m.slice(at > 0 ? at + 1 : 0)));
+  }
+  return (none === null ? "" : tag("", none)) +
+    [...groups].map(([group, tags]) => group ? `<optgroup label="${escHtml(group)}">${tags}</optgroup>` : tags).join("") +
+    (words.length && !found.length ? `<option disabled>${escHtml(t("noMatches"))}</option>` : "");
+}
+// "gemini-4-neon" and "openrouter/qwen/qwen3" are too long for a line with the agent's name; the menu has them in full.
+function shortModel(model) {
+  return model.replace(/^[^/]+\//, "").replace(/^(gemini-(\d[\d.]*-)?|claude-)(?=[a-z])/, "");
+}
+
 // An agent's list of models can fail once; the server asks again after a while.
 const listMissing = (options) => Object.values(options || {}).some(o => o?.available && o.models && !o.models.length);
 async function loadRoomOptions(refresh = false) {
@@ -144,7 +171,7 @@ function renderRoomSettings() {
   const sig = JSON.stringify([state.lang, meta && meta.room_id, meta && meta.agents, roomMembers(), state.roomCaps.agents, !!opts, state.roomOptionsLoading, state.roomOpenAgent]);
   if (sig === roomSettingsSig) return;
   // Don't rebuild while the user has a menu open.
-  if (box.contains(document.activeElement) && document.activeElement.tagName === "SELECT") return;
+  if (box.contains(document.activeElement) && ["SELECT", "INPUT"].includes(document.activeElement.tagName)) return;
   roomSettingsSig = sig;
   if (!meta || !meta.agents) { box.hidden = true; box.innerHTML = ""; return; }
   box.hidden = false;
@@ -168,12 +195,11 @@ function renderRoomSettings() {
   };
   const otherSelects = (id, cur) => {
     const o = opts?.[id] || {};
-    const models = (o.models || []).map(m => ({ value: m, label: m }));
-    // Claude always has a model here; another agent may run its own default one.
-    if (id !== "claude") models.unshift({ value: "", label: t("roomModelDefault") });
+    // Claude always has a model here; another agent may run its own default one, or wait until one is chosen.
+    const none = id === "claude" || (o.needs_model && cur.model) ? null : t(o.needs_model ? "roomModelChoose" : "roomModelDefault");
     const efforts = o.efforts || [];
     return {
-      model: optionTags(models, cur.model || ""),
+      model: modelTags(o.models || [], cur.model || "", state.modelFind[id], none), many: (o.models || []).length > MANY_MODELS, none,
       effort: efforts.length || !o.available ? optionTags(efforts.map(e => ({ value: e, label: e })), cur.effort || "") : `<option>—</option>`,
       noModel: !o.available, noEffort: !o.available || !efforts.length, noMode: !o.available,
     };
@@ -183,10 +209,10 @@ function renderRoomSettings() {
   const rows = members.map(id => {
     const cur = meta.agents[id] || {};
     const open = state.roomOpenAgent === id;
-    const warning = agentWarning(id);
-    const model = (id === "agy" ? agyBase(cur.model) : cur.model) || t("roomModelDefault");
-    // "gemini-4-neon" and "claude-sonnet-5-6" are too long for a line with the name; the menu has them in full.
-    const now = [model.replace(/^(gemini-(\d[\d.]*-)?|claude-)(?=[a-z])/, ""), t("roomModeShort")[cur.mode] || cur.mode].filter(Boolean).join(state.theme === "plain" ? " · " : ", ");
+    const mustChoose = opts?.[id]?.needs_model && !cur.model;
+    const warning = agentWarning(id) || (mustChoose ? ta("roomNeedsModel", agentName(id)) : "");
+    const model = (id === "agy" ? agyBase(cur.model) : cur.model) || t(mustChoose ? "roomModelChoose" : "roomModelDefault");
+    const now = [shortModel(model), mustChoose ? "" : t("roomModeShort")[cur.mode] || cur.mode].filter(Boolean).join(state.theme === "plain" ? " · " : ", ");
     const head = `<button class="rs-btn" data-agent="${escHtml(id)}" data-id="open" aria-expanded="${open}" aria-label="${escHtml(`${agentName(id)}: ${now}`)}"${warning ? ` title="${escHtml(warning)}"` : ""}>` +
       `<span class="rs-mark">${agentMark(id)}</span><span class="rs-name">${escHtml(agentName(id))}</span><span class="rs-now">${warning ? '<span class="rs-warn">⚠ </span>' : ""}${escHtml(now)}</span></button>`;
     if (!open) return `<div class="rs-agent">${head}</div>`;
@@ -195,7 +221,10 @@ function renderRoomSettings() {
       const sel = id === "agy" ? agySelects(cur) : otherSelects(id, cur);
       const field = (name, items, off) => `<label class="field"><span class="note">${escHtml(names[name])}</span>` +
         `<select class="select" data-agent="${escHtml(id)}" data-field="${name}"${off ? " disabled" : ""}>${items}</select></label>`;
-      fields = field("model", sel.model, sel.noModel) + field("effort", sel.effort, sel.noEffort) + field("mode", optionTags(modeItems, cur.mode), sel.noMode) +
+      const find = sel.many ? `<input class="room-input" type="search" data-agent="${escHtml(id)}" data-field="find" autocomplete="off" spellcheck="false"` +
+        ` placeholder="${escHtml(t("roomModelFind"))}" aria-label="${escHtml(t("roomModelFind"))}" value="${escHtml(state.modelFind[id] || "")}">` : "";
+      const free = FREE_MODEL_RE.test(cur.model || "") ? `<span class="note warn">${escHtml(t("roomModelFree"))}</span>` : "";
+      fields = find + field("model", sel.model, sel.noModel) + free + field("effort", sel.effort, sel.noEffort) + field("mode", optionTags(modeItems, cur.mode), sel.noMode) +
         `<span class="note">${escHtml(sel.noModel && id === "claude" ? t("roomSettingsDesktop") : warning || t("roomSettingsHint"))}</span>`;
     }
     const leave = members.length > 2
@@ -208,6 +237,14 @@ function renderRoomSettings() {
 
   keepFocus(box, () => { box.innerHTML = rows.join(""); });
   box.querySelectorAll("select[data-agent]").forEach(sel => { sel.onchange = () => onRoomSettingChange(sel); });
+  box.querySelectorAll("input[data-field=find]").forEach(input => {
+    input.oninput = () => {  // only the menu below it changes: the box keeps the focus
+      const id = input.dataset.agent;
+      state.modelFind[id] = input.value;
+      const { model } = otherSelects(id, meta.agents[id] || {});
+      input.parentElement.querySelector("select[data-field=model]").innerHTML = model;
+    };
+  });
   box.querySelectorAll("button[data-id]").forEach(b => {
     b.onclick = () => b.dataset.id === "open" ? openAgent(state.roomOpenAgent === b.dataset.agent ? "" : b.dataset.agent)
       : changeRoomMember(b.dataset.agent, b.dataset.id === "join");

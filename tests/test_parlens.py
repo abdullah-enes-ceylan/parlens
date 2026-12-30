@@ -8251,6 +8251,7 @@ class TestRoomMembers(RoomSettingsCase):
         js = "\n".join([
             "const t = (k) => k; const optionTags = (items) => items.map(i => i.value).join();",
             "const opts = { codex: { available: true, models: ['m'], efforts: ['low'] }, odd: { available: true, models: ['m'], efforts: [] } };",
+            "const modelTags = (models) => models.join(); const MANY_MODELS = 15; const state = { modelFind: {} };",
             part("function shortConvId(", "\n}\n"), part("const otherSelects = ", "\n  };\n"), part("const listMissing = ", "\n"),
             """const got = ["codex", "odd"].map(id => otherSelects(id, {})).map(s => [s.effort, s.noEffort, s.noModel]);
             const lists = [opts, { ...opts, odd: { available: true, models: [] } }, { odd: { available: false, models: [] } }, null].map(listMissing);
@@ -8261,6 +8262,51 @@ class TestRoomMembers(RoomSettingsCase):
         self.assertEqual(json.loads(out), [
             [["low", False, False], ["<option>\u2014</option>", True, False]], [False, True, False, False], ["1b23", "EzgC", "newSession"],
         ])
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_a_long_list_of_models_is_grouped_and_searched(self) -> None:
+        from parlens.web_page import HTML_PAGE
+
+        def part(start: str, end: str) -> str:
+            at = HTML_PAGE.index(start)
+            return HTML_PAGE[at:HTML_PAGE.index(end, at) + len(end)]
+
+        js = "\n".join([
+            "const t = (k) => k;", part("function escHtml(", "\n}\n"), part("function modelTags(", "\n}\n"),
+            part("function shortModel(", "\n}\n"), part("const FREE_MODEL_RE", "\n"),
+            """const many = ["deepseek/deepseek-chat", "openrouter/qwen/qwen3:free", "deepseek/r<1>", "ollama/qwen3:8b"];
+            console.log(JSON.stringify([
+              modelTags(many, "ollama/qwen3:8b"), modelTags(many, "", "QWEN 3 open", "choose"), modelTags(many, "gone/x", "nothing"),
+              modelTags(["opus", "sonnet"], "sonnet"),
+              ["openrouter/qwen/qwen3:free", "claude-sonnet-5-6", "gemini-4-neon", "gpt-6-luna", "opus"].map(shortModel),
+              ["opencode/deepseek-v4.1-flash-free", "openrouter/a/b:free", "x/free", "a/b-free#high", "opencode/big-pickle", "a/freedom", "deepseek/deepseek-chat", "", null].map(m => FREE_MODEL_RE.test(m || "")),
+            ]));""",
+        ])
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        everything, found, nothing, plain, short, free = json.loads(out)
+        self.assertEqual(everything, (
+            '<optgroup label="deepseek"><option value="deepseek/deepseek-chat">deepseek-chat</option>'
+            '<option value="deepseek/r&lt;1&gt;">r&lt;1&gt;</option></optgroup>'
+            '<optgroup label="openrouter"><option value="openrouter/qwen/qwen3:free">qwen/qwen3:free</option></optgroup>'
+            '<optgroup label="ollama"><option value="ollama/qwen3:8b" selected>qwen3:8b</option></optgroup>'))
+        self.assertEqual(found, (
+            '<option value="" selected>choose</option>'
+            '<optgroup label="openrouter"><option value="openrouter/qwen/qwen3:free">qwen/qwen3:free</option></optgroup>'))
+        self.assertEqual(nothing, (  # the one in use stays, or the menu would show another
+            '<optgroup label="gone"><option value="gone/x" selected>x</option></optgroup><option disabled>noMatches</option>'))
+        self.assertEqual(plain, '<option value="opus">opus</option><option value="sonnet" selected>sonnet</option>')
+        self.assertEqual(short, ["qwen/qwen3:free", "sonnet-5-6", "neon", "gpt-6-luna", "opus"])
+        self.assertEqual(free, [True, True, True, True, True, False, False, False, False])
+
+    def test_the_page_knows_who_needs_a_model(self) -> None:
+        self.runner.backends["opencode"] = OpenCodeBackend("opencode", self.runner)
+        with mock.patch.object(self.runner, "list_cli_models", return_value=["a/b"]):
+            needs = lambda: {k: v.get("needs_model") for k, v in self.rm.settings.room_options().items() if k in ("codex", "opencode")}
+            self.assertEqual(needs(), {"codex": False, "opencode": True})
+            self.cfg.opencode_model = "a/b"
+            self.assertEqual(needs(), {"codex": False, "opencode": False})
+        rid = self._room("claude", "opencode")
+        self.assertEqual(self.rm.get_room(rid)["agents"]["opencode"], {"model": "a/b", "effort": None, "mode": "plan"})
 
     def test_codex_can_go_back_to_its_default_model(self) -> None:
         rid = self._room("claude", "codex")

@@ -47,6 +47,7 @@ const state = {
   quota: [],              // /api/quota: what is left, per agent
   roomOptions: null,      // /api/room-options
   roomOptionsLoading: false,
+  modelFind: {},          // agent -> what is typed above its list of models
   roomOpenAgent: "",      // whose settings are open
 };
 

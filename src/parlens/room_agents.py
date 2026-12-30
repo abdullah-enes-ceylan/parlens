@@ -217,6 +217,7 @@ class RoomSettings:
                     "available": self.can_run(a),
                     "models": self.runner.list_cli_models(a, refresh=refresh),
                     "efforts": list(info.backend.effort_levels),
+                    "needs_model": self.can_run(a) and not self.runner.backends[a].ready(),
                 }
                 for a, info in ROOM_AGENTS.items() if a not in ("agy", "claude")
             },

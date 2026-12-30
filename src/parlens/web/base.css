@@ -489,6 +489,7 @@
   .rs-warn { color: var(--warn-text); }
   .rs-panel { display: flex; flex-direction: column; gap: 10px; }
   .rs-panel .note { font-size: 13px; color: var(--muted); }
+  .rs-panel .note.warn { color: var(--warn-text); }
   .rs-end { display: flex; flex-wrap: wrap; gap: 6px; }
   .rs-join { display: flex; flex-wrap: wrap; gap: 6px; }
   .side-files ul { margin: 0; padding: 0; list-style: none; font-family: var(--font-mono); font-size: 12.5px; line-height: 1.9; word-break: break-all; color: var(--text-secondary); }
