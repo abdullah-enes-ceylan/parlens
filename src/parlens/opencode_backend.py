@@ -7,7 +7,8 @@ has limits starts before OpenCode itself has said that exactly these rules are i
 
 How far its file tools reach is not only up to the rules: OpenCode lets them into the whole work tree
 that git names, and the .git/config of a stranger's project can name any folder. So where there
-are limits, OpenCode finds no git at all, and the folder is the limit.
+are limits, OpenCode finds no git at all, and the folder is the limit. The history it reads through
+a tool of Parlens (opencode_git.py).
 
 Seen with opencode 2.7.0 on Windows.
 """
@@ -22,7 +23,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .backends import AgentCommand, AgentOutcome, AgentRequest, Backend, BridgeError, _find_cli, token_sum, truncate
-from .config import IS_WINDOWS
+from .config import IS_WINDOWS, find_program
+from .opencode_git import FOLDER_ENV, SERVER, TOOL_ID, server
 from .processes import agent_env
 
 if TYPE_CHECKING:
@@ -46,7 +48,7 @@ def _deny(action: str, resource: str = "*") -> Rule:
 _READS = [
     _deny("*"),
     _allow("read"), _deny("read", "*.env"), _deny("read", "*.env.*"), _allow("read", "*.env.example"),
-    _allow("glob"), _allow("grep"),
+    _allow("glob"), _allow("grep"), _allow(TOOL_ID),
 ]
 # A hook or a setting in .git starts programs. The folder has more names than one: in capitals, which
 # macOS doesn't mind and OpenCode does; and on Windows GIT~1 and .git::$INDEX_ALLOCATION.
@@ -62,7 +64,8 @@ RULES: dict[str, list[Rule]] = {
     "auto": [_allow("*"), _deny("question")],  # nobody could answer
 }
 # The tools that these rules let through, for a look at what really ran.
-TOOLS = {"plan": {"read", "glob", "grep"}, "accept-edits": {"read", "glob", "grep", "write", "edit", "patch"}}
+TOOLS = {"plan": {"read", "glob", "grep", TOOL_ID}}
+TOOLS["accept-edits"] = TOOLS["plan"] | {"write", "edit", "patch"}
 AGENTS = {
     f"parlens-{mode}": {"mode": "primary", "description": f"Parlens, {mode}", "permissions": rules}
     for mode, rules in RULES.items()
@@ -201,6 +204,8 @@ class OpenCodeStream:
 
 def _describe_tool(tool: str, given: Any) -> str:
     if isinstance(given, dict):
+        if tool == TOOL_ID and given.get("command"):
+            return truncate(" ".join(str(given["command"]).split()), 80)
         for key in ("path", "pattern", "command", "url", "query", "description"):
             if given.get(key):
                 return f"{tool}: {truncate(' '.join(str(given[key]).split()), 80)}"
@@ -230,7 +235,8 @@ class OpenCodeBackend(Backend):
         return bool(self.runner.config.opencode_model)
 
     def can_look(self) -> bool:
-        return False  # git needs commands, and some that look harmless write files (git diff > x)
+        """Its own commands are off, because some that look harmless write files (git diff > x)."""
+        return bool(find_program("git"))
 
     def check_run(self, folder: Path, mode: str, model: str | None) -> None:
         if model is None:
@@ -257,6 +263,9 @@ class OpenCodeBackend(Backend):
         if folder is not None and (files := _instructions(folder)):
             config["instructions"] = files
         env = agent_env()
+        if folder is not None and not git and self.can_look():
+            config["mcp"] = {"servers": {SERVER: server()}}
+            env[FOLDER_ENV] = str(folder)
         if not git:
             env.pop("GIT_WORK_TREE", None)
             env["GIT_DIR"] = str(self.runner.config.log_dir.absolute() / "no-git-here")  # there is none

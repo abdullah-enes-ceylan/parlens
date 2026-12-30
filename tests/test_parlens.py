@@ -2041,6 +2041,192 @@ class TestAgyGit(unittest.TestCase):
         self.assertEqual(stream.last_error, "permission check failed")
 
 
+@unittest.skipUnless(shutil.which("git"), "needs git")
+class TestOpenCodeGit(unittest.TestCase):
+    """OpenCode with limits may run no command. A small MCP server of Parlens reads git for it (opencode_git.py)."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.top = Path(tmp.name).resolve()
+        self.repo = self.top / "p r\u00f6j"
+        self.repo.mkdir()
+        patcher = mock.patch.dict(os.environ, {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _git(self, *args: str) -> str:
+        return subprocess.run(
+            ["git", "-c", "user.name=Ay\u015fe", "-c", "user.email=t@t", "-c", "commit.gpgsign=false", *args],
+            cwd=self.repo, check=True, capture_output=True, text=True, encoding="utf-8",
+        ).stdout.strip()
+
+    def _write(self, name: str, text: str) -> None:
+        (self.repo / name).parent.mkdir(parents=True, exist_ok=True)
+        (self.repo / name).write_bytes(text.encode("utf-8"))
+
+    def _repo(self) -> None:
+        self._git("init", "-q", "-b", "main")
+        for name in (".env", "app/prod.env", "app/.env.local", "app/.ENV"):
+            self._write(name, "KEY=hunter2 one\n")
+        self._write("a.py", "def pay(x):\n    return x  # hunter2-free\n")
+        self._write("app/b.py", "b = 1\n")
+        self._git("add", "-A", "-f")
+        self._git("commit", "-qm", "Start")
+        for name in (".env", "app/prod.env", "app/.env.local", "app/.ENV"):
+            self._write(name, "KEY=hunter2 two\n")
+        self._write("a.py", "def pay(x):\n    return round(x, 2)\n")
+        self._git("commit", "-qam", "Round to cents")
+
+    def _talk(self, *messages: object, folder: Path | None = None) -> list[dict]:
+        from parlens.opencode_git import FOLDER_ENV, server
+
+        lines = b"".join((m if isinstance(m, bytes) else json.dumps(m).encode("utf-8")) + b"\n" for m in messages)
+        env = {**os.environ, "PYTHONPATH": str(_SRC), "GIT_DIR": str(self.top / "no-git-here"), FOLDER_ENV: str(folder or self.repo)}
+        done = subprocess.run(server()["command"], cwd=self.top, input=lines, capture_output=True, env=env, timeout=60)
+        self.assertEqual((done.returncode, done.stderr), (0, b""))
+        return [json.loads(line) for line in done.stdout.splitlines()]
+
+    def _run(self, *commands: object, folder: Path | None = None) -> list[tuple[bool, str]]:
+        calls = [{"jsonrpc": "2.0", "id": i, "method": "tools/call", "params": {"name": "git", "arguments": {"command": c}}} for i, c in enumerate(commands)]
+        got = self._talk(*calls, folder=folder)
+        self.assertEqual([g["id"] for g in got], list(range(len(commands))))
+        return [(g["result"]["isError"], g["result"]["content"][0]["text"]) for g in got]
+
+    def test_the_conversation(self) -> None:
+        self._repo()
+        hello = {"jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}}}
+        got = self._talk(
+            {"jsonrpc": "2.0", "id": "probe", "method": "server/discover", "params": {}}, hello,
+            {"jsonrpc": "2.0", "method": "notifications/initialized"}, b"{ broken", b"[]", b"7", b"",
+            {"jsonrpc": "2.0", "id": 1, "method": "tools/list"}, {"jsonrpc": "2.0", "id": 2, "method": "ping"},
+            {"jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": {"name": "other", "arguments": {}}},
+            {"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": None},
+            {"jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": {"name": "git", "arguments": {"command": "git log -1 --format=%an"}}},
+        )
+        by = {g["id"]: g for g in got}
+        self.assertEqual(list(by), ["probe", 0, 1, 2, 3, 4, 5])
+        self.assertEqual(by["probe"]["error"]["code"], -32601)  # then OpenCode begins the usual way
+        self.assertEqual(by[0]["result"]["protocolVersion"], "2025-11-25")
+        (tool,) = by[1]["result"]["tools"]
+        self.assertEqual((tool["name"], tool["inputSchema"]["required"]), ("git", ["command"]))
+        self.assertIn("git blame", tool["description"])
+        self.assertEqual(by[2]["result"], {})
+        self.assertIn("error", by[3])
+        self.assertIn("error", by[4])
+        self.assertEqual(by[5]["result"]["content"][0]["text"], "Ay\u015fe")
+
+    def test_what_it_reads(self) -> None:
+        self._repo()
+        commands = {
+            "git log --oneline": "Round to cents", "git log -p a.py": "round(x, 2)", "git log -p -- a.py": "round(x, 2)",
+            "git log --follow -p a.py": "round(x, 2)", "git log -L :pay:a.py": "round(x, 2)", "git show": "round(x, 2)",
+            "git show HEAD~1:a.py": "return x", "git show --stat HEAD": "a.py", "git diff HEAD~1": "round(x, 2)",
+            "git diff HEAD~1..HEAD -- a.py": "round(x, 2)", "git blame a.py": "Ay\u015fe", "git grep -n round": "a.py:2:",
+            "git grep pay HEAD~1 -- '*.py'": "HEAD~1:a.py", "git ls-files": "app/b.py", "git status --short": "(no output)", "git branch": "main",
+        }
+        for command, (error, text) in zip(commands, self._run(*commands), strict=True):
+            with self.subTest(command):
+                self.assertFalse(error, text)
+                self.assertIn(commands[command], text)
+                self.assertNotIn("denied", text)
+
+    def test_what_it_refuses(self) -> None:
+        self._repo()
+        (self.top / "outside.txt").write_text("hunter2\n", encoding="utf-8")
+        commands = (
+            "git push", "git commit -m x", "git diff > x.txt", "git log --output=x.txt", "git -c core.pager=x log", "git branch new",
+            "git log; echo x", "echo x", "git show HEAD:../outside.txt", "git diff --no-index a.py ../outside.txt", "", None, 7, ["git", "log"],
+        )
+        before = sorted(p.name for p in self.repo.iterdir())
+        for command, (error, text) in zip(commands, self._run(*commands), strict=True):
+            with self.subTest(command):
+                self.assertTrue(error, text)
+                self.assertNotIn("hunter2", text)
+        self.assertEqual(sorted(p.name for p in self.repo.iterdir()), before)
+        self.assertEqual(self._git("branch", "--format=%(refname:short)"), "main")
+
+    def test_env_files_stay_closed(self) -> None:
+        """OpenCode's own tools may not open them either."""
+        self._repo()
+        blobs = [self._git("rev-parse", f"HEAD{t}:.env") for t in ("", "~1")]
+        self._write(".env", "KEY=hunter2 three\n")
+        commands = (
+            "git show", "git show HEAD", "git log -p", "git log -p --all", "git log -p -- .", "git log -p app", "git diff", "git diff HEAD~1", "git diff HEAD~1 HEAD -- .",
+            "git grep KEY", "git grep KEY HEAD", "git grep KEY -- .", "git grep --untracked KEY", "git grep KEY HEAD:", "git grep KEY HEAD:app",
+            "git show HEAD:.env", "git show HEAD:./.env", "git show HEAD:app/prod.env", "git show HEAD:app/.ENV", "git show :.env", "git show :0:.env",
+            "git blame .env", "git blame app/.env.local", "git log -L1,1:.env", "git log -L 1,1:app/prod.env", "git log -p -- '.en?'", "git log -p '.en?'",
+            "git log -p --follow .env", "git log -p --follow -- .", "git log -p --follow app", "git log -p --follow '*'", "git log -p --follow -- ':(glob)**'",
+            "git diff HEAD:.env HEAD:a.py", "git diff HEAD~1:.env..HEAD:.env", "git show HEAD -- .env", "git diff -- ':(icase).ENV'",
+            f"git show {blobs[0]}", f"git show {blobs[0][:12]}", f"git show {blobs[0]}^{{blob}}", f"git diff {blobs[0]} {blobs[1]}",
+            f"git diff {blobs[0]}..{blobs[1]}", f"git grep KEY {blobs[0]}", "git log -p -S hunter2", "git log -p -m --cc",
+        )
+        for command, (_, text) in zip(commands, self._run(*commands), strict=True):
+            with self.subTest(command):
+                self.assertNotRegex(text, r"hunter2 (one|two|three)")
+        for command, (_, text) in zip(("git log -p", "git grep hunter2"), self._run("git log -p", "git grep hunter2 HEAD~1"), strict=True):
+            self.assertIn("hunter2-free", text, command)  # the others are still there
+
+    def test_a_file_that_was_an_env_file_before(self) -> None:
+        self._git("init", "-q")
+        self._write(".env", "KEY=hunter2\nMODE=a\nHOST=b\nPORT=c\n")
+        self._write("calm.py", "one\ntwo\nthree\n")
+        self._git("add", "-Af")
+        self._git("commit", "-qm", "Start")
+        self._git("mv", ".env", "settings.txt")
+        self._git("mv", "calm.py", "quiet.py")
+        self._write("settings.txt", "KEY=\nMODE=a\nHOST=b\nPORT=c\n")
+        self._git("add", "-A")
+        self._git("commit", "-qm", "Move")
+        commands = (
+            "git log --follow -p settings.txt", "git log --follow -p -- settings.txt", "git log --follow -p --graph settings.txt",
+            "git log --follow --color-words settings.txt", "git log --follow --word-diff=color settings.txt", "git log --follow -p --reverse settings.txt",
+            "git log -L1,4:settings.txt", "git log --graph -L 1,4:settings.txt", "git log -L1,4:settings.txt --color-words", "git log -p settings.txt", "git show",
+        )
+        for command, (_, text) in zip(commands, self._run(*commands), strict=True):
+            with self.subTest(command):
+                self.assertNotIn("hunter2", text)
+        for error, text in self._run("git log --follow -p quiet.py", "git log -L1,3:quiet.py"):
+            self.assertFalse(error, text)
+            self.assertIn("Start", text)
+
+    def test_too_many_names_at_once(self) -> None:
+        self._repo()
+        started = time.monotonic()
+        ((error, text),) = self._run("git show " + "HEAD " * 3000)
+        self.assertTrue(error)
+        self.assertIn("at once", text)
+        self.assertLess(time.monotonic() - started, 10)
+
+    def test_env_files_without_a_repository_and_in_a_part_of_one(self) -> None:
+        for name in (".env", "app/prod.env", "a.py"):
+            self._write(name, f"KEY=hunter2 {name}\n")
+        ((error, text),) = self._run("git grep hunter2")
+        self.assertFalse(error, text)
+        self.assertIn("a.py:KEY", text)
+        self.assertNotIn(".env", text)
+        self._git("init", "-q")
+        self._write("app/c.py", "hunter2 in c\n")
+        self._git("add", "-A", "-f")
+        self._git("commit", "-qm", "x")
+        for command, (error, text) in zip(("p", "g"), self._run("git log -p", "git grep hunter2", folder=self.repo / "app"), strict=True):
+            self.assertFalse(error, text)
+            self.assertIn("hunter2 in c", text, command)
+            self.assertNotIn("KEY", text)
+
+    def test_a_strangers_settings_start_nothing(self) -> None:
+        self._repo()
+        mark = self.top / "mark"
+        program = f'"{Path(sys.executable).as_posix()}" -c "open(r\'{mark.as_posix()}\',\'w\')"'
+        for name in ("core.fsmonitor", "diff.external", "diff.x.textconv", "filter.x.clean", "gpg.program", "core.pager"):
+            self._git("config", name, program)
+        self._git("config", "log.showSignature", "true")
+        self._write(".gitattributes", "* diff=x filter=x\n")
+        self._write("a.py", "changed\n")
+        self._run("git status", "git diff", "git log -p", "git show HEAD", "git blame a.py", "git grep x")
+        self.assertFalse(mark.exists())
+
+
 class TestDefaultAgent(unittest.TestCase):
     """analyze_files, adversarial_review and deep_search fall back to the first available agent when agy is absent."""
 
@@ -3817,6 +4003,30 @@ class TestOpenCode(unittest.TestCase):
 
     def _config(self) -> dict:
         return json.loads(self.seen["kw"]["env"]["OPENCODE_CONFIG_CONTENT"])
+
+    def test_git_comes_from_parlens(self) -> None:
+        from parlens.opencode_backend import OpenCodeStream
+        from parlens.opencode_git import FOLDER_ENV, TOOL_ID
+
+        for mode, there in (("plan", True), ("accept-edits", True), ("auto", False)):  # in auto it runs git itself
+            with self.subTest(mode):
+                self._ask(mode=mode)
+                servers = self._config().get("mcp", {}).get("servers", {})
+                self.assertEqual(list(servers), ["parlens-git"] if there else [])
+                self.assertEqual(self.seen["kw"]["env"].get(FOLDER_ENV), str(self.proj) if there else None)
+                if there:
+                    self.assertIs(servers["parlens-git"]["codemode"], False)  # else it could hide behind another tool
+                    self.assertNotIn(str(self.proj), json.dumps(servers))  # OpenCode fills in {file:...} there
+                    self.assertIn({"action": TOOL_ID, "resource": "*", "effect": "allow"}, self._config()["agents"][f"parlens-{mode}"]["permissions"])
+        self.assertTrue(self.runner.can_look("opencode"))
+        events = opencode_events()
+        events.insert(1, {"type": "tool_use", "sessionID": self.SESSION, "part": {"tool": TOOL_ID, "state": {"status": "completed", "input": {"command": "git log -5"}}}})
+        self.assertIn("<<< OpenCode response:\nok", self._ask(events))  # it is one of the tools that may run
+        self.assertEqual(OpenCodeStream().feed(json.dumps(events[1])), ("git log -5", True))
+        with mock.patch("parlens.opencode_backend.find_program", return_value=None):
+            self.assertFalse(self.runner.can_look("opencode"))
+            self._ask()
+            self.assertNotIn("mcp", self._config())
 
     def test_the_log_folder_may_be_gone(self) -> None:
         folders = []
