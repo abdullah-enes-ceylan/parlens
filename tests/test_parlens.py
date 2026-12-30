@@ -16,6 +16,7 @@ import sys
 import tempfile
 import threading
 import time
+import types
 import unittest
 import urllib.error
 import urllib.parse
@@ -293,6 +294,16 @@ def _listing(*versions: str, **changes: dict) -> dict:
     ]}
 
 
+@contextlib.contextmanager
+def _only_in(name: str, **changes):
+    """Changes functions of a standard module for one of our modules only, e.g. `parlens.updates.time`. mock.patch would
+    change them for every thread, also for what other tests have left running. Gives back the (only) change."""
+    owner, _, module = name.rpartition(".")
+    stand_in = types.SimpleNamespace(**{**vars(sys.modules[module]), **changes})
+    with mock.patch.object(sys.modules[owner], module, stand_in):
+        yield next(iter(changes.values()))
+
+
 class TestUpdates(unittest.TestCase):
     """Parlens says when a newer version is out, and installs it only when the user asks."""
 
@@ -480,7 +491,7 @@ class TestUpdates(unittest.TestCase):
         with mock.patch("parlens.updates.load_config", return_value=BridgeConfig(log_dir=self.logs)), mock.patch("parlens.updates.__version__", have), \
              mock.patch("parlens.updates.ask_pypi", side_effect=listed if isinstance(listed, Exception) else None, return_value=None if isinstance(listed, Exception) else _listing(*listed)), \
              mock.patch("parlens.updates.installation", side_effect=lambda v: updates.Installation(["py", "-m", "pip", v], "parlens update")), \
-             mock.patch("parlens.updates.subprocess.run", side_effect=run), mock.patch("parlens.updates.commands_state", return_value="none"), \
+             _only_in("parlens.updates.subprocess", run=run), mock.patch("parlens.updates.commands_state", return_value="none"), \
              mock.patch("parlens.service.ServiceClient.health", return_value=health), contextlib.redirect_stdout(out):
             code = cli.main(["update", *args])
         return code, out.getvalue(), started
@@ -524,7 +535,7 @@ class TestUpdates(unittest.TestCase):
     def test_the_page_starts_an_update_in_a_process_of_its_own(self) -> None:
         board = self._ready()
         self.assertEqual((board.snapshot()["can"], board.snapshot()["run"]), (True, None))
-        with mock.patch("parlens.updates.subprocess.Popen") as popen, mock.patch.dict(os.environ, {"PARLENS_NESTED": "1"}):
+        with _only_in("parlens.updates.subprocess", Popen=mock.Mock()) as popen, mock.patch.dict(os.environ, {"PARLENS_NESTED": "1"}):
             board.start(self.root / "config.json")
             with self.assertRaises(BridgeError) as cm:  # a second click
                 board.start(None)
@@ -535,21 +546,21 @@ class TestUpdates(unittest.TestCase):
         self.assertNotIn("PARLENS_NESTED", kw["env"])
         self.assertTrue(kw.get("start_new_session") or kw.get("creationflags"))  # it outlives the service, which it restarts
         self.assertEqual(self._board().snapshot()["run"]["state"], "working")  # the restarted service knows it too
-        with mock.patch("parlens.updates.time.time", return_value=time.time() + 7200):
+        with _only_in("parlens.updates.time", time=lambda later=time.time() + 7200: later):
             self.assertIsNone(self._board().snapshot()["run"])  # that one died without a word
 
     def test_the_page_can_not_start_every_update(self) -> None:
         for how, code in (({"run": None}, "update_other"), ({"own": True}, "update_none")):
-            with self.subTest(code=code), mock.patch("parlens.updates.subprocess.Popen") as popen, self.assertRaises(BridgeError) as cm:
+            with self.subTest(code=code), _only_in("parlens.updates.subprocess", Popen=mock.Mock()) as popen, self.assertRaises(BridgeError) as cm:
                 self._ready(**how).start(None)
             self.assertEqual((cm.exception.code, popen.call_count), (code, 0))
         board = self._ready()
         LiveBoard(self.logs / "live").publish("9-abc", [{"turn_id": "t", "agent": "claude"}], [])
-        with mock.patch("parlens.updates.subprocess.Popen") as popen, self.assertRaises(BridgeError) as cm:
+        with _only_in("parlens.updates.subprocess", Popen=mock.Mock()) as popen, self.assertRaises(BridgeError) as cm:
             board.start(None)
         self.assertEqual((cm.exception.code, popen.call_count), ("update_busy", 0))
         LiveBoard(self.logs / "live").withdraw("9-abc")
-        with mock.patch("parlens.updates.subprocess.Popen", side_effect=OSError("no memory")), self.assertRaises(BridgeError):
+        with _only_in("parlens.updates.subprocess", Popen=mock.Mock(side_effect=OSError("no memory"))), self.assertRaises(BridgeError):
             board.start(None)
         self.assertEqual(board.snapshot()["run"]["state"], "failed")
 
@@ -603,7 +614,7 @@ class TestUpdates(unittest.TestCase):
                 board.publish("9-abc", [{"turn_id": "t"}], [])
             return real(this, *a)
 
-        with mock.patch.object(LiveBoard, "snapshots", late), mock.patch("parlens.updates.time.sleep", side_effect=asleep):
+        with mock.patch.object(LiveBoard, "snapshots", late), _only_in("parlens.updates.time", sleep=asleep):
             code, _, started = self._update()
         self.assertEqual((code, steps, started[-1][-1]), (0, ["before", "wait"], "restart"))
 
