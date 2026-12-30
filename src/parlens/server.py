@@ -23,6 +23,7 @@ from mcp_types import ToolAnnotations
 from pydantic import BaseModel, Field
 
 from . import __version__
+from .agents import AGENTS
 from .backends import AGENT_NAMES
 from .caller import UNKNOWN_NAME, caller_from_context
 from .chat_store import ViewerStore
@@ -54,7 +55,7 @@ CONSULTS = _hints(reads=True, breaks=False, repeatable=False, online=True)
 WORKS = _hints(reads=False, breaks=True, repeatable=False, online=True)
 STOPS = _hints(reads=False, breaks=True, repeatable=True, online=False)
 
-# For an agy that doesn't get git from Parlens (see agy_can_look in runner.py). Sent out for the
+# For an agy that doesn't get git from Parlens (see can_look in agy_backend.py). Sent out for the
 # history, it tried, was refused, and needed another turn to say so.
 AGY_NO_GIT = (
     "You cannot run commands, not even git: work from the files. If the answer needs the project's "
@@ -469,7 +470,7 @@ def create_server(
 
         def _others(ctx: Context | None) -> list[str]:
             kind = (caller_from_context(ctx) or {}).get("kind")
-            return [a for a in runner.available_agents() if a != ("agy" if kind == "antigravity" else kind)]
+            return [a for a in runner.available_agents() if AGENTS[a].sender != kind]
 
         ask_agents.__annotations__["agents"] = Annotated[list[Literal[tuple(agents)]], Field(min_length=1)] | None
         _tool("Ask several agents", CONSULTS)(ask_agents)
@@ -508,7 +509,7 @@ def create_server(
     @_agy_tool("List Antigravity models", LOOKS_ONLINE)
     def agy_models(refresh: bool = False) -> str:
         """List available Antigravity models (cached; pass refresh=True to re-query)."""
-        return _wrap(runner.list_models, refresh=refresh)
+        return _wrap(runner.agy.list_models, refresh=refresh)
 
     @_agy_tool("Compact an Antigravity conversation", WORKS)
     async def agy_compact(
@@ -626,7 +627,7 @@ def create_server(
                 found = collect(cwd, what, max(0, min(MAX_REVIEW_BYTES, room)))
                 call.lead = found.lead()
                 return runner.ask_sync(
-                    prompt=_review_prompt(found, agent == "agy" and not runner.agy_can_look(), (focus or "").strip(), about), folder=str(cwd), model=model,
+                    prompt=_review_prompt(found, agent == "agy" and not runner.agy.can_look(), (focus or "").strip(), about), folder=str(cwd), model=model,
                     mode="plan", timeout_s=timeout_s, caller_model=caller_model, tool_name="adversarial_review",
                     effort=effort, agent=agent, call=call, caller=caller,
                 )
@@ -635,7 +636,7 @@ def create_server(
             return await _in_thread(review, on_cancel=lambda: runner.cancel_call(call))
         if not (focus and focus.strip()):
             raise ToolError("Say what to review: `changes` for git changes (e.g. 'auto'), or `focus`.")
-        no_git = agent == "agy" and not await _in_thread(runner.agy_can_look)
+        no_git = agent == "agy" and not await _in_thread(runner.agy.can_look)
         target_block = f"Target / context:\n{target}\n\n" if target else ""
         prompt = (
             "Perform an adversarial, independent technical review (read-only). "
@@ -680,7 +681,7 @@ def create_server(
                 summaries, high/xhigh for deep reviews and design work. Omit to use the model's default.
             agent: Who does it: an installed agent (default: 'agy' when available, otherwise the first available).
         """
-        no_git = agent == "agy" and not await _in_thread(runner.agy_can_look)
+        no_git = agent == "agy" and not await _in_thread(runner.agy.can_look)
         prompt = (
             "Perform a thorough read-only search and investigation across this repository"
             f"{'' if no_git else ' (including git history/diff/blame if relevant)'}. "

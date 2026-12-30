@@ -15,13 +15,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from .agents import AGENTS
 from .config import IS_WINDOWS, configured_program, find_program
 from .processes import agent_env
 from .quota import parse_claude
 
 # Agent id -> the name people see. Logged events carry the id as `agent`; older ones have none
 # and are all agy's.
-AGENT_NAMES = {"agy": "Antigravity", "claude": "Claude", "codex": "Codex"}
+AGENT_NAMES = {a.id: a.name for a in AGENTS.values()}
 # Modes that let an agent change files or run commands.
 WRITE_MODES = ("accept-edits", "auto")
 
@@ -106,6 +107,11 @@ def no_reply_text(info: dict[str, Any]) -> str:
     return " ".join(parts)
 
 
+CONVERSATION_RE = re.compile(
+    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
+)
+
+
 def is_quota_error(text: str) -> bool:
     return bool(QUOTA_ERROR_RE.search(text or ""))
 
@@ -185,6 +191,14 @@ class Backend:
     def may_go_on(self, end: AgentOutcome, req: AgentRequest) -> bool:
         """Whether an agent that ended without a reply gets one more turn to write it."""
         return False
+
+    def models_command(self) -> list[str] | None:
+        """What prints the models that the signed-in user can choose from, without using quota."""
+        return None
+
+    def parse_models(self, out: str) -> list[str]:
+        """The model ids in that output, best first; any error means that it said nothing useful."""
+        raise NotImplementedError
 
 
 # --- agy ---------------------------------------------------------------------------------
@@ -792,6 +806,14 @@ class CodexBackend(Backend):
 
     def session_missing(self, error: str) -> bool:
         return "no rollout found" in (error or "").lower()
+
+    def models_command(self) -> list[str]:
+        return [self.path, "debug", "models"]  # a debugging command: it may change any time
+
+    def parse_models(self, out: str) -> list[str]:
+        listed = [m for m in json.loads(out)["models"] if m.get("visibility") == "list"]
+        listed.sort(key=lambda m: m.get("priority") or 0)
+        return [str(m["slug"]) for m in listed]
 
     def hint(self, stderr: str) -> str:
         text = (stderr or "").lower()

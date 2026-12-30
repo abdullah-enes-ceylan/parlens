@@ -15,11 +15,12 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from .agents import AGENTS
 from .live import _replace_with_retry
 
 log = logging.getLogger("parlens.config")
 
-KNOWN_AGENTS = ("agy", "claude", "codex")
+KNOWN_AGENTS = tuple(AGENTS)
 
 IS_WINDOWS = sys.platform == "win32"
 

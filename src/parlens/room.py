@@ -15,31 +15,23 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterable
 
+from .agents import AGENTS
+from .agy_backend import EFFORT_LEVELS, EFFORT_SUFFIX_RE
 from .backends import (
     AGENT_NAMES,
-    CLAUDE_EFFORT_LEVELS,
     WRITE_MODES,
     AgentOutcome,
     Backend,
-    ClaudeBackend,
-    CodexBackend,
+    BridgeError,
     NoReplyError,
     no_reply_text,
+    truncate,
 )
 from .caller import UNKNOWN_NAME, describe_client
 from .changes import changes_text
 from .config import BridgeConfig
 from .live import _ends_with_newline, _read_with_retry, _replace_with_retry
-from .runner import (
-    ALLOWED_MODES,
-    CANCELLED_TEXT,
-    EFFORT_LEVELS,
-    EFFORT_SUFFIX_RE,
-    AgyBackend,
-    AgyRunner,
-    BridgeError,
-    truncate,
-)
+from .runner import ALLOWED_MODES, BACKENDS, CANCELLED_TEXT, AgyRunner
 
 log = logging.getLogger("parlens.room")
 
@@ -71,19 +63,9 @@ class RoomAgent:
     session_fields: tuple[str, str]  # where a room keeps its conversation and the last message it read
 
 
-# Every agent a room can have, in the order in which they are listed and take turns. This is the
-# only place in this file to add one to.
+# Every agent a room can have, in the order in which they are listed and take turns.
 ROOM_AGENTS: dict[str, RoomAgent] = {
-    "agy": RoomAgent(
-        AgyBackend, "antigravity", _mention_re("agy|antigravity|gemini"),
-        ("agy_conversation_id", "agy_last_seq"),
-    ),
-    "claude": RoomAgent(
-        ClaudeBackend, "claude", _mention_re("claude"), ("claude_session_id", "claude_last_seq"),
-    ),
-    "codex": RoomAgent(
-        CodexBackend, "codex", _mention_re("codex"), ("codex_session_id", "codex_last_seq"),
-    ),
+    a.id: RoomAgent(BACKENDS[a.id], a.sender, _mention_re("|".join(a.mentions)), a.session_fields) for a in AGENTS.values()
 }
 DEFAULT_MEMBERS = ("agy", "claude")  # also of rooms from before they had a list of members
 MODE_ORDER = ("plan", "accept-edits", "auto")
@@ -383,7 +365,7 @@ class RoomManager:
     def agy_model_families(self, refresh: bool = False) -> list[dict[str, Any]]:
         """`agy models` grouped into families: gemini-helium-{low,medium,...} -> one entry."""
         families: dict[str, dict[str, Any]] = {}
-        for e in self.runner.list_model_entries(refresh=refresh):
+        for e in self.runner.agy.list_model_entries(refresh=refresh):
             m = EFFORT_SUFFIX_RE.match(e["id"])
             base = m["base"] if m else e["id"]
             label = re.sub(r"\s*\([^)]*\)\s*$", "", e["label"]) if m else e["label"]
@@ -484,12 +466,15 @@ class RoomManager:
             "claude": {
                 "available": self._can_run("claude"),
                 "models": list(getattr(self.config, "room_claude_models", []) or []),
-                "efforts": list(CLAUDE_EFFORT_LEVELS),
+                "efforts": list(ROOM_AGENTS["claude"].backend.effort_levels),
             },
-            "codex": {
-                "available": self._can_run("codex"),
-                "models": self.runner.list_codex_models(refresh=refresh),
-                "efforts": list(CodexBackend.effort_levels),
+            **{
+                a: {
+                    "available": self._can_run(a),
+                    "models": self.runner.list_cli_models(a, refresh=refresh),
+                    "efforts": list(info.backend.effort_levels),
+                }
+                for a, info in ROOM_AGENTS.items() if a not in ("agy", "claude")
             },
         }
 
@@ -529,7 +514,7 @@ class RoomManager:
 
         model = model.strip() if isinstance(model, str) else None
         effort = (effort.strip().lower() or None) if isinstance(effort, str) else None
-        ids = self.runner._available_model_ids() if agent == "agy" and (model or effort) else None
+        ids = self.runner.agy.model_ids() if agent == "agy" and (model or effort) else None
         if model:
             self._check_model(agent, model, ids)
         levels = ROOM_AGENTS[agent].backend.effort_levels
@@ -607,7 +592,7 @@ class RoomManager:
         if mode is not None and mode not in ALLOWED_MODES:
             raise BridgeError(f"Invalid mode: {mode}. Allowed: {sorted(ALLOWED_MODES)}", code="mode_invalid", mode=mode)
         if agy_model:
-            self._check_model("agy", agy_model, self.runner._available_model_ids())
+            self._check_model("agy", agy_model, self.runner.agy.model_ids())
         if claude_model:
             self._check_model("claude", claude_model, None)
         note = None

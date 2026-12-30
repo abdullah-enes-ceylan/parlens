@@ -1,14 +1,12 @@
-"""Cross-platform Antigravity CLI (agy) runner with async jobs, cancellation, and quota-aware fallback."""
+"""Calls the agents: who may run where, what is happening now, the answers and the jobs."""
 
 from __future__ import annotations
 
 import json
 import logging
 import math
-import os
 import re
 import subprocess
-import tempfile
 import threading
 import time
 import uuid
@@ -18,15 +16,14 @@ from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any, Callable
 
-from .agy_git import gate
+from .agents import AGENTS
+from .agy_backend import AgyBackend
 from .backends import (
-    GIT_ANSWER,
     AGENT_NAMES,
+    CONVERSATION_RE,
     WRITE_MODES,
-    AgentCommand,
     AgentOutcome,
     AgentRequest,
-    AgyStream,
     Backend,
     BridgeError,
     ClaudeBackend,
@@ -38,11 +35,10 @@ from .backends import (
     discover_claude_path,
     discover_codex_path,
     is_quota_error,
-    no_reply_text,
     truncate,
 )
 from .changes import Snapshot, changes_since, changes_text, snapshot
-from .config import IS_WINDOWS, BridgeConfig, env, find_program
+from .config import BridgeConfig, env
 from .filelock import file_lock
 from .live import HEARTBEAT_S, LiveBoard
 from .permissions import FolderPermissions
@@ -55,17 +51,9 @@ from .terminal import allow_command
 log = logging.getLogger("parlens.runner")
 
 ALLOWED_MODES = {"plan", "accept-edits", "auto"}
-MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-CONVERSATION_RE = re.compile(
-    r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$"
-)
 MAX_RESULT_WAIT_S = 45
 CANCELLED_TEXT = "status=CANCELLED: stopped by the user."
 
-# agy reasoning effort levels (`agy --effort`). Many agy model ids already end in a level
-# (gemini-4-carbon-high, claude-opus-5-5-low), so effort is applied by swapping that suffix.
-EFFORT_LEVELS = ("none", "low", "medium", "high", "xhigh", "max")
-EFFORT_SUFFIX_RE = re.compile(r"^(?P<base>.+)-(?P<level>none|low|medium|high|xhigh|max)$")
 # agy cuts a message at 200,000 bytes, its own plan-mode text (~12 KB) included, and drops the
 # end without an error. That is usually where the request is, so longer prompts are refused.
 MAX_PROMPT_BYTES = 180_000
@@ -90,50 +78,10 @@ def go_on_prompt(mode: str) -> str:
     )
 
 
-_DENIED_RE = re.compile(r"denied permission|permission check failed", re.I)
-_DENIED_COMMAND_RE = re.compile(r"denied permission to run command:\s*(.+?)\s*(?:\n\s*Do not attempt|\Z)", re.I | re.S)
-# `--mode plan` only tells the model to plan first, and agy drops it when it continues a
-# conversation. These rules are enforced by agy itself and win over the user's own allow rules,
-# with which a shell command or an MCP tool wrote files in plan mode. Being told of the rule,
-# agy also goes on without the command instead of ending its turn there.
-PLAN_MODE_DENY = ("write_file(*)", "command(*)", "mcp(*)")
-# How long to wait before asking Codex for its models again after it gave none.
-CODEX_MODELS_RETRY_S = 60.0
+# How long to wait before asking an agent for its models again after it gave none.
+MODELS_RETRY_S = 60.0
 # A finished job's result can be fetched for this long, counted from its end.
 JOB_RETENTION_S = 3600
-
-
-def temp_folders() -> list[Path]:
-    """The system's temp folders, which agy counts as part of every workspace."""
-    names = [tempfile.gettempdir(), *(os.environ.get(name) for name in ("TMPDIR", "TEMP", "TMP"))]
-    if not IS_WINDOWS:
-        names.append("/tmp")
-    found: list[Path] = []
-    for name in filter(None, names):
-        try:
-            path = Path(name).resolve()
-        except (OSError, RuntimeError):
-            continue
-        if path not in found:
-            found.append(path)
-    return found
-
-
-def agy_settings(mode: str, folder: Path | None) -> dict[str, Any]:
-    """Settings for one run of agy; they win over the user's own.
-
-    Except in `auto`, which may do what the user may do, agy is kept to its folder: files
-    elsewhere need a permission that nobody can give in print mode. The temp folders need a rule
-    of their own. A deny rule can have no exceptions, so there is none for a temp folder that
-    contains the folder or lies in it.
-    """
-    if mode == "auto":
-        return {}
-    deny = list(PLAN_MODE_DENY) if mode == "plan" else []
-    for temp in temp_folders() if folder is not None else ():
-        if not (folder.is_relative_to(temp) or temp.is_relative_to(folder)):
-            deny += [f"read_file({temp.as_posix()})", f"write_file({temp.as_posix()})"]
-    return {"allowNonWorkspaceAccess": False, **({"permissions": {"deny": deny}} if deny else {})}
 
 
 @dataclass
@@ -157,6 +105,9 @@ class JobRecord:
     end: AgentOutcome | None = None  # how its turn ended, once it is done
     lead: str = ""  # goes before the answer
 
+
+# Agent id -> how it is run. (The order is that of AGENTS.)
+BACKENDS: dict[str, type[Backend]] = {b.id: b for b in (AgyBackend, ClaudeBackend, CodexBackend)}
 
 EventCallback = Callable[[dict[str, Any]], None]
 
@@ -187,123 +138,6 @@ def _add(a: int | None, b: int | None) -> int | None:
     return b if a is None else a if b is None else a + b
 
 
-# agy's message, on stderr and (JSON-escaped) in its result: conversation "<id>" not found
-_AGY_CONVERSATION_MISSING_RE = re.compile(r'\bconversation\s+(?:\\?"[^"\n]{1,80}\\?"\s+)?not found', re.I)
-
-
-def agy_conversation_missing(error_text: str) -> bool:
-    """agy could not find the conversation to resume: `conversation "<id>" not found`."""
-    return bool(_AGY_CONVERSATION_MISSING_RE.search(error_text or ""))
-
-
-class AgyBackend(Backend):
-    """agy. Its checks and helpers are methods of the runner, which also uses them elsewhere."""
-
-    id = "agy"
-    cli = "agy"
-    model_re = MODEL_RE
-    effort_levels = EFFORT_LEVELS
-    timeout_grace_s = 30
-
-    def __init__(self, runner: AgyRunner) -> None:
-        self.runner = runner
-
-    def command(self, req: AgentRequest) -> AgentCommand:
-        path = self.runner.config.agy_path
-        assert path is not None
-        cmd = [
-            path,
-            # With a mode agy puts a command of its own in front of the message, and one like
-            # /compact is then only text for the model.
-            *([] if req.raw_command else ["--mode", req.mode]),
-            "--print-timeout",
-            f"{req.timeout_s}s",  # 0s = no limit (agy waits until the turn completes)
-            "--output-format",
-            "stream-json",  # one JSON event per line: life signals for the watchdog
-        ]
-        if req.model:
-            cmd += ["--model", req.model]
-        if req.effort:
-            cmd += ["--effort", req.effort]
-        if req.session:
-            cmd += ["--conversation", req.session]
-        sent = req.prompt if req.raw_command else self.runner._literal_prompt(req.prompt)
-        if self.runner._agy_is_current():
-            if settings := agy_settings(req.mode, req.folder):
-                cmd += ["--settings", json.dumps(settings)]
-            if req.mode == "plan" and req.folder and not req.raw_command and self.runner.agy_can_look():
-                cmd += ["--add-dir", str(gate(self.runner.config.log_dir, req.folder))]
-            # Through stdin: a command line is limited to ~32K characters on Windows and
-            # visible to every user in the process list on Linux and macOS.
-            return AgentCommand(cmd, sent, agent_env())
-        if req.mode == "plan" and req.session and not req.raw_command:
-            raise BridgeError(
-                "This version of agy can edit files when it continues a conversation, even in plan mode. "
-                "Update it with `agy update`, or start a new conversation."
-            )
-        return AgentCommand([*cmd, "--print", sent], None, agent_env())
-
-    def new_stream(self) -> AgyStream:
-        return AgyStream()
-
-    def outcome(self, stream: AgyStream, returncode: int, stdout: str, req: AgentRequest) -> AgentOutcome | None:
-        if returncode != 0:
-            return None
-        data = stream.result
-        if data is None:
-            try:  # plain `--output-format json` output (also used by test doubles)
-                legacy = json.loads(stdout)
-                data = legacy if isinstance(legacy, dict) else None
-            except ValueError:
-                data = None
-        if data is None:
-            return None
-        status = str(data.get("status") or "UNKNOWN")
-        conv = data.get("conversation_id")
-        response = str(data.get("response") or "").strip()
-        stream.result = data
-        no_reply = None
-        if not response:
-            # agy ended its turn without writing a reply, typically because a step failed (e.g. a
-            # shell command was refused in plan mode). The stream often only says that it failed.
-            reason = self.runner._transcript_last_error(conv or req.session) or stream.last_error or ""
-            if status == "SUCCESS" and not req.raw_command:
-                command = _DENIED_COMMAND_RE.search(reason)
-                no_reply = {
-                    "agent": self.id,
-                    "mode": req.mode,
-                    "denied": bool(_DENIED_RE.search(reason)),
-                    "command": truncate(" ".join(command.group(1).split()), 300) if command else None,
-                    "detail": truncate(reason, 600) or None,
-                }
-                response = no_reply_text(no_reply)
-            elif status == "SUCCESS" and "checkpoint" in stream.step_types:  # /compact has nothing to say
-                response = "The conversation is compacted: later turns read a summary instead of its whole history."
-            else:
-                response = "[bridge] agy ended its turn without a reply." + (
-                    f" Last step error: {truncate(reason, 600)}" if reason else ""
-                )
-        note = ""
-        if req.raw_command and req.prompt == "/compact" and status == "SUCCESS" and "checkpoint" not in stream.step_types:
-            note = "Warning: agy did not report a context checkpoint; the conversation may not be compacted."
-        return AgentOutcome(
-            status=status, text=response, session=conv, tokens=stream.tokens("total_tokens"),
-            cache_tokens=stream.tokens("cache_read_tokens"), error=str(data.get("error") or ""), note=note,
-            no_reply=no_reply,
-        )
-
-    def session_missing(self, error: str) -> bool:
-        return agy_conversation_missing(error)
-
-    def may_go_on(self, end: AgentOutcome, req: AgentRequest) -> bool:
-        """Whether to give agy another turn after it ended without a reply (see GO_ON_PROMPT)."""
-        return bool(
-            end.no_reply and end.no_reply["denied"] and end.session
-            # An older agy can write files when it continues a conversation in plan mode.
-            and (req.mode != "plan" or self.runner._agy_is_current())
-        )
-
-
 class AgyRunner:
     """Runs agents safely, with validation, job tracking, cancellation and (for agy) model fallback."""
 
@@ -312,15 +146,9 @@ class AgyRunner:
         self._on_event = on_event
         self._blocked_patterns = config.compiled_blocked_patterns()
         self._executor = ThreadPoolExecutor(max_workers=max_jobs, thread_name_prefix="agy-job")
-        self._codex_models: list[str] | None = None
-        self._codex_models_at = 0.0
+        self._cli_models: dict[str, tuple[list[str], float]] = {}  # agent -> its models, and when it was asked
         self._jobs: dict[str, JobRecord] = {}
         self._jobs_lock = threading.Lock()
-        self._cooldowns: dict[str, float] = {}
-        self._cooldowns_lock = threading.Lock()
-        self._models_cache: tuple[float, str] | None = None
-        self._models_cache_ttl_s = 300.0
-        self._agy_help: str | None = None  # `agy --help`, read once
         self._usage_job: JobRecord | None = None  # a running `agy usage`
         self.agy = AgyBackend(self)
         self.backends: dict[str, Backend] = {"agy": self.agy}
@@ -346,8 +174,6 @@ class AgyRunner:
         # and a second agent changing the same files. (Rooms have their own rules for turns.)
         self.is_mcp_server = False
         self._ancestors: list[int] | None = None
-        # Where agy keeps per-conversation transcripts (used to explain an empty reply).
-        self.agy_brain_dir = Path.home() / ".gemini" / "antigravity-cli" / "brain"
         self._publisher: threading.Thread | None = None
         self._publisher_stop = threading.Event()
 
@@ -680,70 +506,6 @@ class AgyRunner:
             raise BridgeError(f"Invalid effort: {raw!r}. Allowed: {', '.join(levels)}")
         return level
 
-    def _available_model_ids(self) -> set[str] | None:
-        try:
-            text = self.list_models()
-        except BridgeError:
-            return None
-        ids = {line.split("\t", 1)[0].strip() for line in text.splitlines() if "\t" in line}
-        return ids or None
-
-    def _apply_effort(
-        self, model: str | None, effort: str | None, strict: bool
-    ) -> tuple[str | None, str | None]:
-        """Return (model id to run, value for --effort or None).
-
-        - no effort requested: unchanged
-        - no model (agy default): pass --effort
-        - model id ending in a level (gemini-4-carbon-high): swap the suffix
-          (-> gemini-4-carbon-low) so the id and the flag can't contradict each other
-        - other model ids (e.g. orchestrators): pass --effort
-        A level the model family doesn't offer is an error for the requested model
-        (strict) and leaves fallback models on their own level.
-        """
-        if not effort:
-            return model, None
-        if model is None:
-            return None, effort
-        m = EFFORT_SUFFIX_RE.match(model)
-        if not m:
-            return model, effort
-        if m["level"] == effort:
-            return model, None
-        target = f"{m['base']}-{effort}"
-        ids = self._available_model_ids()
-        if ids is None or target in ids:
-            return target, None
-        if strict:
-            offered = sorted(
-                {mm["level"] for i in ids if (mm := EFFORT_SUFFIX_RE.match(i)) and mm["base"] == m["base"]},
-                key=EFFORT_LEVELS.index,
-            )
-            raise BridgeError(
-                f"{m['base']} has no '{effort}' effort level. Available: {', '.join(offered) or 'unknown'} "
-                "(see agy_models)."
-            )
-        return model, None
-
-    # --- Quota-aware model fallback -----------------------------------------
-
-    def _is_cooling_down(self, model: str) -> bool:
-        now = time.monotonic()
-        with self._cooldowns_lock:
-            until = self._cooldowns.get(model)
-            if until is None:
-                return False
-            if now >= until:
-                self._cooldowns.pop(model, None)
-                return False
-            return True
-
-    def _mark_cooldown(self, model: str) -> None:
-        until = time.monotonic() + self.config.quota_cooldown_s
-        with self._cooldowns_lock:
-            self._cooldowns[model] = until
-        log.warning("model %s placed on quota cooldown for %ss", model, self.config.quota_cooldown_s)
-
     # --- Subprocess execution -----------------------------------------------
 
     def _exec_process(
@@ -877,7 +639,7 @@ class AgyRunner:
         raw_caller = (caller_model or self.config.caller_model or "").strip()
         eff_caller = raw_caller[:64] if raw_caller else None
 
-        candidates = self._agy_candidates(model, eff_effort) if agent == "agy" else [(model, eff_effort)]
+        candidates = self.agy.candidates(model, eff_effort) if agent == "agy" else [(model, eff_effort)]
         display_model = candidates[0][0] or "default"
 
         if job is not None:
@@ -950,24 +712,6 @@ class AgyRunner:
             self._before.pop(turn_id, None)
             self._live_end(turn_id)
 
-    def _agy_candidates(self, model: str | None, effort: str | None) -> list[tuple[str | None, str | None]]:
-        """(model, --effort value) to try in turn: the requested one, then the fallbacks, without
-        those that are blocked or whose quota was just used up."""
-        # Effort comes first, because it can change the id; a fallback keeps its own level if it
-        # doesn't have the wanted one.
-        primary, primary_flag = self._apply_effort(model or self.config.default_model, effort, strict=True)
-        if primary and self.is_model_blocked(primary):
-            raise BridgeError(f"Model is blocked by bridge policy (quota protection): {primary}.")
-        chain = [] if primary and self._is_cooling_down(primary) else [(primary, primary_flag)]
-        seen = {primary}
-        for fallback in filter(MODEL_RE.fullmatch, self.config.fallback_models):
-            cand, flag = self._apply_effort(fallback, effort, strict=False)
-            if cand and cand not in seen and not self.is_model_blocked(cand) and not self._is_cooling_down(cand):
-                chain.append((cand, flag))
-                seen.add(cand)
-        # If every model is on cooldown, still try the requested one so the user gets a clear error.
-        return chain or [(primary, primary_flag)]
-
     def _ask_candidates(
         self,
         backend: Backend,
@@ -1037,7 +781,7 @@ class AgyRunner:
                     raise
                 if isinstance(err, QuotaError) and idx + 1 < len(candidates):
                     if candidate:
-                        self._mark_cooldown(candidate)
+                        self.agy.mark_cooldown(candidate)
                     continue
                 raise
 
@@ -1080,7 +824,7 @@ class AgyRunner:
                 "turn_id": turn_id,
                 "job_id": job.job_id if job else None,
                 "tool": tool_name,
-                "sender": "antigravity" if backend.id == "agy" else backend.id,
+                "sender": AGENTS[backend.id].sender,
                 "folder": str(cwd),
                 "model": req.model or "default",
                 "mode": req.mode,
@@ -1227,66 +971,6 @@ class AgyRunner:
         if job is not None:
             job.end = end
         return f"{header}\n{body}"
-
-    def _transcript_last_error(self, conversation_id: str | None) -> str | None:
-        """Error of the conversation's last step, or of a tool that ran along with it, read from
-        agy's own transcript log (best effort)."""
-        if not conversation_id or not CONVERSATION_RE.fullmatch(conversation_id):
-            return None
-        path = self.agy_brain_dir / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
-        try:
-            with path.open("rb") as f:
-                f.seek(0, os.SEEK_END)
-                f.seek(max(0, f.tell() - 65536))
-                tail = f.read().decode("utf-8", errors="replace")
-        except OSError:
-            return None
-        for line in reversed(tail.splitlines()):
-            try:
-                rec = json.loads(line)
-            except ValueError:
-                continue  # first line of the tail may be cut
-            if not isinstance(rec, dict):
-                return None
-            if str(rec.get("status") or "").upper() == "ERROR" and isinstance(rec.get("error"), str):
-                return None if GIT_ANSWER in rec["error"] else rec["error"].strip()
-            if rec.get("type") != "GENERIC":  # not a tool's result: what is before it is older
-                return None
-        return None
-
-    # Prepended to prompts that start with "/" so agy treats them as text for the model.
-    SLASH_GUARD_PREFIX = "Request (literal text, not a command):\n"
-
-    def _agy_is_current(self) -> bool:
-        """Whether agy has `--settings` (plan mode's write ban); such versions also read stdin."""
-        if self._agy_help is None:
-            try:
-                rc, out, err = self._exec_process([str(self.config.agy_path), "--help"], Path.home(), 15)
-            except BridgeError:
-                return True  # can't tell: use the safe way; if agy is broken, the call itself says so
-            if "--print" not in out + err:
-                return True  # an error or nothing, not the help text: as above, and ask again next time
-            self._agy_help = out + err
-        return "--settings" in self._agy_help
-
-    def agy_can_look(self) -> bool:
-        """Whether read-only agy gets git's history, a search and the list of files (see agy_git.py)."""
-        return bool(
-            self.config.agy_path and self._agy_is_current() and "--add-dir" in (self._agy_help or "") and find_program("git")
-        )
-
-    def _literal_prompt(self, prompt: str) -> str:
-        """Stop a prompt that starts with "/" from running as an agy slash command.
-
-        In print mode agy executes a leading "/command" itself (e.g. /model, /config)
-        instead of sending it to the model. agy's --disable-slash-commands would prevent
-        that, but it also silently disables --mode plan (agy warns: "--mode plan has no
-        effect while slash command expansion is disabled"), which would drop the bridge's
-        read-only default. A short text prefix keeps plan mode intact.
-        """
-        if self.config.allow_agy_slash_commands or not prompt.lstrip().startswith("/"):
-            return prompt
-        return self.SLASH_GUARD_PREFIX + prompt
 
     def start_compact(
         self,
@@ -1492,75 +1176,35 @@ class AgyRunner:
             })
         return result
 
-    def list_models(self, refresh: bool = False) -> str:
-        now = time.monotonic()
-        if not refresh and self._models_cache and (now - self._models_cache[0]) < self._models_cache_ttl_s:
-            return self._models_cache[1]
-        if not self.config.agy_path or not Path(self.config.agy_path).is_file():
-            raise BridgeError(f"Antigravity CLI (agy) not found: {self.config.agy_path!r}")
-        rc, out, err = self._exec_process([self.config.agy_path, "models"], Path.home(), 60)
-        if rc != 0:
-            raise BridgeError(
-                f"agy models failed (exit {rc})\n"
-                f"--- stderr ---\n{truncate(err.strip(), self.config.max_err_chars, tail=True)}"
-            )
-        text = out.strip() or "(empty output)"
-        self._models_cache = (now, text)
-        return text
+    def list_cli_models(self, agent: str, refresh: bool = False) -> list[str]:
+        """The models an agent's CLI offers to the signed-in user, best first; empty if it doesn't say.
 
-    def list_model_entries(self, refresh: bool = False) -> list[dict[str, Any]]:
-        """Parse `agy models` output into structured entries for UI dropdowns."""
-        text = self.list_models(refresh=refresh)
-        entries: list[dict[str, Any]] = []
-        seen: set[str] = set()
-        for line in text.splitlines():
-            if "\t" not in line:
-                continue
-            model_id, label = line.split("\t", 1)
-            model_id = model_id.strip()
-            label = label.strip() or model_id
-            if not model_id or model_id in seen:
-                continue
-            seen.add(model_id)
-            entries.append({
-                "id": model_id,
-                "label": label,
-                "blocked": self.is_model_blocked(model_id),
-            })
-        return entries
-
-    def list_codex_models(self, refresh: bool = False) -> list[str]:
-        """The models Codex offers to the signed-in user, best first; empty if it doesn't say.
-
-        `codex debug models` costs no quota. As a debugging command it may change any time, so
-        nothing depends on it: without a list, Codex still runs its own default model."""
-        backend = self.backends.get("codex")
-        if not isinstance(backend, CodexBackend):
+        Nothing depends on it: without a list the agent still runs its own default model."""
+        backend = self.backends.get(agent)
+        cmd = backend.models_command() if backend else None
+        if backend is None or cmd is None:
             return []
-        if self._codex_models is not None and not refresh and (
-            self._codex_models or time.monotonic() - self._codex_models_at < CODEX_MODELS_RETRY_S
-        ):
-            return self._codex_models
+        known, asked_at = self._cli_models.get(agent, (None, 0.0))
+        if known is not None and not refresh and (known or time.monotonic() - asked_at < MODELS_RETRY_S):
+            return known
         models: list[str] = []
         try:
-            rc, out, err = self._exec_process([backend.path, "debug", "models"], self.config.log_dir, 20)
+            rc, out, err = self._exec_process(cmd, self.config.log_dir, 20)
             if rc != 0:
                 raise BridgeError(truncate(err.strip(), 300))
-            listed = [m for m in json.loads(out)["models"] if m.get("visibility") == "list"]
-            listed.sort(key=lambda m: m.get("priority") or 0)
-            models = [str(m["slug"]) for m in listed if not self.is_model_blocked(str(m["slug"]))]
+            models = [m for m in backend.parse_models(out) if not self.is_model_blocked(m)]
         except (BridgeError, OSError, ValueError, KeyError, TypeError, AttributeError) as e:
-            log.warning("no model list from codex: %s", e)
-        self._codex_models, self._codex_models_at = models, time.monotonic()
+            log.warning("no model list from %s: %s", backend.cli, e)
+        self._cli_models[agent] = models, time.monotonic()
         return models
 
     def agy_usage(self) -> str | None:
         """What `agy usage --json` prints (see quota.py). It starts no model and costs no quota.
 
         None if this agy has no such command: it could take the word for a prompt."""
-        if not self.agy_installed() or not self._agy_is_current():
+        if not self.agy_installed() or not self.agy.is_current():
             return None
-        if not re.search(r"^\s+usage\s", self._agy_help or "", re.MULTILINE):
+        if not re.search(r"^\s+usage\s", self.agy.help_text or "", re.MULTILINE):
             return None
         job = JobRecord("usage", "usage", "", None, "plan", "", time.monotonic(), time.time())
         with self._jobs_lock:

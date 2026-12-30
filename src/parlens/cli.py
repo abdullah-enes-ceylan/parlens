@@ -18,6 +18,7 @@ from typing import Any
 
 from . import __version__
 from .config import (
+    KNOWN_AGENTS,
     OPEN_VIEWER_TEXT,
     BridgeConfig,
     ConfigError,
@@ -299,7 +300,7 @@ def _apps_miss(program: str) -> bool:
 
 def path_for_apps() -> str | None:
     """The PATH to pass on to desktop apps, if they would miss an agent without it."""
-    found = [p for name in ("agy", "claude", "codex") if (p := shutil.which(name))]
+    found = [p for name in KNOWN_AGENTS if (p := shutil.which(name))]
     return os.environ.get("PATH") if any(_apps_miss(p) for p in found) else None
 
 
@@ -350,9 +351,9 @@ def _check_agy(cfg: BridgeConfig) -> bool:
     runner = AgyRunner(cfg)
     try:
         # Needs a working, signed-in agy, but uses no quota.
-        if not runner.list_model_entries(refresh=True):
-            raise BridgeError(f"no models: {runner.list_models()}")
-        current = runner._agy_is_current()
+        if not runner.agy.list_model_entries(refresh=True):
+            raise BridgeError(f"no models: {runner.agy.list_models()}")
+        current = runner.agy.is_current()
     except BridgeError as e:
         print(f"agy CLI       : FOUND, BUT NOT WORKING ({cfg.agy_path})")
         print("                Run `agy` in a terminal and check that you are signed in. It said:")

@@ -109,7 +109,7 @@ class TestEffortAndCompact(unittest.TestCase):
             return 0, "".join(out), ""
 
         try:
-            with mock.patch.object(runner, "list_models", return_value=MODELS_TEXT), \
+            with mock.patch.object(runner.agy, "list_models", return_value=MODELS_TEXT), \
                     mock.patch.object(runner, "_exec_stream", side_effect=fake_stream):
                 out = runner.ask_sync(kw.pop("prompt", "hi"), str(self.root), mode="plan", **kw)
         finally:
@@ -161,10 +161,10 @@ class TestEffortAndCompact(unittest.TestCase):
 
         cfg = dataclasses.replace(self.cfg, fallback_models=["gemini-4-neon-xhigh", "gemini-4-carbon-medium"])
         runner = AgyRunner(cfg)
-        with mock.patch.object(runner, "list_models", return_value=MODELS_TEXT):
-            self.assertEqual(runner._apply_effort("gemini-4-neon-xhigh", "low", strict=False), ("gemini-4-neon-low", None))
+        with mock.patch.object(runner.agy, "list_models", return_value=MODELS_TEXT):
+            self.assertEqual(runner.agy._apply_effort("gemini-4-neon-xhigh", "low", strict=False), ("gemini-4-neon-low", None))
             # neon has no "medium": a fallback keeps its own level instead of failing
-            self.assertEqual(runner._apply_effort("gemini-4-neon-xhigh", "medium", strict=False), ("gemini-4-neon-xhigh", None))
+            self.assertEqual(runner.agy._apply_effort("gemini-4-neon-xhigh", "medium", strict=False), ("gemini-4-neon-xhigh", None))
         runner.cleanup_all()
 
     def test_tokens_are_those_of_this_turn(self) -> None:
@@ -991,7 +991,7 @@ class TestProjectTrust(unittest.TestCase):
                            allowed_roots=[self.home / "code"], log_dir=self.home / "logs")
         cfg.config_file = self.config
         runner = AgyRunner(cfg)
-        runner._agy_help = "--settings"
+        runner.agy.help_text = "--settings"
         self.addCleanup(runner.cleanup_all)
         return runner
 
@@ -1395,14 +1395,14 @@ class TestAgyGit(unittest.TestCase):
 
     def _runner(self, help_text: str = "--print --settings --add-dir") -> AgyRunner:
         runner = AgyRunner(BridgeConfig(agy_path=sys.executable, allowed_roots=[self.top], log_dir=self.top / "logs"))
-        runner._agy_help = help_text
+        runner.agy.help_text = help_text
         self.addCleanup(runner.cleanup_all)
         return runner
 
     def test_when_agy_gets_it(self) -> None:
         self._repo()
         runner = self._runner()
-        self.assertTrue(runner.agy_can_look())
+        self.assertTrue(runner.agy.can_look())
 
         def command(runner: AgyRunner, **req: object) -> list[str]:
             return runner.agy.command(AgentRequest(prompt="x", folder=self.repo, **req)).cmd
@@ -1414,9 +1414,9 @@ class TestAgyGit(unittest.TestCase):
         self.assertNotIn("--add-dir", command(runner, mode="auto"))
         self.assertNotIn("--add-dir", command(runner, mode="plan", raw_command=True))
         old = self._runner("--print --settings")
-        self.assertFalse(old.agy_can_look())
+        self.assertFalse(old.agy.can_look())
         self.assertNotIn("--add-dir", command(old, mode="plan"))
-        with mock.patch("parlens.runner.find_program", return_value=None):
+        with mock.patch("parlens.agy_backend.find_program", return_value=None):
             self.assertNotIn("--add-dir", command(self._runner(), mode="plan"))
 
     def test_an_answer_is_not_an_error(self) -> None:
@@ -1462,7 +1462,7 @@ class TestDefaultAgent(unittest.TestCase):
                 mock.patch("parlens.runner.discover_codex_path", return_value=cfg.codex_path):
             mcp, runner = create_server(cfg)[:2]
         if agy:
-            runner._agy_help = "--settings"
+            runner.agy.help_text = "--settings"
         self.addCleanup(runner.cleanup_all)
         return mcp, runner
 
@@ -1511,7 +1511,7 @@ class TestDefaultAgent(unittest.TestCase):
         from mcp import Client
 
         mcp, runner = self._server(agy=True, claude=True)
-        self.assertFalse(runner.agy_can_look())  # an older agy
+        self.assertFalse(runner.agy.can_look())  # an older agy
 
         async def call(tool: str, args: dict) -> None:
             async with Client(mcp) as client:
@@ -1528,7 +1528,7 @@ class TestDefaultAgent(unittest.TestCase):
         for tool in asyncio.run(mcp.list_tools()):
             if tool.name in ("deep_search", "adversarial_review"):
                 self.assertNotIn("'agy' can't run git", tool.description)
-        runner._agy_help = "--print --settings --add-dir"
+        runner.agy.help_text = "--print --settings --add-dir"
         for tool, extra in (("deep_search", {"query": "q"}), ("adversarial_review", {"focus": "f"})):
             with self.subTest(tool=tool), mock.patch.object(runner, "ask_sync", return_value="ok") as ask:
                 asyncio.run(call(tool, {"folder": str(self.root), "agent": "agy", **extra}))
@@ -3124,9 +3124,11 @@ class TestAskAgent(unittest.TestCase):
     def test_viewer_knows_every_agent(self) -> None:
         from parlens.backends import AGENT_NAMES
         from parlens.config import KNOWN_AGENTS
+        from parlens.runner import BACKENDS
         from parlens.web_page import HTML_PAGE
 
         self.assertEqual(set(KNOWN_AGENTS), set(AGENT_NAMES))
+        self.assertEqual(list(BACKENDS), list(KNOWN_AGENTS))
         table = re.search(r"const AGENTS = \{.*?\};", HTML_PAGE, re.S).group(0)
         for agent, name in AGENT_NAMES.items():
             self.assertRegex(table, rf'{agent}: \{{ name: "{name}"')
@@ -3880,7 +3882,7 @@ class TestEmptyReply(unittest.TestCase):
         fake_agy = self.root / "agy.exe"
         fake_agy.write_text("stub", encoding="utf-8")
         self.runner = AgyRunner(BridgeConfig(agy_path=str(fake_agy), allowed_roots=[self.root], log_dir=self.root / "logs"))
-        self.runner.agy_brain_dir = self.root / "brain"
+        self.runner.agy.brain_dir = self.root / "brain"
         self.conv = "0a12deb8-cf70-48fb-bf55-05698d5bdc8a"
 
     def tearDown(self) -> None:
@@ -3905,7 +3907,7 @@ class TestEmptyReply(unittest.TestCase):
             return 0, "".join(lines), ""
 
         with mock.patch.object(self.runner, "_exec_stream", side_effect=fake), \
-                mock.patch.object(self.runner, "_agy_is_current", return_value=current):
+                mock.patch.object(self.runner.agy, "is_current", return_value=current):
             return self.runner.ask_sync("q", str(self.root), mode=mode, **kw)
 
     def _no_reply(self, *runs: list[str], **kw) -> str:
@@ -4369,14 +4371,14 @@ class TestConfigAndValidation(unittest.TestCase):
         runner = AgyRunner(cfg)
         self.addCleanup(runner.cleanup_all)
         ids = {f"gemini-{m}-{e}" for m in ("4-carbon", "4-neon", "helium") for e in ("low", "medium", "high", "xhigh")}
-        with mock.patch.object(runner, "_available_model_ids", return_value=ids):
+        with mock.patch.object(runner.agy, "model_ids", return_value=ids):
             def models(effort: str | None) -> list[str | None]:
-                return [m for m, _ in runner._agy_candidates(None, effort)]
+                return [m for m, _ in runner.agy.candidates(None, effort)]
 
             self.assertEqual(models("low"), ["gemini-4-carbon-low", "gemini-helium-low"])
-            runner._mark_cooldown("gemini-4-carbon-low")
+            runner.agy.mark_cooldown("gemini-4-carbon-low")
             self.assertEqual(models("low"), ["gemini-helium-low"])
-            runner._mark_cooldown("gemini-helium-low")
+            runner.agy.mark_cooldown("gemini-helium-low")
             self.assertEqual(models("low"), ["gemini-4-carbon-low"])  # nothing left: a clear error
             self.assertEqual(models(None), ["gemini-4-carbon-high", *cfg.fallback_models])
 
@@ -4412,14 +4414,14 @@ class TestConfigAndValidation(unittest.TestCase):
         self.assertEqual(calls, ["primary-model", "gemini-flash"])
         self.assertEqual(events[0].get("caller_model"), "claude-opus-4-6")
         self.assertTrue(any(e.get("event") == "fallback" for e in events))
-        self.assertTrue(runner._is_cooling_down("primary-model"))
+        self.assertTrue(runner.agy._is_cooling_down("primary-model"))
         runner.cleanup_all()
 
     def _capture_agy_cmd(self, cfg: BridgeConfig, prompt: str, mode: str = "plan", help_text=None, **ask) -> list[str]:
         """The command agy would get; the prompt it would read is in self.sent."""
         runner = AgyRunner(cfg)
         if help_text is not None:
-            runner._agy_help = help_text
+            runner.agy.help_text = help_text
         seen: list[list[str]] = []
 
         def fake_exec(cmd, cwd, timeout_s, job=None, **kw):
@@ -4527,7 +4529,7 @@ class TestConfigAndValidation(unittest.TestCase):
 
         def settings(mode: str, folder: Path) -> dict:
             self.proj = folder
-            with mock.patch("parlens.runner.temp_folders", return_value=[temp]):
+            with mock.patch("parlens.agy_backend.temp_folders", return_value=[temp]):
                 cmd = self._capture_agy_cmd(self.cfg, "hi", mode=mode)
             return json.loads(cmd[cmd.index("--settings") + 1]) if "--settings" in cmd else {}
 
@@ -4548,7 +4550,7 @@ class TestConfigAndValidation(unittest.TestCase):
         self.assertEqual(settings("auto", project), {})  # may do what the user may do
 
     def test_the_temp_folders_are_named_as_agy_sees_them(self) -> None:
-        from parlens.runner import temp_folders
+        from parlens.agy_backend import temp_folders
 
         found = temp_folders()
         self.assertIn(Path(tempfile.gettempdir()).resolve(), found)
@@ -4614,7 +4616,7 @@ class TestConfigAndValidation(unittest.TestCase):
                 )
 
         self.assertEqual(calls, ["primary-model"])
-        self.assertFalse(runner._is_cooling_down("primary-model"))
+        self.assertFalse(runner.agy._is_cooling_down("primary-model"))
         runner.cleanup_all()
 
     def test_non_success_quota_status_triggers_fallback(self) -> None:
@@ -4632,7 +4634,7 @@ class TestConfigAndValidation(unittest.TestCase):
 
         self.assertIn("ok", out)
         self.assertEqual(calls, ["primary-model", "gemini-flash"])
-        self.assertTrue(runner._is_cooling_down("primary-model"))
+        self.assertTrue(runner.agy._is_cooling_down("primary-model"))
         runner.cleanup_all()
 
     def test_is_quota_error(self) -> None:
@@ -6836,7 +6838,7 @@ class TestRoomManager(unittest.TestCase):
         self.assertEqual(self.rooms._jobs, {})
 
     def test_agy_other_quick_failure_keeps_the_conversation(self) -> None:
-        from parlens.runner import agy_conversation_missing
+        from parlens.agy_backend import agy_conversation_missing
 
         self.assertTrue(agy_conversation_missing('error: conversation "abc" not found'))
         self.assertFalse(agy_conversation_missing("RESOURCE_EXHAUSTED: quota exceeded"))
@@ -6886,8 +6888,8 @@ class TestRoomManager(unittest.TestCase):
             "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\n"
             "gemini-pro-orchestrator-argon\tOrchestrator (Argon)\n"
         )
-        with mock.patch.object(self.runner, "list_models", return_value=raw):
-            entries = self.runner.list_model_entries()
+        with mock.patch.object(self.runner.agy, "list_models", return_value=raw):
+            entries = self.runner.agy.list_model_entries()
         self.assertEqual(
             entries,
             [
@@ -6914,7 +6916,7 @@ class TestRoomManager(unittest.TestCase):
         port = srv.server_address[1]
         try:
             raw = "gemini-4-hydrogen-medium\tGemini 4 Hydrogen (Medium)\ngemini-pro-orchestrator-argon\tOrchestrator (Argon)\n"
-            with mock.patch.object(self.runner, "list_models", return_value=raw):
+            with mock.patch.object(self.runner.agy, "list_models", return_value=raw):
                 with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/models", timeout=5) as resp:
                     payload = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(payload["available"])
@@ -7063,7 +7065,7 @@ class RoomSettingsCase(unittest.TestCase):
         self.runner = AgyRunner(self.cfg)
         self.rm = RoomManager(self.cfg, self.runner)
         self.runner.backends["claude"] = ClaudeBackend(str(fake))
-        patcher = mock.patch.object(self.runner, "list_models", return_value=AGY_MODELS_RAW)
+        patcher = mock.patch.object(self.runner.agy, "list_models", return_value=AGY_MODELS_RAW)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -7617,7 +7619,7 @@ class TestRoomAgentSettings(RoomSettingsCase):
 
     def test_settings_http_api(self) -> None:
         # Not the real Codex of this computer: on a busy one it takes longer than the request may.
-        codex = mock.patch.object(self.runner, "list_codex_models", return_value=["gpt-6-luna"])
+        codex = mock.patch.object(self.runner, "list_cli_models", return_value=["gpt-6-luna"])
         codex.start()
         self.addCleanup(codex.stop)
         store = ViewerStore(self.cfg.log_dir)
@@ -7880,7 +7882,7 @@ class TestRoomMembers(RoomSettingsCase):
             self.assertEqual((options["available"], options["models"]), (True, []))  # its own default still works
         with mock.patch.object(self.runner, "_exec_process", return_value=(0, json.dumps(catalog), "")) as run:
             self.assertEqual(self.rm.room_options()["codex"]["models"], [])  # not on every request
-            with mock.patch("parlens.runner.CODEX_MODELS_RETRY_S", 0):
+            with mock.patch("parlens.runner.MODELS_RETRY_S", 0):
                 self.assertEqual(len(self.rm.room_options()["codex"]["models"]), 2)  # but not empty for good
         self.assertEqual(run.call_count, 1)
 
@@ -7889,7 +7891,7 @@ class TestRoomMembers(RoomSettingsCase):
         runner = AgyRunner(cfg)
         self.addCleanup(runner.cleanup_all)
         with mock.patch.object(runner, "_exec_process", return_value=(0, "a\tA", "")) as run:
-            self.assertEqual(runner.list_models(), "a\tA")
+            self.assertEqual(runner.agy.list_models(), "a\tA")
         self.assertTrue(run.call_args.args[1].is_dir())
 
     def test_members_over_http(self) -> None:
@@ -9095,7 +9097,7 @@ class TestService(unittest.TestCase):
 
     def test_starting_programs_and_git_do_not_need_the_runner(self) -> None:
         # agy starts a new `python -m parlens.agy_git` for every command it wants to run.
-        code = "import sys, parlens.proc_exec, parlens.terminal, parlens.agy_git, parlens.npm_tools; print('parlens.runner' in sys.modules)"
+        code = "import sys, parlens.proc_exec, parlens.terminal, parlens.agy_git, parlens.npm_tools, parlens.agy_backend; print('parlens.runner' in sys.modules)"
         env = {**os.environ, "PYTHONPATH": os.pathsep.join(sys.path)}
         r = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=30)
         self.assertEqual((r.stdout.strip(), r.returncode), ("False", 0), r.stderr)
@@ -9274,7 +9276,7 @@ class TestQuota(unittest.TestCase):
 
     def _runner(self) -> AgyRunner:
         runner = AgyRunner(self.cfg)
-        runner._agy_help = "--print --settings\n  usage           Show account quota usage\n"
+        runner.agy.help_text = "--print --settings\n  usage           Show account quota usage\n"
         self.addCleanup(runner.cleanup_all)
         return runner
 
@@ -9500,7 +9502,7 @@ class TestQuota(unittest.TestCase):
         # An older agy could take "usage" for a prompt, and that would cost quota.
         for text in ("--print --settings\n  update   Update CLI\n", "--print --settings  shows the usage of it\n"):
             runner = self._runner()
-            runner._agy_help = text
+            runner.agy.help_text = text
             board, calls = self._board(runner, self._agy(("gemini", "Gemini Models", 0.5, 0.9, None)))
             self.assertEqual((self._settled(board, self.NOW), calls), ({}, []))
         runner = self._runner()

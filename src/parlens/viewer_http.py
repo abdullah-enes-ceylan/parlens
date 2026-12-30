@@ -406,7 +406,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             qs = urllib.parse.parse_qs(parsed.query)
             refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
             try:
-                models = runner.list_model_entries(refresh=refresh)
+                models = runner.agy.list_model_entries(refresh=refresh)
                 self._send_json({
                     "available": True,
                     "models": models,
