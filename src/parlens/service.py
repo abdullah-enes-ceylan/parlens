@@ -32,6 +32,7 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from http.client import HTTPException
 from pathlib import Path
 from typing import Any
 
@@ -175,12 +176,15 @@ class ServiceClient:
             data = json.dumps(body or {}).encode("utf-8")
         req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
         try:
-            with self._opener.open(req, timeout=timeout or self.timeout) as resp:
-                raw = resp.read()
-                status = resp.status
-        except urllib.error.HTTPError as e:
-            with e:
-                raw, status = e.read(), e.code
+            try:
+                with self._opener.open(req, timeout=timeout or self.timeout) as resp:
+                    raw = resp.read()
+                    status = resp.status
+            except urllib.error.HTTPError as e:
+                with e:
+                    raw, status = e.read(), e.code
+        except HTTPException as e:  # it ended in the middle of its answer
+            raise ConnectionError(f"the answer broke off: {type(e).__name__}") from None
         try:
             return status, json.loads(raw.decode("utf-8")) if raw else None
         except ValueError:
@@ -475,11 +479,11 @@ def stop_service(cfg: BridgeConfig, wait_s: float = 15.0) -> int:
     if not (h and h.get("service")):
         print("The Parlens service is not running.")
         return 0
+    lost = ""
     try:
         status, data = client._request("POST", "/api/shutdown", {})
     except (OSError, urllib.error.URLError) as e:
-        print(f"Could not reach the Parlens service: {e}")
-        return 1
+        status, data, lost = 200, None, str(e)  # it may have ended before its answer was through
     if status != 200:
         err = data.get("error") if isinstance(data, dict) else status
         print(f"The Parlens service did not accept the stop request: {err}")
@@ -490,7 +494,7 @@ def stop_service(cfg: BridgeConfig, wait_s: float = 15.0) -> int:
             print("The Parlens service has stopped.")
             return 0
         time.sleep(0.3)
-    print(f"The Parlens service did not stop within {wait_s:.0f} seconds.")
+    print(f"The Parlens service did not stop within {wait_s:.0f} seconds." + (f" ({lost})" if lost else ""))
     return 1
 
 

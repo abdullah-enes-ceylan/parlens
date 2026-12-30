@@ -9920,6 +9920,57 @@ class TestErrorCodes(RoomSettingsCase):
         self.assertNotIn("agent", nr_note)
 
 
+class TestServiceThatEndsMeanwhile(unittest.TestCase):
+    """A service can end in the middle of an answer; `parlens service restart` must start it again all the same."""
+
+    HEALTH = json.dumps({"service": True, "log_dir": "x", "version": "1"}).encode()
+
+    def _serve(self, *answers: tuple[bytes, int]) -> "ServiceClient":
+        """Gives each request the next answer: (body, how much of it arrives). After the last one nobody answers."""
+        import socket
+        from parlens.service import ServiceClient
+
+        listener = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(listener.close)
+
+        def run() -> None:
+            with contextlib.suppress(OSError):  # the test is over
+                for body, sent in answers:
+                    conn, _ = listener.accept()
+                    with conn:
+                        conn.recv(65_536)
+                        conn.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: %d\r\n\r\n" % len(body) + body[:sent])
+            listener.close()
+
+        threading.Thread(target=run, daemon=True).start()
+        self.cfg = BridgeConfig(viewer_port=listener.getsockname()[1], log_dir=Path(tempfile.gettempdir()) / "no-such-parlens-logs")
+        return ServiceClient(self.cfg)
+
+    def test_half_an_answer_is_none(self) -> None:
+        whole = len(self.HEALTH)
+        self.assertIsNotNone(self._serve((self.HEALTH, whole)).health())
+        self.assertIsNone(self._serve((self.HEALTH, 10)).health())
+        with self.assertRaises(BridgeError):
+            self._serve((self.HEALTH, whole), (b'{"rooms": []}', 5)).call("GET", "/api/rooms")
+
+    def test_stopping_it(self) -> None:
+        from parlens.service import stop_service
+
+        whole = (self.HEALTH, len(self.HEALTH))
+        ok = b'{"ok": true}'
+        for name, answers in (
+            ("the last look breaks off", (whole, (ok, len(ok)), (self.HEALTH, 10))),
+            ("the answer to the request breaks off", (whole, (ok, 3))),
+        ):
+            with self.subTest(name), contextlib.redirect_stdout(io.StringIO()) as out:
+                self._serve(*answers)
+                self.assertEqual(stop_service(self.cfg, wait_s=5), 0)
+                self.assertIn("has stopped", out.getvalue())
+        with contextlib.redirect_stdout(io.StringIO()) as out:  # it goes on
+            self._serve(whole, (ok, 3), *[whole] * 20)
+            self.assertEqual(stop_service(self.cfg, wait_s=0.5), 1)
+
+
 class TestService(unittest.TestCase):
     """The Parlens service owns the rooms; bridges keep a fallback viewer and talk to it over HTTP."""
 
