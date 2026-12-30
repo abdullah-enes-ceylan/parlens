@@ -19,6 +19,7 @@ import os
 import uuid
 from pathlib import Path
 
+from .agents import AGENTS
 from .live import _replace_with_retry
 
 PLAN_FOCUS = (
@@ -78,12 +79,14 @@ def ask_others_text(which: str = "") -> str:
 # --- As files for Claude Code ----------------------------------------------------------------
 
 # A file is the same for everybody: it can't know which agents are installed when it is used.
+ANY_AGENT = f"{', '.join(list(AGENTS)[:-1])} or {list(AGENTS)[-1]}"
+_HINT = f"[{'|'.join(AGENTS)}] [note]"
 _ANY_AGENT = [
     "If you can't find this tool, also not by searching for it, Parlens isn't connected to this app: tell me so and stop.",
     "",
     "What I wrote after the command, if anything: $ARGUMENTS",
     "",
-    "If that names an agent (agy, claude or codex), set `agent` to it, else to one that isn't you if the tool offers one. "
+    f"If that names an agent ({ANY_AGENT}), set `agent` to it, else to one that isn't you if the tool offers one. "
     "Take the rest of it as a note from me.",
 ]
 _ANY_QUESTION = (
@@ -91,8 +94,8 @@ _ANY_QUESTION = (
     "also not by searching for it, only one agent is installed here, or Parlens isn't connected to this app: tell me so and stop."
 )
 FILES = {
-    "review-plan": ("Another agent checks this plan before any code is written", "[agy|claude|codex] [note]", review_text(REVIEW_PLAN, _ANY_AGENT)),
-    "review-changes": ("Another agent reviews your git changes", "[agy|claude|codex] [note]", review_text(REVIEW_CHANGES, _ANY_AGENT)),
+    "review-plan": ("Another agent checks this plan before any code is written", _HINT, review_text(REVIEW_PLAN, _ANY_AGENT)),
+    "review-changes": ("Another agent reviews your git changes", _HINT, review_text(REVIEW_CHANGES, _ANY_AGENT)),
     "ask-others": ("The other agents answer the question at hand, and the answers are compared", "[question or note]", ask_others_text(_ANY_QUESTION)),
 }
 COMMAND_NAMES = ", ".join(f"/parlens:{name}" for name in FILES)

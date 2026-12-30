@@ -420,7 +420,7 @@ class AgyRunner:
             f"Antigravity opens it, also read-only:\n{names}\nin {project}\n"
             "Only the user can decide to trust the project. Tell them; if they know it, they run this in a terminal "
             f"(it applies at once):\n{allow_command(project, self.config, 'trust')}\n"
-            "Otherwise use another agent in `plan` mode: Claude and Codex don't start these programs."
+            "Otherwise use another agent in `plan` mode: Claude, Codex and OpenCode don't start these programs."
         )
 
     def is_model_blocked(self, model: str | None) -> bool:

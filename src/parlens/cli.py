@@ -327,7 +327,7 @@ def client_setup(python_exe: str, config: str | None, app_path: str | None = Non
         ("Claude Code (run this in a terminal):", f'claude mcp add -s user parlens {env_arg}-- "{python_exe}" -m parlens'),
         ("Codex (add to ~/.codex/config.toml):", "\n".join(codex)),
         (
-            "Antigravity CLI (run this in a terminal; it lets agy hand work to Claude and Codex):",
+            "Antigravity CLI (run this in a terminal; it lets agy hand work to the other agents):",
             f'agy mcp add {env_arg.replace("-e ", "--env ", 1)}parlens -- "{python_exe}" -m parlens',
         ),
         (
@@ -340,9 +340,10 @@ def client_setup(python_exe: str, config: str | None, app_path: str | None = Non
 def _check_agy(cfg: BridgeConfig) -> bool:
     if not (cfg.agy_path and Path(cfg.agy_path).is_file()):
         from .backends import discover_claude_path, discover_codex_path
+        from .opencode_backend import discover_opencode_path
 
-        if discover_claude_path(cfg.claude_path) or discover_codex_path(cfg.codex_path):
-            print("agy CLI       : not found (optional when Claude or Codex is there; ask_agy and its models need it)")
+        if discover_claude_path(cfg.claude_path) or discover_codex_path(cfg.codex_path) or discover_opencode_path(cfg.opencode_path):
+            print("agy CLI       : not found (optional when another agent is there; ask_agy and its models need it)")
             return True
         print("agy CLI       : MISSING (install Antigravity CLI or set agy_path in config.json)")
         return False
@@ -425,6 +426,39 @@ def _check_codex(cfg: BridgeConfig) -> None:
         print("                Turned off for MCP clients (disabled_agents).")
 
 
+def _check_opencode(cfg: BridgeConfig) -> None:
+    """Optional, so it never makes doctor fail."""
+    from .opencode_backend import FREE_MODEL_RE, OpenCodeBackend
+    from .runner import AgyRunner, BridgeError
+
+    runner = AgyRunner(cfg)
+    try:
+        backend = runner.backends.get("opencode")
+        if not isinstance(backend, OpenCodeBackend):
+            print("OpenCode CLI  : not found (optional: lets other agents hand work to the models of other providers)")
+            return
+        try:  # uses no quota
+            backend.check_rules()
+        except BridgeError as e:
+            print(f"OpenCode CLI  : FOUND, BUT CAN'T BE USED ({backend.path})")
+            print(f"                {e}")
+            return
+        print(f"OpenCode CLI  : OK ({backend.path})")
+        if model := cfg.opencode_model:
+            known = runner.list_cli_models("opencode")
+            print(f"                It runs on {model}, unless another model is chosen.")
+            if known and model.split("#")[0] not in known:
+                print("                That is not among its models: see `opencode models`, or connect the provider in OpenCode (/connect).")
+            if FREE_MODEL_RE.search(model):
+                print("                It is a free model: its provider may learn from what it is sent. Better not for private code.")
+        else:
+            print("                No model is set (opencode_model), so it is only used when a request or a room chooses one.")
+        if "opencode" in cfg.disabled_agents:
+            print("                Turned off for MCP clients (disabled_agents).")
+    finally:
+        runner.cleanup_all()
+
+
 def _check_service(cfg: BridgeConfig) -> None:
     from .service import ServiceClient
 
@@ -459,6 +493,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
     ok = _check_agy(cfg)
     _check_claude(cfg)
     _check_codex(cfg)
+    _check_opencode(cfg)
 
     if path_for_apps():
         print("                Apps started from the menu, like Claude Desktop, may not find all of these: they don't")
@@ -485,7 +520,7 @@ def _cmd_doctor(_args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
         prog="parlens",
-        description="Lets Claude, Codex and Antigravity hand work to each other, and shows every step in a live viewer.",
+        description="Lets Claude, Codex, Antigravity and OpenCode hand work to each other, and shows every step in a live viewer.",
     )
     parser.add_argument("--version", action="version", version=f"parlens {__version__}")
     sub = parser.add_subparsers(dest="command")

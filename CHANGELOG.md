@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+### Added
+
+- **OpenCode is the fourth agent.** It brings the models of many providers, such as DeepSeek, OpenRouter or Ollama on your own computer, with the keys you gave it; Parlens never sees them. It works in rooms (`@opencode`), in `ask_agent` and `ask_agents`, and for reviews, read-only unless you allow more. A new model needs no update of Parlens.
+  - Parlens never runs OpenCode on a model that nobody chose. Choose one in the room, in your request, or with the new setting `opencode_model`.
+  - Read-only is enforced by OpenCode with rules from Parlens. Before it starts, Parlens asks OpenCode whether these rules are in force, and otherwise doesn't start it.
+  - Like the others it runs nothing that a project brings along: no plugins, no MCP servers, and on Windows no `git.exe` that lies in the folder.
+- Rooms: a long list of models is grouped by provider and has a search box. For a free model the settings say that its provider may learn from what it is sent.
+- `parlens doctor` checks OpenCode.
+
+If you use the ready commands in Claude, run `parlens connect claude` once more, and they know OpenCode too.
+
 ## 3.5.1
 
 ### Fixed

@@ -28,7 +28,7 @@ if not os.environ.get("PARLENS_TEST_INSTALLED") and str(_SRC) not in sys.path:
 
 from parlens.config import BridgeConfig, load_config  # noqa: E402
 from parlens.npm_tools import extract_local_urls  # noqa: E402
-from parlens.opencode_backend import SESSION_LIMIT, OpenCodeBackend  # noqa: E402
+from parlens.opencode_backend import FREE_MODEL_RE, SESSION_LIMIT, OpenCodeBackend  # noqa: E402
 from parlens.room import RoomManager, SharedMessage, first_blocked_seq  # noqa: E402
 from parlens.room_agents import resolve_targets  # noqa: E402
 from parlens.backends import (  # noqa: E402
@@ -64,9 +64,10 @@ def _stream_lines(response: str, conv: str = "12345678-1234-1234-1234-123456789a
 
 def setUpModule() -> None:
     # Whether OpenCode is installed on this computer must make no difference; a test that needs it says so.
-    patcher = mock.patch("parlens.runner.discover_opencode_path", side_effect=lambda configured=None: configured)
-    patcher.start()
-    unittest.addModuleCleanup(patcher.stop)
+    for module in ("runner", "opencode_backend"):
+        patcher = mock.patch(f"parlens.{module}.discover_opencode_path", side_effect=lambda configured=None: configured)
+        patcher.start()
+        unittest.addModuleCleanup(patcher.stop)
 
 
 def _alive(pid: int) -> bool:
@@ -3404,6 +3405,42 @@ class TestOpenCode(unittest.TestCase):
         with mock.patch.object(self.runner, "_exec_process", return_value=(0, text, "")) as run:
             self.assertEqual(self.runner.list_cli_models("opencode"), ["deepseek/deepseek-chat", "ollama/qwen3:8b", "openrouter/a/b"])
         self.assertIn("--standalone", run.call_args.args[0])
+
+    def test_doctor(self) -> None:
+        import contextlib
+        import io
+
+        from parlens import cli
+
+        models = "deepseek/deepseek-chat\nx/y-free\n"
+
+        def doctor(model: str = "deepseek/deepseek-chat", program: str | None = str(self.program), said: str = models) -> str:
+            self.cfg.opencode_model = model
+            self.program.write_text(model + said, encoding="utf-8")  # another program each time: nothing is remembered
+
+            def process(runner, cmd, *args, **kw):
+                return (0, said, "") if cmd[1] == "models" else self._process(cmd, *args, **kw)
+
+            out = io.StringIO()
+            with mock.patch("parlens.runner.discover_opencode_path", return_value=program), contextlib.redirect_stdout(out), \
+                    mock.patch.object(AgyRunner, "_exec_process", process):
+                cli._check_opencode(self.cfg)
+            return out.getvalue()
+
+        self.assertRegex(doctor(), r"OpenCode CLI  : OK \(.*opencode.exe\)\n                It runs on deepseek/deepseek-chat")
+        self.assertIn("not found (optional", doctor(program=None))
+        self.assertIn("No model is set", doctor(model=""))
+        self.assertIn("is not among its models", doctor(model="gone/model"))
+        self.assertNotIn("among its models", doctor(said=""))  # it didn't say which there are
+        self.assertIn("may learn from", doctor(model="x/y-free"))
+        self.assertNotIn("may learn from", doctor())
+        self.spoil = lambda rules: []
+        self.assertIn("CAN'T BE USED", out := doctor())
+        self.assertIn("this version of OpenCode", out)
+        self.assertNotIn(": OK", out)
+        self.spoil = lambda rules: rules
+        self.cfg.disabled_agents = ["opencode"]
+        self.assertIn("disabled_agents", doctor())
 
     def test_not_asked_along_unless_a_model_is_set(self) -> None:
         import asyncio
@@ -8297,6 +8334,8 @@ class TestRoomMembers(RoomSettingsCase):
         self.assertEqual(plain, '<option value="opus">opus</option><option value="sonnet" selected>sonnet</option>')
         self.assertEqual(short, ["qwen/qwen3:free", "sonnet-5-6", "neon", "gpt-6-luna", "opus"])
         self.assertEqual(free, [True, True, True, True, True, False, False, False, False])
+        for model, is_free in (("a/b:free", True), ("x/free", True), ("a/b-free#high", True), ("opencode/big-pickle", True), ("a/freedom", False)):
+            self.assertEqual(bool(FREE_MODEL_RE.search(model)), is_free, model)  # the same in Python
 
     def test_the_page_knows_who_needs_a_model(self) -> None:
         self.runner.backends["opencode"] = OpenCodeBackend("opencode", self.runner)

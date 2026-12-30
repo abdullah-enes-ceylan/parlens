@@ -2,7 +2,7 @@
 
 > **Your agents talk. You see everything.**
 
-Parlens connects the AI agents on your computer. Claude, Codex and Google Antigravity can hand work to each other, you can talk with all of them in one room, and you see every step live in your browser. It is an MCP server, so Cursor and other MCP clients can hand out work too.
+Parlens connects the AI agents on your computer. Claude, Codex, Google Antigravity and OpenCode can hand work to each other, you can talk with all of them in one room, and you see every step live in your browser. It is an MCP server, so Cursor and other MCP clients can hand out work too.
 
 ![Claude asks Codex whether a customer could be charged twice, Codex looks through the project and answers; then Claude, Codex and Antigravity answer a question in one room](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/parlens.gif)
 
@@ -15,6 +15,7 @@ Parlens connects the AI agents on your computer. Claude, Codex and Google Antigr
 - **Let your agents hand work to each other.** Ask Claude to get a second opinion from Codex, or let Antigravity read a huge log so that Claude doesn't have to. There are ready-made tools for file analysis, critical reviews and searching a whole project.
 - **Ask several at once.** "Ask the others whether this design holds up": each agent looks at the project on its own, and the answers come back under each other.
 - **Talk with all of them in one room.** Write `@codex` or `@all`, and they read each other's answers. Each agent has its own model and its own permissions.
+- **Bring in models of other providers.** With OpenCode, DeepSeek, Qwen, a local model or whatever else you have a key for works along, as one more agent.
 - **See what they do.** Every request, answer and running step appears in the viewer, with time and token counts. You can stop a task with one click.
 - **Give them long tasks.** Tasks can run in the background, so an app that stops waiting after a minute doesn't lose the work.
 - **Keep going when a quota is used up.** Antigravity can switch to another model that you choose.
@@ -24,7 +25,7 @@ Parlens runs on Windows, macOS and Linux. It runs on your own computer and uses 
 
 ![A group room: two agents answered a question, and Codex is writing the test it was asked for](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/room.png)
 
-*A room with all three agents. (Sample data)*
+*A room with Claude, Codex and Antigravity. (Sample data)*
 
 ---
 
@@ -34,6 +35,7 @@ Parlens runs on Windows, macOS and Linux. It runs on your own computer and uses 
 - At least one signed-in agent CLI:
   - [**Google Antigravity CLI (`agy`)**](https://antigravity.google/docs/cli) on your `PATH` (or configured via `agy_path`)
   - [**Claude Code (`claude`)**](https://code.claude.com/docs/en/setup) and/or [**Codex (`codex`)**](https://github.com/openai/codex) — optional alongside `agy` (to hand work to them and for rooms), or without `agy`: `ask_agent`, `analyze_files`, `adversarial_review` and `deep_search` then go to them
+  - [**OpenCode (`opencode`)**](https://opencode.ai/docs/) — for models of other providers, with your own keys; needs version 2 (tried with 2.7.0). See [OpenCode](#opencode)
 - Any MCP client (Claude Desktop, Claude Code, Codex, Cursor, etc.)
 
 ---
@@ -181,7 +183,7 @@ agy mcp add parlens -- /path/to/.venv/bin/python -m parlens
 parlens doctor
 ```
 
-This checks that `agy` works and is signed in, which folders are allowed, whether the `claude` and `codex` CLIs are there and signed in (optional), and whether the running service has the same version and log folder.
+This checks that `agy` works and is signed in, which folders are allowed, whether the `claude` and `codex` CLIs are there and signed in and OpenCode can be used (all optional), and whether the running service has the same version and log folder.
 
 ### 5. Try it
 
@@ -273,9 +275,9 @@ Features included in the viewer:
 | --- | --- |
 | `ask_agy` | Run a synchronous Antigravity task (`plan`, `accept-edits`, or `auto`). |
 | `ask_agy_start` | Start a background task immediately and return `job_id`. |
-| `ask_agent` | Give a task to a chosen agent, `agy`, `claude` or `codex`, and wait for the answer (`plan` by default). Only there when the `claude` or `codex` CLI is installed. |
+| `ask_agent` | Give a task to a chosen agent, `agy`, `claude`, `codex` or `opencode`, and wait for the answer (`plan` by default). Only there when one of the last three is installed. |
 | `ask_agent_start` | The same in the background; returns a `job_id` at once. |
-| `ask_agents` | Put one question to several agents at once and get all their answers (read-only). Asks every installed agent except the calling one, or those named in `agents`. Only there with two or more agents. |
+| `ask_agents` | Put one question to several agents at once and get all their answers (read-only). Asks every installed agent except the calling one (OpenCode only if you have set `opencode_model`), or those named in `agents`. Only there with two or more agents. |
 | `ask_agy_result` | Poll a background job of any agent (waits up to 45s per call). |
 | `ask_agy_cancel` | Cancel a running background job and terminate its process tree. |
 | `ask_agy_list` | List active and recent background jobs. |
@@ -346,17 +348,18 @@ The answer begins with what was sent for review and what was not. Left out are f
 
 The list decides where Parlens starts an agent. How far the agent gets from there depends on the agent and its mode. This is what it can reach outside the folder:
 
-| Mode | Claude | Antigravity | Codex |
-|---|---|---|---|
-| `plan` (read-only) | nothing | nothing | **reads any file you can read** |
-| `accept-edits` | nothing | nothing | **reads any file you can read**, writes to the system's temp folder |
-| `auto` | **reads and writes like you** | **reads and writes like you** | as in `accept-edits` |
+| Mode | Claude | Antigravity | Codex | OpenCode |
+|---|---|---|---|---|
+| `plan` (read-only) | nothing | nothing | **reads any file you can read** | nothing |
+| `accept-edits` | nothing | nothing | **reads any file you can read**, writes to the system's temp folder | nothing |
+| `auto` | **reads and writes like you** | **reads and writes like you** | as in `accept-edits` | **reads and writes like you** |
 
 Tried on Windows with plain requests to read or write a file next to the folder. Exceptions:
 
 - If your own Antigravity settings allow reading everywhere (`read_file(*)`), that still applies.
 - If the folder itself is inside the system's temp folder, Antigravity can reach the rest of that temp folder too.
 - An older Antigravity without the `--settings` option is not limited; `agy update` helps.
+- OpenCode follows a link to another folder (a symbolic link, or a junction on Windows) that lies in the project: through it it can read outside, and with `accept-edits` also write there. In a folder that is part of a repository it reaches the whole repository, so Parlens starts it there only if you have allowed the repository.
 
 So don't count on the list to keep files secret from an agent, and use `auto` only for tasks you would trust with your whole account.
 
@@ -364,6 +367,7 @@ So don't count on the list to keep files secret from an agent, and use `auto` on
 
 - Antigravity runs the hooks and MCP servers in a project's `.agents` folder, read-only too, and has no switch against it. Parlens doesn't start it there and tells you which files are in the way.
 - Claude, when it may change files, runs without the project's `.claude` settings (hooks, permissions, skills). The answer says so.
+- OpenCode would run a project's plugins and MCP servers. Parlens starts it without the project's settings, in every mode. On Windows it would also run a `git.exe` or `rg.exe` that lies in the folder; Parlens then doesn't start it.
 - Claude read-only and Codex don't run any of this.
 
 If you know the project, trust it in Antigravity or Claude Code, or for all of them:
@@ -387,6 +391,7 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
   "agy_path": null,
   "claude_path": null,
   "codex_path": null,
+  "opencode_path": null,
   "allowed_roots": ["~/Projects", "~/Desktop"],
   "disabled_agents": [],
   "default_mode": "plan",
@@ -407,6 +412,7 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
   "room_agy_model": "helium",
   "room_claude_model": "sonnet",
   "room_codex_model": "",
+  "opencode_model": "",
   "room_effort": "medium",
   "room_claude_models": ["fable", "opus", "sonnet"],
   "room_all_first": "agy",
@@ -415,7 +421,7 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
 }
 ```
 
-`agy_path`, `claude_path`, `codex_path`: only needed when `parlens doctor` doesn't find an agent you have installed. Give the full path of its program, on Windows with `/`, e.g. `"codex_path": "D:/Tools/codex/codex.exe"`. Where it is, `where.exe codex` tells you on Windows and `which codex` elsewhere. Then restart your app, and the Parlens service if you use it.
+`agy_path`, `claude_path`, `codex_path`, `opencode_path`: only needed when `parlens doctor` doesn't find an agent you have installed. Give the full path of its program, on Windows with `/`, e.g. `"codex_path": "D:/Tools/codex/codex.exe"`. Where it is, `where.exe codex` tells you on Windows and `which codex` elsewhere. Then restart your app, and the Parlens service if you use it.
 
 `default_effort` / `effort`: reasoning effort (`none|low|medium|high|xhigh|max`). Every agy tool accepts an `effort` argument; `default_effort` applies when it is omitted (`null` = agy's own default). Many agy model ids already carry a level (`gemini-4-carbon-high`), so the bridge swaps that suffix (`gemini-4-carbon-low`) instead of sending a contradicting `--effort`; a level the model family doesn't offer is rejected with the available ones. Without a model, `--effort` is passed to agy.
 
@@ -445,24 +451,34 @@ Changed files: after such a run, the answer lists the files that were added, cha
 
 `room_claude_strict_mcp`: `true` by default: Group Room turns run `claude -p` with `--strict-mcp-config`, so your MCP servers are not loaded for room replies (faster start; the room Claude has only its built-in tools, and a room turn can't start Parlens again and post back into the rooms). Set it to `false` only if the room Claude needs your MCP servers.
 
-Agents can't call each other in circles: a Parlens MCP server that was started by an agent Parlens itself runs (agy, Claude or Codex) refuses to delegate, opens no viewer and offers no room tools. Only the agent you talk to hands out work.
+Agents can't call each other in circles: a Parlens MCP server that was started by an agent Parlens itself runs refuses to delegate, opens no viewer and offers no room tools. Only the agent you talk to hands out work.
 
-Room settings: each agent in a room has its own model, reasoning effort and mode (`plan`, `accept-edits`, `auto`), which you change by clicking the agent, beside the room's messages or above them. A change applies from that agent's next turn (a running turn keeps its settings) and posts a short note to the room, so the other agents see it too. A new room starts with `room_agy_model`, `room_claude_model`, `room_codex_model`, `room_effort` and `default_mode`. These are not model ids on purpose, because model lists change often: `room_agy_model` is matched against `agy models` (`"helium"` picks a `gemini-helium-*` model; if no model matches, the first available one is used and the room says so), and `room_claude_model` / `room_claude_models` are Claude CLI aliases (`sonnet`, `opus`, ...) that always point to the latest model of that family; full model ids also work (e.g. `claude-haiku-5-5`: the CLI does not resolve the `haiku` alias and silently runs its default model instead). If the CLI runs another model than the one picked, the room posts a warning. Claude's settings apply only when rooms run the `claude` CLI; through Claude Desktop (MCP) Desktop decides.
+Room settings: each agent in a room has its own model, reasoning effort and mode (`plan`, `accept-edits`, `auto`), which you change by clicking the agent, beside the room's messages or above them. A change applies from that agent's next turn (a running turn keeps its settings) and posts a short note to the room, so the other agents see it too. A new room starts with `room_agy_model`, `room_claude_model`, `room_codex_model`, `opencode_model`, `room_effort` and `default_mode`. These are not model ids on purpose, because model lists change often: `room_agy_model` is matched against `agy models` (`"helium"` picks a `gemini-helium-*` model; if no model matches, the first available one is used and the room says so), and `room_claude_model` / `room_claude_models` are Claude CLI aliases (`sonnet`, `opus`, ...) that always point to the latest model of that family; full model ids also work (e.g. `claude-haiku-5-5`: the CLI does not resolve the `haiku` alias and silently runs its default model instead). If the CLI runs another model than the one picked, the room posts a warning. Claude's settings apply only when rooms run the `claude` CLI; through Claude Desktop (MCP) Desktop decides.
 
 Names typed with @ in a message (`@codex`, `@all`) decide who gets it; without one, the selected button does. `@claude's` or a mail address is not a mention, and a message sent as a note goes to nobody.
 
-Room members: a room has two or three of agy, Claude and Codex, chosen when it is created; `@all` goes to all of them. The CLI has to be installed (Claude can also answer through Claude Desktop). Agents can join and leave later. One that leaves keeps its settings and its conversation and goes on where it was if it comes back; one that is working or has messages waiting has to finish, or be stopped, first. Rooms from before 2.4 have agy and Claude.
+Room members: a room has two or more of agy, Claude, Codex and OpenCode, chosen when it is created; `@all` goes to all of them. The CLI has to be installed (Claude can also answer through Claude Desktop). Agents can join and leave later. One that leaves keeps its settings and its conversation and goes on where it was if it comes back; one that is working or has messages waiting has to finish, or be stopped, first. Rooms from before 2.4 have agy and Claude.
 
-Turns in a room: each agent runs one turn at a time; a message to an agent that is still working waits (marked "queued" in the room) and its next turn gets all waiting messages at once. Agents don't wait for each other: messages to different agents run in parallel, even when both can change files. Only an `@all` message to agents that can write (`accept-edits` or `auto`) is taken in turns: `room_all_first` (`"agy"` by default, or `"claude"` or `"codex"`) does the work, then the others follow one by one (in the order agy, Claude, Codex), see the replies and are told to check the work and add only what is missing. The order stays the same when the first agent is busy with something else: the others wait. If the first one fails or is cut off, the next one is told so and carries on. An agent in `plan` mode never waits and is never waited for. Each agent's prompt also says what the other agents are working on right now, and who each user message was addressed to.
+Turns in a room: each agent runs one turn at a time; a message to an agent that is still working waits (marked "queued" in the room) and its next turn gets all waiting messages at once. Agents don't wait for each other: messages to different agents run in parallel, even when both can change files. Only an `@all` message to agents that can write (`accept-edits` or `auto`) is taken in turns: `room_all_first` (`"agy"` by default, or `"claude"`, `"codex"` or `"opencode"`) does the work, then the others follow one by one (in the order agy, Claude, Codex, OpenCode), see the replies and are told to check the work and add only what is missing. The order stays the same when the first agent is busy with something else: the others wait. If the first one fails or is cut off, the next one is told so and carries on. An agent in `plan` mode never waits and is never waited for. Each agent's prompt also says what the other agents are working on right now, and who each user message was addressed to.
 
 Group Rooms resume each agent's own session and send only the messages that arrived since that agent's last reply. If the saved session no longer exists, the turn is retried once with a fresh session and the full recent transcript. (Only when the CLI says so: Claude's "No conversation found", agy's `conversation "<id>" not found`. Other errors keep the session and its memory.)
 
 Environment variable overrides are also supported:
 
-- **Paths:** `PARLENS_CONFIG`, `PARLENS_LOG_DIR`, `PARLENS_AGY_PATH`, `PARLENS_CLAUDE_PATH`, `PARLENS_CODEX_PATH`, `PARLENS_DISABLED_AGENTS`, `PARLENS_ALLOWED_ROOTS` (several folders separated by `;` on Windows and `:` elsewhere; replaces the list in the config)
-- **Defaults:** `PARLENS_DEFAULT_MODEL`, `PARLENS_DEFAULT_MODE`, `PARLENS_DEFAULT_EFFORT`, `PARLENS_CALLER_MODEL`, `PARLENS_FALLBACK_MODELS`, `PARLENS_BLOCKED_MODELS`
+- **Paths:** `PARLENS_CONFIG`, `PARLENS_LOG_DIR`, `PARLENS_AGY_PATH`, `PARLENS_CLAUDE_PATH`, `PARLENS_CODEX_PATH`, `PARLENS_OPENCODE_PATH`, `PARLENS_DISABLED_AGENTS`, `PARLENS_ALLOWED_ROOTS` (several folders separated by `;` on Windows and `:` elsewhere; replaces the list in the config)
+- **Defaults:** `PARLENS_DEFAULT_MODEL`, `PARLENS_DEFAULT_MODE`, `PARLENS_DEFAULT_EFFORT`, `PARLENS_CALLER_MODEL`, `PARLENS_FALLBACK_MODELS`, `PARLENS_BLOCKED_MODELS`, `PARLENS_OPENCODE_MODEL`
 - **Viewer and tools:** `PARLENS_VIEWER_ENABLED`, `PARLENS_VIEWER_HOST`, `PARLENS_VIEWER_PORT`, `PARLENS_CHAT_MD`, `PARLENS_ENABLE_NPM`, `PARLENS_ALLOW_AGY_SLASH_COMMANDS`
 - **Rooms:** `PARLENS_ROOM_AGY_MODEL`, `PARLENS_ROOM_CLAUDE_MODEL`, `PARLENS_ROOM_CLAUDE_MODELS`, `PARLENS_ROOM_CODEX_MODEL`, `PARLENS_ROOM_EFFORT`, `PARLENS_ROOM_ALL_FIRST`, `PARLENS_ROOM_CLAUDE_STRICT_MCP`
+
+### OpenCode
+
+[OpenCode](https://opencode.ai) is an agent for the models of many providers: DeepSeek, OpenRouter, Ollama on your own computer and others. You connect them in OpenCode itself (start `opencode`, then `/connect`), and the keys stay there; Parlens never sees them. A new model needs no update of Parlens: the list in a room comes from `opencode models`.
+
+- **Choosing a model.** Parlens doesn't run OpenCode on a model that nobody chose. Choose one in the room's settings, name it in your request ("ask OpenCode with deepseek/deepseek-chat"), or set `opencode_model` in the config, e.g. `"opencode_model": "deepseek/deepseek-chat"`. Only with that setting does `ask_agents` ask OpenCode along with the others. Some models can be told how much to think, with an ending such as `#high`.
+- **Free models** have tight limits, and some providers learn from what they are sent. The room's settings and `parlens doctor` say so when the name of the model shows that it is free. Better don't use them for private code.
+- **Read-only** (`plan`) is enforced by OpenCode with rules that Parlens gives it: it can read and search files, but not change them, run commands, use the web, MCP tools or helpers of its own, nor open `.env` files (a search can still show a line of one that git doesn't ignore). It can't use git; for a review Parlens hands over the changes. With `accept-edits` it can also change files, but nothing in `.git`, and still runs no commands. `auto` has no limits.
+- **If OpenCode changes.** OpenCode leaves out settings it doesn't know without a word, and then these limits would be gone. So Parlens first asks each version of OpenCode which rules are in force, and doesn't start it if they aren't the right ones.
+- The project's `AGENTS.md` (or `CLAUDE.md`) is read. Your own OpenCode settings count too: your providers, and the plugins and MCP servers you have set up there start with it.
 
 ### Upgrading from agy-lens
 
@@ -534,4 +550,4 @@ See [CONTRIBUTING.md](https://github.com/abdullah-enes-ceylan/parlens/blob/main/
 
 MIT (see the `LICENSE` file in the package).
 
-The viewer bundles the fonts [Geist](https://github.com/vercel/geist-font), [Figtree](https://github.com/erikdkennedy/figtree) and [Rubik](https://github.com/googlefonts/rubik) (SIL Open Font License) and agent icons from [lobe-icons](https://github.com/lobehub/lobe-icons) (MIT). The Claude, Codex, Antigravity and Cursor names and logos are trademarks of their owners and are used only to show which app wrote a message. Parlens is an independent project, not affiliated with or endorsed by them.
+The viewer bundles the fonts [Geist](https://github.com/vercel/geist-font), [Figtree](https://github.com/erikdkennedy/figtree) and [Rubik](https://github.com/googlefonts/rubik) (SIL Open Font License) and agent icons from [lobe-icons](https://github.com/lobehub/lobe-icons) (MIT). The Claude, Codex, Antigravity, OpenCode and Cursor names and logos are trademarks of their owners and are used only to show which app wrote a message. Parlens is an independent project, not affiliated with or endorsed by them.

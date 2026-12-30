@@ -27,6 +27,9 @@ if TYPE_CHECKING:
 
 Rule = dict[str, str]
 
+# As far as their names say it; the page has the same (FREE_MODEL_RE in web/rooms.js).
+FREE_MODEL_RE = re.compile(r"(?:^|[-_:/ ])free(?:$|[#:])|/big-pickle\b", re.I)
+
 
 def _allow(action: str, resource: str = "*") -> Rule:
     return {"action": action, "resource": resource, "effect": "allow"}
@@ -265,7 +268,7 @@ class OpenCodeBackend(Backend):
         folder = req.folder
         assert folder is not None
         if req.mode != "auto":
-            self._check_rules()
+            self.check_rules()
         # --standalone: else it leaves a server running that has other settings.
         cmd = [self.path, "run", "--standalone", "--format", "json", "--agent", f"parlens-{req.mode}"]
         model = req.model or self.default_model()
@@ -289,7 +292,7 @@ class OpenCodeBackend(Backend):
         except ValueError as e:
             raise BridgeError(f"`opencode {' '.join(args[:2])}` failed: {truncate(str(e), 300)}") from None
 
-    def _check_rules(self) -> None:
+    def check_rules(self) -> None:
         """Refuse to go on unless OpenCode says that our agents have our rules."""
         try:
             stat = Path(self.path).stat()

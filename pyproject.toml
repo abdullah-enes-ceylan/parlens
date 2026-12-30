@@ -5,14 +5,14 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "parlens"
 dynamic = ["version"]
-description = "Let Claude, Codex and Google Antigravity hand work to each other over MCP, talk with all of them in one room, and watch every step in a live local viewer."
+description = "Let Claude, Codex, Google Antigravity and OpenCode hand work to each other over MCP, talk with all of them in one room, and watch every step in a live local viewer."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE", "src/parlens/fonts/OFL*.txt", "src/parlens/icons/LICENSE.txt"]
 authors = [
     { name = "Abdullah Enes Ceylan" },
 ]
-keywords = ["mcp", "claude", "codex", "antigravity", "ai", "agents", "bridge", "viewer"]
+keywords = ["mcp", "claude", "codex", "antigravity", "opencode", "ai", "agents", "bridge", "viewer"]
 classifiers = [
     "Development Status :: 4 - Beta",
     "Intended Audience :: Developers",

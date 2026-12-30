@@ -8,9 +8,9 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from .backends import AGENT_NAMES
-from .commands import REVIEW_CHANGES, REVIEW_PLAN, ask_others_text, review_text
+from .commands import ANY_AGENT, REVIEW_CHANGES, REVIEW_PLAN, ask_others_text, review_text
 
-AgentOrNote = Annotated[str, Field(description="Who does it: agy, claude or codex. Or a note, in quotes")]
+AgentOrNote = Annotated[str, Field(description=f"Who does it: {ANY_AGENT}. Or a note, in quotes")]
 
 
 def _who(said: str, agents: list[str]) -> list[str]:
