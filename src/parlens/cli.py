@@ -321,13 +321,17 @@ def client_setup(python_exe: str, config: str | None, app_path: str | None = Non
     ]
     if config:
         codex.append(f"env = {{ PARLENS_CONFIG = {toml(config)} }}")
-    env_arg = f'-e PARLENS_CONFIG="{config}" ' if config else ""
+    from .runner import terminal_line
+
+    start = ["parlens", "--", python_exe, "-m", "parlens"]
+    names = [f"PARLENS_CONFIG={config}"] if config else []
     return [
-        ("Claude Code (run this in a terminal):", f'claude mcp add -s user parlens {env_arg}-- "{python_exe}" -m parlens'),
+        ("Claude Code (run this in a terminal):", terminal_line(
+            ["claude", "mcp", "add", "-s", "user", *start[:1], *(a for n in names for a in ("-e", n)), *start[1:]])),
         ("Codex (add to ~/.codex/config.toml):", "\n".join(codex)),
         (
             "Antigravity CLI (run this in a terminal; it lets agy hand work to Claude and Codex):",
-            f'agy mcp add {env_arg.replace("-e ", "--env ", 1)}parlens -- "{python_exe}" -m parlens',
+            terminal_line(["agy", "mcp", "add", *(a for n in names for a in ("--env", n)), *start]),
         ),
         (
             "Claude Desktop (claude_desktop_config.json), Cursor (~/.cursor/mcp.json) and most other MCP clients:",

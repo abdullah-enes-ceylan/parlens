@@ -2063,6 +2063,33 @@ class TestAutostart(unittest.TestCase):
         command.assert_called_once()
 
 
+class TestConnectSigns(unittest.TestCase):
+    def test_signs_that_a_cmd_file_would_run(self) -> None:
+        from dataclasses import replace
+
+        from parlens import connect
+        from parlens.config import ConfigError
+
+        for program, config, refused in (
+            ("C:/npm/codex.CMD", "C:/R&D/c.json", True), ("C:/npm/codex.cmd", "C:/%PATH%/c.json", True), ("codex.bat", 'a"b', True),
+            ("C:/npm/codex.cmd", "C:/Program Files (x86)/it's/c.json", False), ("C:/codex.exe", "C:/R&D/c.json", False),
+        ):
+            app = replace(connect.APPS["codex"], program=lambda program=program: program)
+            entry = {"command": "py.exe", "args": ["-m", "parlens"], "env": {"PARLENS_CONFIG": config}}
+            with self.subTest(program=program, config=config), mock.patch("parlens.connect._backup"), \
+                    mock.patch("parlens.connect._codex_options"), mock.patch("parlens.connect._call") as call:
+                if refused:
+                    with self.assertRaisesRegex(ConfigError, "parlens init"):
+                        connect._add(app, Path("x"), "parlens", entry)
+                else:
+                    connect._add(app, Path("x"), "parlens", entry)
+                self.assertEqual(call.called, not refused)
+        claude = replace(connect.APPS["claude"], program=lambda: "claude.cmd")
+        with mock.patch("parlens.connect._call") as call, self.assertRaises(ConfigError):  # before the old entry is taken out
+            connect._add(claude, Path("x"), "parlens", {"command": "py", "args": []}, {"command": "old", "env": {"KEY": "a&b"}})
+        call.assert_not_called()
+
+
 class TestConnect(unittest.TestCase):
     """`parlens connect`. The CLIs of the apps are stand-ins that change the files like the real ones."""
 
@@ -4330,6 +4357,16 @@ class TestWatchdog(unittest.TestCase):
                 rc, out, _ = exec_stream([python, "-c", code], self.root, label="agy", answered=lambda: answered)
                 self.assertEqual((rc == 0, out.strip()), (answered, "answer"))
 
+    def test_a_helper_does_not_leave_its_child_running(self) -> None:
+        pid_file = self.root / "pid"
+        child = f"import os, pathlib, time; pathlib.Path({str(pid_file)!r}).write_text(str(os.getpid())); time.sleep(60)"
+        helper = f"import subprocess, sys; subprocess.Popen([sys.executable, '-c', {child!r}])"  # it ends, the child keeps the output
+        python = getattr(sys, "_base_executable", None) or sys.executable
+        with self.assertRaisesRegex(BridgeError, "Timeout"):
+            self.runner._exec_process([python, "-c", helper], self.root, 4)
+        self.assertTrue(pid_file.is_file(), "the child did not start")
+        self.assertTrue(_wait_for(lambda: not _alive(int(pid_file.read_text()))), "the child kept running")
+
     def test_shared_exec_stream_stdin_and_cancel(self) -> None:
         from parlens.runner import exec_stream
 
@@ -5077,8 +5114,9 @@ class TestConfigSafety(unittest.TestCase):
                 self.assertEqual(set(texts), {"Claude Code", "Codex", "Antigravity CLI", "Claude Desktop"})
                 # agy takes its own flags only before the name, and the command after "--".
                 agy = texts["Antigravity CLI"]
-                self.assertTrue(agy.endswith(f'parlens -- "{python}" -m parlens'), agy)
-                self.assertEqual("--env PARLENS_CONFIG=" in agy.split(" parlens -- ")[0], bool(config))
+                self.assertIn(" parlens -- ", agy)
+                self.assertTrue(agy.endswith("-m parlens"), agy)
+                self.assertEqual("PARLENS_CONFIG=" in agy.split(" parlens -- ")[0], bool(config))
                 codex = tomllib.loads(texts["Codex"])["mcp_servers"]["parlens"]
                 self.assertGreater(codex.pop("tool_timeout_sec"), 600)  # Codex's default is 60 s
                 self.assertEqual(codex, json.loads(texts["Claude Desktop"])["mcpServers"]["parlens"])
@@ -5088,6 +5126,40 @@ class TestConfigSafety(unittest.TestCase):
         rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj))
         self.assertEqual(rc, 0, out)
         self.assertIn("[mcp_servers.parlens]", out)
+
+    def test_commands_to_paste_arrive_as_they_are_meant(self) -> None:
+        from parlens.cli import client_setup
+        from parlens.runner import terminal_line
+
+        show = self.root / "show.py"
+        show.write_text("import json, sys; print(json.dumps(sys.argv[1:]))", encoding="utf-8")
+        paths = ["C:/code/Enes\u2019in projesi", "C:/x\u2019; echo HERE; \u2018", "a'b \u201a \u201b", "C:/a $HOME `whoami` $(whoami)", 'say "hi" & more']
+
+        def paste(line: str) -> list[str]:
+            if sys.platform == "win32":  # from a file with a mark: input would arrive in the console's old encoding
+                file = self.root / "paste.ps1"
+                file.write_text(line, encoding="utf-8-sig")
+                cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "Bypass", "-File", str(file)]
+            else:
+                cmd = ["sh", "-c", line]
+            done = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL, timeout=60)
+            self.assertEqual(done.returncode, 0, done.stderr)
+            return json.loads(done.stdout)
+
+        if sys.platform == "win32":
+            paths.pop()  # Windows PowerShell drops double quotes; no file name can have them there
+            for bad in ("a\nb", "a\rb", "a\0b"):
+                with self.assertRaises(ValueError):
+                    terminal_line(["x", bad])
+        else:
+            paths.append("a\nb")
+        self.assertEqual(paste(terminal_line([sys.executable, str(show), *paths])), paths)
+        for odd in paths[:4]:
+            claude, _, agy, _ = (text for _, text in client_setup(odd, odd))
+            for text in (claude, agy):  # the words after the program's own name
+                with self.subTest(text):
+                    words = paste(terminal_line([sys.executable, str(show)]) + " " + text.partition(" ")[2])
+                    self.assertEqual((words[-3:], f"PARLENS_CONFIG={odd}" in words), ([odd, "-m", "parlens"], True))
 
     def test_doctor_says_what_is_wrong(self) -> None:
         fake = self.proj / "agy.exe"
@@ -6335,6 +6407,9 @@ class TestViewerStoreAndHTTP(unittest.TestCase):
         good_host = {"Host": f"127.0.0.1:{port}"}
         json_hdr = {"Content-Type": "application/json"}
         try:
+            # Another site can't read an answer, but its request would start agents to list their models.
+            for site, status in (("cross-site", 403), ("same-site", 403), ("same-origin", 200), ("none", 200)):
+                self.assertEqual(call("GET", {**good_host, "Sec-Fetch-Site": site}), status, site)
             # DNS rebinding: foreign Host header is refused even for reads.
             self.assertEqual(call("GET", {"Host": f"evil.example:{port}"}), 403)
             self.assertEqual(call("GET", {"Host": f"localhost:{port}"}), 200)

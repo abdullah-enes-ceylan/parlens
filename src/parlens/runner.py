@@ -300,8 +300,12 @@ def terminal_line(args: list[str]) -> str:
     """A command to paste into a terminal: PowerShell on Windows, a POSIX shell elsewhere."""
     if not IS_WINDOWS:
         return shlex.join(args)
-    # PowerShell: single quotes are literal; "&" runs a quoted program.
-    quoted = [a if re.fullmatch(r"[\w:.\\/-]+", a) else "'" + a.replace("'", "''") + "'" for a in args]
+    if any(c in a for a in args for c in "\r\n\0"):  # no path has them there
+        raise ValueError("a line break can't be pasted")
+    # PowerShell: single quotes are literal; "&" runs a quoted program. The curved ones end a text as well.
+    quoted = [
+        a if re.fullmatch(r"[\w:.\\/=-]+", a) else "'" + re.sub("['\u2018-\u201b]", lambda m: m[0] * 2, a) + "'" for a in args
+    ]
     return ("& " if quoted[0].startswith("'") else "") + " ".join(quoted)
 
 
@@ -1023,7 +1027,7 @@ class AgyRunner:
     ) -> tuple[int, str, str]:
         """Run subprocess via Popen so it can be cancelled cleanly from another thread."""
         try:
-            proc = subprocess.Popen(
+            proc = start_tracked(
                 cmd,
                 cwd=cwd,
                 stdin=subprocess.DEVNULL,
@@ -1042,6 +1046,7 @@ class AgyRunner:
             with job.lock:
                 if job.cancelled:
                     kill_process_tree(proc)
+                    let_go(proc)
                     raise BridgeError("Job was cancelled before start.")
                 job.proc = proc
 
@@ -1055,6 +1060,7 @@ class AgyRunner:
                 pass
             raise BridgeError(f"Timeout: agy did not finish within {timeout_s}s.") from None
         finally:
+            let_go(proc)
             if job is not None:
                 with job.lock:
                     job.proc = None

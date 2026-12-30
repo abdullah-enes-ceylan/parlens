@@ -4541,6 +4541,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         for name, value in (headers or {}).items():
             self.send_header(name, value)
         self.send_header("Connection", "close")
@@ -4552,6 +4553,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Type", content_type)
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "public, max-age=604800, immutable")
         self.send_header("Connection", "close")
@@ -4647,6 +4649,13 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         path = parsed.path
         store = self.server.store
 
+        # A page from elsewhere can't read the answers, but asking for them starts programs, such as an agent
+        # that lists its models. (Browsers say where a request comes from; other programs don't.)
+        if path.startswith(("/api/", "/events")) and self.headers.get("Sec-Fetch-Site", "").strip().lower() not in (
+            "", "same-origin", "none"
+        ):
+            self._reject("request from another site")
+            return
         if path in ("/", "/index.html"):
             nonce = secrets.token_urlsafe(16)
             page = HTML_PAGE.replace("__PARLENS_TOKEN__", html.escape(self.server.token or "", quote=True), 1)
