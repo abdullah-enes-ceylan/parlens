@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import io
 import json
 import os
 import random
@@ -26,7 +28,10 @@ _SRC = Path(__file__).resolve().parents[1] / "src"
 if not os.environ.get("PARLENS_TEST_INSTALLED") and str(_SRC) not in sys.path:
     sys.path.insert(0, str(_SRC))
 
+import parlens  # noqa: E402
+from parlens import cli  # noqa: E402
 from parlens.config import BridgeConfig, load_config  # noqa: E402
+from parlens.live import LiveBoard  # noqa: E402
 from parlens.npm_tools import extract_local_urls  # noqa: E402
 from parlens.opencode_backend import FREE_MODEL_RE, SESSION_LIMIT, OpenCodeBackend  # noqa: E402
 from parlens.room import RoomManager, SharedMessage, first_blocked_seq  # noqa: E402
@@ -68,6 +73,10 @@ def setUpModule() -> None:
         patcher = mock.patch(f"parlens.{module}.discover_opencode_path", side_effect=lambda configured=None: configured)
         patcher.start()
         unittest.addModuleCleanup(patcher.stop)
+    # No test asks PyPI.
+    patcher = mock.patch("parlens.updates.urlopen", side_effect=OSError("no network in the tests"))
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def _alive(pid: int) -> bool:
@@ -274,6 +283,335 @@ def fake_exec_stream(events, seen=None, rc=0, err="", raise_exc=None):
             raise raise_exc
         return rc, "".join(lines), err
     return _run
+
+
+def _listing(*versions: str, **changes: dict) -> dict:
+    """PyPI's list of files; `changes`: more fields for a version, with _ for each dot in its name."""
+    return {"files": [
+        {"filename": name, "yanked": False, "requires-python": ">=3.11", **changes.get("v" + v.replace(".", "_"), {})}
+        for v in versions for name in (f"parlens-{v}-py3-none-any.whl", f"parlens-{v}.tar.gz")
+    ]}
+
+
+class TestUpdates(unittest.TestCase):
+    """Parlens says when a newer version is out, and installs it only when the user asks."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.logs = self.root / "logs"
+        self.logs.mkdir()
+
+    def test_which_version_is_newer(self) -> None:
+        from parlens.updates import newest
+
+        for have, listed, want in (
+            ("3.5.2", ["3.5.1", "3.5.2"], None), ("3.5.2", ["3.5.10", "3.5.9"], "3.5.10"), ("4.0.0", ["3.9.9"], None),
+            ("3.5.2", ["4.0.0b1", "4.0.0rc1"], None),  # a trial version only for whoever has one
+            ("4.0.0b1", ["4.0.0b2", "3.5.2"], "4.0.0b2"), ("4.0.0b2", ["4.0.0b10", "4.0.0"], "4.0.0"), ("4.0.0rc1", ["4.0.0b9"], None),
+            ("something", ["4.0.0"], None),
+        ):
+            with self.subTest(have=have, listed=listed):
+                self.assertEqual(newest(_listing(*listed), have), want)
+        listing = _listing(
+            "4.0.0", "4.0.1", "4.0.2", v4_0_1={"yanked": "broken"}, v4_0_2={"requires-python": f">=3.{sys.version_info[1] + 1}"})
+        self.assertEqual(newest(listing, "3.5.2"), "4.0.0")
+        for odd in (None, [], "x", {}, {"files": None}, {"files": [None, 1, {}, {"filename": 5}, {"filename": "parlens-9.9.9;calc-py3-none-any.whl"},
+                    {"filename": "parlens-9.9.9.tar.gz"}, {"filename": "other-9.9.9-py3-none-any.whl"}, {"filename": "parlens-9.9.9-py3-none-any.whl\n"}]}):
+            self.assertIsNone(newest(odd, "3.5.2"), odd)
+
+    def _board(self, enabled: bool = True):
+        from parlens.updates import UpdateBoard
+
+        board = UpdateBoard(self.logs, enabled)
+        return board
+
+    def _settled(self, board, now: float) -> dict:
+        board.snapshot(now)
+        self.assertTrue(_wait_for(lambda: not board._asking))
+        return board.snapshot(now)
+
+    def test_pypi_is_asked_once_a_day(self) -> None:
+        now = time.time()
+        with mock.patch("parlens.updates.ask_pypi", return_value=_listing("99.0.0")) as ask, \
+             mock.patch("parlens.updates.installation", return_value=mock.Mock(show="parlens update", own=False)):
+            said = self._settled(self._board(), now)
+            self.assertEqual((said["newer"], said["command"]), ("99.0.0", "parlens update"))
+            self.assertEqual(said["current"], parlens.__version__)
+            self.assertEqual(self._board().snapshot(now + 3600)["newer"], "99.0.0")  # also after a restart
+            self.assertEqual(ask.call_count, 1)
+            self._settled(self._board(), now + 90_000)
+            self.assertEqual(ask.call_count, 2)
+            self._settled(self._board(), now - 90_000)  # the clock was wrong
+            self.assertEqual(ask.call_count, 3)
+            with mock.patch("parlens.updates.__version__", "99.0.0"):  # updated meanwhile
+                self.assertIsNone(self._board().snapshot(now - 90_000)["newer"])
+
+    def test_no_answer_changes_nothing(self) -> None:
+        now = time.time()
+        with mock.patch("parlens.updates.installation", return_value=mock.Mock(show="parlens update", own=False)):
+            with mock.patch("parlens.updates.ask_pypi", return_value=_listing("99.0.0")):
+                self._settled(self._board(), now)
+            board = self._board()
+            with mock.patch("parlens.updates.ask_pypi", side_effect=OSError("offline")) as ask:
+                self.assertEqual(self._settled(board, now + 90_000)["newer"], "99.0.0")
+                self._settled(board, now + 90_100)
+                self.assertEqual(ask.call_count, 1)
+                self._settled(board, now + 94_000)
+                self.assertEqual(ask.call_count, 2)
+            for text in ("", "[]", "{", '{"asked_at": "x", "newer": 5}', '{"asked_at": NaN, "newer": "<b>"}'):
+                (self.logs / "update.json").write_text(text, encoding="utf-8")
+                with mock.patch("parlens.updates.ask_pypi", side_effect=OSError("offline")):
+                    self.assertIsNone(self._settled(self._board(), now)["newer"], text)
+
+    def test_it_can_be_turned_off(self) -> None:
+        with mock.patch("parlens.updates.ask_pypi") as ask:
+            self.assertIsNone(self._board(enabled=False).snapshot()["newer"])
+            with mock.patch("parlens.updates.installation", return_value=mock.Mock(own=True)):  # a checkout has no version to update to
+                self.assertIsNone(self._board().snapshot()["newer"])
+            time.sleep(0.05)
+            ask.assert_not_called()
+        for value, want in (("0", False), ("1", True)):
+            with mock.patch.dict(os.environ, {"PARLENS_CHECK_UPDATES": value, "PARLENS_LOG_DIR": str(self.logs)}):
+                self.assertIs(load_config().check_updates, want)
+
+    def test_the_question_says_nothing_about_the_user(self) -> None:
+        from parlens import updates
+
+        answer = mock.MagicMock()
+        answer.__enter__.return_value.read.return_value = json.dumps(_listing("4.0.0")).encode()
+        with mock.patch("parlens.updates.urlopen", return_value=answer) as opened:
+            self.assertEqual(updates.newest(updates.ask_pypi(), "3.5.2"), "4.0.0")
+        request = opened.call_args.args[0]
+        self.assertEqual((request.full_url, request.get_method(), request.data), ("https://pypi.org/simple/parlens/", "GET", None))
+        self.assertEqual({k.lower(): v for k, v in request.header_items()}, {"accept": "application/vnd.pypi.simple.v1+json", "user-agent": "parlens"})
+
+    def _installed(self, *files: str, installer: str = "pip", url: str | None = None, pip: bool = True, version: str = "4.0.1"):
+        """What installation() says for a prefix with these files."""
+        from parlens import updates
+
+        prefix = Path(tempfile.mkdtemp(dir=self.root))
+        for name in files:
+            (prefix / name).write_text("x", encoding="utf-8")
+        dist = mock.Mock()
+        dist.read_text.side_effect = lambda name: {"INSTALLER": installer + "\n", "direct_url.json": url}[name]
+        dist.locate_file.side_effect = lambda name: Path(updates.__file__).parents[1] / name
+        with mock.patch("parlens.updates.distribution", return_value=dist), mock.patch("sys.prefix", str(prefix)), \
+             mock.patch("parlens.updates.find_spec", return_value=object() if pip else None), \
+             mock.patch("parlens.updates.find_program", side_effect=lambda name: f"/bin/{name}"), \
+             mock.patch("parlens.updates.getusersitepackages", return_value=str(self.root / "user")):
+            return updates.installation(version)
+
+    def test_how_it_was_installed(self) -> None:
+        from parlens import updates
+
+        how = self._installed()
+        self.assertEqual(how.run[1:], ["-m", "pip", "install", "--disable-pip-version-check", "--no-input", "parlens==4.0.1"])
+        self.assertIn("parlens", how.show)
+        self.assertTrue(how.show.endswith(" -m parlens update" if sys.platform == "win32" else " update"))
+        self.assertEqual(self._installed("pipx_metadata.json").run, ["/bin/pipx", "upgrade", "parlens"])
+        self.assertEqual(self._installed("pipx_metadata.json", version="4.1.0b1").run, ["/bin/pipx", "upgrade", "parlens", "--pip-args=--pre"])
+        self.assertEqual(self._installed("uv-receipt.toml", installer="uv").run, ["/bin/uv", "tool", "upgrade", "parlens"])
+        for how in (self._installed(installer="uv", pip=False), self._installed(installer="conda"), self._installed(pip=False)):
+            self.assertEqual((how.run, how.show, how.own), (None, None, False))
+        self.assertTrue(self._installed(url='{"dir_info": {"editable": true}}').own)
+        with mock.patch("parlens.updates.distribution", side_effect=updates.PackageNotFoundError):
+            self.assertTrue(updates.installation("4.0.1").own)
+        with mock.patch("sys.base_prefix", "elsewhere"):  # a virtual environment may be changed, the system's Python not
+            self.assertIsNotNone(self._installed().run)
+        system = self.root / "stdlib"
+        system.mkdir()
+        (system / "EXTERNALLY-MANAGED").write_text("", encoding="utf-8")
+        with mock.patch("parlens.updates.get_path", return_value=str(system)), mock.patch("parlens.updates._in_venv", return_value=False):
+            self.assertIsNone(self._installed().run)
+
+    @unittest.skipUnless(sys.platform == "win32", "only Windows locks a program that runs")
+    def test_a_running_parlens_exe_is_seen_before_pip_starts(self) -> None:
+        from parlens import updates
+
+        program = self.root / "parlens.exe"
+        shutil.copyfile(Path(os.environ["SystemRoot"]) / "System32" / "ping.exe", program)
+        (self.root / "a.py").write_text("", encoding="utf-8")
+        dist = mock.Mock(files=[Path("parlens.exe"), Path("a.py"), Path("gone.exe")], locate_file=lambda f: self.root / f)
+        with mock.patch("parlens.updates.distribution", return_value=dist):
+            self.assertEqual(updates.locked_programs(), [])
+            running = subprocess.Popen([str(program), "-n", "30", "127.0.0.1"], stdout=subprocess.DEVNULL)
+            try:
+                self.assertEqual(updates.locked_programs(), [program])
+            finally:
+                running.kill()
+                running.wait()
+
+    def test_update_touches_nothing_while_a_program_is_locked(self) -> None:
+        for typed, said in ((True, "parlens update"), (False, "Quit the apps")):
+            with mock.patch("parlens.updates.locked_programs", return_value=[Path("C:/x/parlens.exe")]), \
+                 mock.patch("parlens.updates._through_exe", return_value=typed):
+                code, out, started = self._update()
+            self.assertEqual((code, started), (1, []))
+            self.assertIn(said, out)
+            self.assertIn("parlens.exe", out)
+
+    def test_update_repairs_what_pip_broke(self) -> None:
+        code, out, started = self._update(rc=1, after="")
+        self.assertEqual(code, 1)
+        self.assertEqual(started[-2][-3:], ["--force-reinstall", "--no-deps", "parlens==3.5.2"])
+        self.assertEqual(started[-1], ["-m", "parlens", "--version"])
+        self.assertNotIn(["-m", "parlens", "service", "restart"], started)
+        self.assertIn("parlens==3.5.2", out)  # it didn't help either: what the user can do
+
+    def _update(self, *args: str, have: str = "3.5.2", listed=("4.0.0",), rc: int = 0, after: str = "4.0.0", running: str | None = "3.5.2", live=()):
+        """Runs `parlens update` with stand-ins; gives back (exit code, what it printed, the programs it started)."""
+        from parlens import updates
+
+        started: list[list[str]] = []
+
+        def run(cmd, **kw):
+            self.assertEqual(Path(kw["cwd"]), self.logs)  # not a project's folder, which could hold a pip.py
+            started.append([str(c) for c in cmd[1:]])
+            if "--version" in cmd:
+                return subprocess.CompletedProcess(cmd, 0, f"parlens {after}\n", "")
+            return subprocess.CompletedProcess(cmd, rc if "pip" in cmd else 0, "", "ERROR: disk full" if rc else "")
+
+        if live:
+            LiveBoard(self.logs / "live").publish("9-abc", [{"turn_id": "t", "agent": "claude"}], [])
+        health = {"service": True, "version": running} if running else None
+        out = io.StringIO()
+        with mock.patch("parlens.updates.load_config", return_value=BridgeConfig(log_dir=self.logs)), mock.patch("parlens.updates.__version__", have), \
+             mock.patch("parlens.updates.ask_pypi", side_effect=listed if isinstance(listed, Exception) else None, return_value=None if isinstance(listed, Exception) else _listing(*listed)), \
+             mock.patch("parlens.updates.installation", side_effect=lambda v: updates.Installation(["py", "-m", "pip", v], "parlens update")), \
+             mock.patch("parlens.updates.subprocess.run", side_effect=run), mock.patch("parlens.updates.commands_state", return_value="none"), \
+             mock.patch("parlens.service.ServiceClient.health", return_value=health), contextlib.redirect_stdout(out):
+            code = cli.main(["update", *args])
+        return code, out.getvalue(), started
+
+    def test_update_installs_checks_and_restarts(self) -> None:
+        code, out, started = self._update()
+        self.assertEqual((code, started), (0, [["-m", "pip", "4.0.0"], ["-m", "parlens", "--version"], ["-m", "parlens", "service", "restart"]]))
+        self.assertIn("3.5.2", out)
+        self.assertIn("Restart", out)
+        self.assertEqual(self._update(running=None)[2][-1], ["-m", "parlens", "--version"])  # no service: none is started
+
+    def test_update_leaves_the_old_one_running_if_it_fails(self) -> None:
+        code, out, started = self._update(rc=1, after="3.5.2")
+        self.assertEqual((code, len(started)), (1, 2))
+        self.assertIn("disk full", out)
+        self.assertIn("3.5.2", out)
+        code, out, started = self._update(after="3.5.2")  # pip said yes and did nothing
+        self.assertEqual((code, len(started)), (1, 2))
+
+    def test_update_has_nothing_to_do(self) -> None:
+        code, out, started = self._update(have="4.0.0", running="4.0.0")
+        self.assertEqual((code, started), (0, []))
+        code, out, started = self._update(have="4.0.0", running="3.5.2")  # installed by hand, the service is still the old one
+        self.assertEqual((code, started), (0, []))
+        self.assertIn("service restart", out)
+        code, out, started = self._update(listed=OSError("no route"))
+        self.assertEqual((code, started), (1, []))
+        self.assertIn("no route", out)
+
+    def _ready(self, **how):
+        """A board that knows a newer version; `how`: what installation() says."""
+        from parlens import updates
+
+        said = updates.Installation(**{"run": ["pip"], "show": "parlens update", **how})
+        patcher = mock.patch("parlens.updates.installation", return_value=said)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        (self.logs / "update.json").write_text(json.dumps({"asked_at": time.time(), "newer": "99.0.0"}), encoding="utf-8")
+        return self._board()
+
+    def test_the_page_starts_an_update_in_a_process_of_its_own(self) -> None:
+        board = self._ready()
+        self.assertEqual((board.snapshot()["can"], board.snapshot()["run"]), (True, None))
+        with mock.patch("parlens.updates.subprocess.Popen") as popen, mock.patch.dict(os.environ, {"PARLENS_NESTED": "1"}):
+            board.start(self.root / "config.json")
+            with self.assertRaises(BridgeError) as cm:  # a second click
+                board.start(None)
+        self.assertEqual((cm.exception.code, popen.call_count), ("update_running", 1))
+        cmd, kw = popen.call_args.args[0], popen.call_args.kwargs
+        self.assertEqual(cmd[1:], ["-m", "parlens", "update", "--for-page"])
+        self.assertEqual((Path(kw["cwd"]), kw["env"]["PARLENS_CONFIG"]), (self.logs, str(self.root / "config.json")))
+        self.assertNotIn("PARLENS_NESTED", kw["env"])
+        self.assertTrue(kw.get("start_new_session") or kw.get("creationflags"))  # it outlives the service, which it restarts
+        self.assertEqual(self._board().snapshot()["run"]["state"], "working")  # the restarted service knows it too
+        with mock.patch("parlens.updates.time.time", return_value=time.time() + 7200):
+            self.assertIsNone(self._board().snapshot()["run"])  # that one died without a word
+
+    def test_the_page_can_not_start_every_update(self) -> None:
+        for how, code in (({"run": None}, "update_other"), ({"own": True}, "update_none")):
+            with self.subTest(code=code), mock.patch("parlens.updates.subprocess.Popen") as popen, self.assertRaises(BridgeError) as cm:
+                self._ready(**how).start(None)
+            self.assertEqual((cm.exception.code, popen.call_count), (code, 0))
+        board = self._ready()
+        LiveBoard(self.logs / "live").publish("9-abc", [{"turn_id": "t", "agent": "claude"}], [])
+        with mock.patch("parlens.updates.subprocess.Popen") as popen, self.assertRaises(BridgeError) as cm:
+            board.start(None)
+        self.assertEqual((cm.exception.code, popen.call_count), ("update_busy", 0))
+        LiveBoard(self.logs / "live").withdraw("9-abc")
+        with mock.patch("parlens.updates.subprocess.Popen", side_effect=OSError("no memory")), self.assertRaises(BridgeError):
+            board.start(None)
+        self.assertEqual(board.snapshot()["run"]["state"], "failed")
+
+    def test_the_page_hears_how_it_went(self) -> None:
+        for options, state, said in (({}, "done", ""), ({"rc": 1, "after": "3.5.2"}, "failed", "disk full"), ({"live": True}, "failed", "agents are working")):
+            with self.subTest(state=state, said=said):
+                code, out, _ = self._update("--for-page", **options)
+                run = json.loads((self.logs / "update-run.json").read_text(encoding="utf-8"))
+                self.assertEqual((run["state"], code), (state, 0 if state == "done" else 1))
+                self.assertIn(said, run["text"])
+                self.assertEqual(out, "")
+
+    def test_only_the_page_itself_starts_an_update(self) -> None:
+        runner = AgyRunner(BridgeConfig(log_dir=self.logs, allowed_roots=[self.root]))
+        self.addCleanup(runner.cleanup_all)
+        srv = start_viewer_in_background(ViewerStore(self.logs), runner=runner, port=0, token="secret")
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        url = f"http://127.0.0.1:{srv.server_address[1]}/api/update"
+
+        def post(**headers: str) -> int:
+            request = urllib.request.Request(url, b"{}", {"Content-Type": "application/json", **{k.replace("_", "-"): v for k, v in headers.items()}})
+            try:
+                with urllib.request.urlopen(request, timeout=5) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                return e.code
+
+        with mock.patch.object(srv.updates, "start") as start:
+            self.assertEqual((post(), post(X_Parlens_Token="wrong"), post(X_Parlens_Token="secret", Sec_Fetch_Site="cross-site")), (403, 403, 403))
+            start.assert_not_called()
+            self.assertEqual(post(X_Parlens_Token="secret"), 202)
+            start.assert_called_once()
+            start.side_effect = BridgeError("busy", code="update_busy")
+            self.assertEqual(post(X_Parlens_Token="secret"), 409)
+
+    def test_a_restart_waits_for_agents_that_came_meanwhile(self) -> None:
+        board = LiveBoard(self.logs / "live")
+        steps: list[str] = []
+
+        def asleep(_s: float) -> None:
+            steps.append("wait")
+            board.withdraw("9-abc")
+
+        real = LiveBoard.snapshots
+        def late(this, *a):  # nobody works before the installation, one does after it
+            if not steps:
+                steps.append("before")
+                return []
+            if steps == ["before"]:
+                board.publish("9-abc", [{"turn_id": "t"}], [])
+            return real(this, *a)
+
+        with mock.patch.object(LiveBoard, "snapshots", late), mock.patch("parlens.updates.time.sleep", side_effect=asleep):
+            code, _, started = self._update()
+        self.assertEqual((code, steps, started[-1][-1]), (0, ["before", "wait"], "restart"))
+
+    def test_update_waits_for_agents(self) -> None:
+        code, out, started = self._update(live=True)
+        self.assertEqual((code, started), (1, []))
+        self.assertIn("--now", out)
+        self.assertEqual(self._update("--now", live=True)[0], 0)
 
 
 class TestOddCounts(unittest.TestCase):
@@ -6247,6 +6585,29 @@ class TestViewerPage(unittest.TestCase):
         ])
         out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
         return json.loads(out)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_update_dialog(self) -> None:
+        part = lambda start, end: self.page[self.page.index(start):self.page.index(end, self.page.index(start))]
+        out = {}
+        for lang in ("en", "tr"):
+            js = "\n".join([
+                part("const I18N = {", "\n};\n") + "\n};", f"const state = {{ lang: '{lang}' }}, localStorage = {{ getItem: () => null }};",
+                "const escHtml = s => String(s).replace(/</g, '&lt;');", part("function t(k)", "\n// An error"), part("function fill(", "\n"),
+                part("const NEWS_URL", "// --- (end of update)"), """
+                const said = { current: '3.5.2', newer: '4.0.0', can: true, command: 'parlens update' };
+                console.log(JSON.stringify([updateView(said, ''), updateView({ ...said, can: false }, ''), updateView({ ...said, can: false, command: null }, ''),
+                  updateView(said, 'failed', '<b>disk full'), updateView(said, 'working'), updateView({ current: '4.0.0', newer: null }, 'done'), updateView(null, 'silent')]));"""])
+            out[lang] = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+            question, by_hand, other, failed, working, done, silent = out[lang]
+            self.assertTrue(question["yes"] and failed["yes"])
+            self.assertFalse(any(view.get("yes") for view in (by_hand, other, working, done, silent)))
+            self.assertIn("<pre>parlens update</pre>", by_hand["html"])
+            self.assertNotIn("<pre>", other["html"])
+            self.assertIn("&lt;b>disk full", failed["html"])
+            self.assertIn("4.0.0", done["title"])
+        self.assertEqual((out["en"][0]["title"], out["en"][0]["yes"]), ("Parlens 4.0.0 is out", "Update"))
+        self.assertEqual((out["tr"][0]["title"], out["tr"][0]["yes"]), ("Parlens 4.0.0 \u00e7\u0131kt\u0131", "G\u00fcncelle"))
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_quota_lines(self) -> None:

@@ -154,7 +154,7 @@ args = ["-m", "parlens"]
 tool_timeout_sec = 3600  # Codex stops a tool after 60 seconds by default
 ```
 
-**Antigravity CLI** (in a terminal; it lets agy hand work to Claude and Codex):
+**Antigravity CLI** (in a terminal; it lets agy hand work to the other agents):
 ```bash
 agy mcp add parlens -- /path/to/.venv/bin/python -m parlens
 ```
@@ -171,7 +171,7 @@ agy mcp add parlens -- /path/to/.venv/bin/python -m parlens
 }
 ```
 
-**If an app doesn't find Claude or Codex** (macOS and Linux): apps started from the menu, like Claude Desktop, don't read `.bashrc` or `.zshrc`, where nvm and similar tools add their folder to the `PATH`. `parlens init` and `parlens connect` notice this and add the `PATH` for Claude Desktop and Cursor. In a setup you already have, add it yourself, with the output of `echo $PATH`:
+**If an app doesn't find an agent you have installed** (macOS and Linux): apps started from the menu, like Claude Desktop, don't read `.bashrc` or `.zshrc`, where nvm and similar tools add their folder to the `PATH`. `parlens init` and `parlens connect` notice this and add the `PATH` for Claude Desktop and Cursor. In a setup you already have, add it yourself, with the output of `echo $PATH`:
 
 ```json
 "env": { "PATH": "/home/you/.nvm/versions/node/v24.0.0/bin:/usr/local/bin:/usr/bin:/bin" }
@@ -246,7 +246,7 @@ How the service fits with your MCP client:
 - **MCP tools don't need the service.** Claude Desktop / Claude Code start the MCP server (`parlens serve`) as before; `ask_agy`, `analyze_files` and the rest work either way.
 - **While the service is down**, an MCP server keeps a fallback viewer on the same port: the live stream of agy calls, no rooms (**Rooms** says the service isn't running). When the service starts, the fallback viewer hands it the port.
 - **Rooms run only in the service.** The `room_list` / `room_read` / `room_post` tools reach it over local HTTP and return a clear error while it is down.
-- **Token:** write requests (posting, settings, stop, shutdown) need the token in `log_dir/service.token`, created on first start. The viewer page carries it for its own requests; reading stays open. Use the same config (`PARLENS_CONFIG`) for the service and for your MCP client so they share `log_dir` and the token.
+- **Token:** write requests (posting, settings, stop, shutdown, update) need the token in `log_dir/service.token`, created on first start. The viewer page carries it for its own requests; reading needs no token, but requests from other websites are refused. Use the same config (`PARLENS_CONFIG`) for the service and for your MCP client so they share `log_dir` and the token.
 
 ![The live viewer: Claude asked Antigravity for a review, got an answer, and asked again; the second task is still running](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/viewer.png)
 
@@ -263,6 +263,7 @@ Features included in the viewer:
 - One-click **Cancel** button on every running call
 - Long messages in the live stream can be folded; **Copy** and **Details** (model, tool, effort, `conversation_id`) appear when you point at a message
 - Search and export for the open tab: a conversation or room as `.md`, an npm log as it is (only what the search and filter show)
+- A **New version available** button when there is one; it [updates Parlens](#update)
 - **npm logs** page to inspect `dev` / `preview` / `build` outputs
 
 ---
@@ -368,7 +369,7 @@ So don't count on the list to keep files secret from an agent, and use `auto` on
 - Antigravity runs the hooks and MCP servers in a project's `.agents` folder, read-only too, and has no switch against it. Parlens doesn't start it there and tells you which files are in the way.
 - Claude, when it may change files, runs without the project's `.claude` settings (hooks, permissions, skills). The answer says so.
 - OpenCode would run a project's plugins and MCP servers. Parlens starts it without the project's settings, in every mode. On Windows it would also run a `git.exe` or `rg.exe` that lies in the folder; Parlens then doesn't start it.
-- Claude read-only and Codex don't run any of this.
+- Read-only Claude and Codex run none of these files.
 - A project that reaches you as an archive can also bring a `.git` folder with settings that start programs. Claude and Codex aren't started there, and Antigravity and OpenCode not in `auto` mode; Parlens shows you the settings. `git clone` never brings any. If you use git-crypt or something similar that is set up in the project itself, trust that project once.
 
 If you know the project, trust it in Antigravity or Claude Code, or for all of them:
@@ -398,16 +399,19 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
   "default_mode": "plan",
   "default_model": null,
   "default_effort": null,
+  "caller_model": null,
   "fallback_models": [],
   "blocked_model_patterns": ["argon", "orchestrator-g1-pro"],
   "quota_cooldown_s": 300,
   "default_timeout_s": 0,
   "watchdog_idle_s": 1200,
   "max_output_chars": 50000,
+  "max_err_chars": 4000,
   "enable_npm_tools": true,
   "viewer_enabled": true,
   "viewer_host": "127.0.0.1",
   "viewer_port": 8765,
+  "check_updates": true,
   "chat_md": false,
   "room_claude_strict_mcp": true,
   "room_agy_model": "helium",
@@ -428,6 +432,12 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
 
 `viewer_host`: leave it at `127.0.0.1`. The viewer has no login, so at another address anyone in your network can read your conversations and start agents; Parlens warns about it. To use it from another computer, use a tunnel: `ssh -L 8765:127.0.0.1:8765 <this computer>`.
 
+`viewer_port`: change it if another program uses 8765. `viewer_enabled: false`: your app opens no fallback viewer while the Parlens service is down. `enable_npm_tools: false`: the `npm_*` tools are not offered.
+
+`fallback_models`, `quota_cooldown_s`: when a model of Antigravity has used up its quota, Parlens tries these models in their order, and leaves the used-up one alone for that many seconds.
+
+`blocked_model_patterns`: models with one of these words in their name are never used, because they use up a quota very fast. `[]` allows all.
+
 `disabled_agents`: agents that MCP clients may not use although they are installed, e.g. `["claude"]`. Rooms are not affected.
 
 Claude as a target: `ask_agent` runs `claude -p` with your own Claude Code sign-in and without your MCP servers. Without `model` and `effort` it uses Claude Code's defaults (`default_model`, `default_effort` and `fallback_models` are for agy only). If `ANTHROPIC_API_KEY` is set, Claude may bill that API account instead of your subscription; `parlens doctor` says so.
@@ -442,9 +452,15 @@ Two agents don't change the same files: while a run in `accept-edits` or `auto` 
 
 Changed files: after such a run, the answer lists the files that were added, changed or deleted in the folder meanwhile, also if the agent failed or was stopped. The viewer shows them below the answer. Parlens compares the folder before and after, so a file you change yourself in that time is listed too. In a git project, files that git ignores are left out. For very large folders without git nothing is listed, because looking through them would hold up every task.
 
+`max_output_chars` / `max_err_chars`: how much of an answer, and of an error, your app gets. What is longer is cut off and marked as cut. Both must be at least 1.
+
+`caller_model`: the model name to show in the viewer for your app when it doesn't say it itself (`null` = none).
+
 `agy_compact`: runs agy's own `/compact` on a saved conversation. Each turn that continues a conversation re-reads its whole history; compaction replaces that history with a summary checkpoint, so later turns send far fewer input tokens. (`agy conversations compact` is different: it only shrinks the files on disk.) For a new topic, start a new conversation instead of continuing an old one.
 
 `watchdog_idle_s` / `default_timeout_s`: there is no total time limit by default (`default_timeout_s: 0`). agy runs with streaming output, and every event it emits (a step started, a file read, text written) is a life signal; only when agy stays silent for `watchdog_idle_s` seconds (default 1200 = 20 minutes, so long thinking is not cut off) is it considered stuck and stopped, keeping any partial response. Set `default_timeout_s` (or pass `timeout_s`) only if you also want a hard cap. The live viewer shows each running call's current step and time since its last signal. Group Room turns of the `claude` CLI work the same way (`--output-format stream-json`, no fixed time limit, stopped only after `watchdog_idle_s` of silence or by Stop); a stopped turn keeps the reply written so far, marked as partial, and the room view shows each agent's current step.
+
+`check_updates`: `true` by default. While the viewer is open, Parlens asks PyPI at most once a day which version is the newest. The question names the package and nothing about you or your projects. With `false` it never asks; `parlens update` still works.
 
 `chat_md`: `false` by default. Calls are logged to `chat.jsonl` in `log_dir`, which is what the viewer shows. Set it to `true` to also write them to `chat.md`, a copy to read in a text editor; it takes about as much space again. The viewer's Export button gives you the listed conversations as Markdown either way.
 
@@ -467,8 +483,8 @@ Group Rooms resume each agent's own session and send only the messages that arri
 Environment variable overrides are also supported:
 
 - **Paths:** `PARLENS_CONFIG`, `PARLENS_LOG_DIR`, `PARLENS_AGY_PATH`, `PARLENS_CLAUDE_PATH`, `PARLENS_CODEX_PATH`, `PARLENS_OPENCODE_PATH`, `PARLENS_DISABLED_AGENTS`, `PARLENS_ALLOWED_ROOTS` (several folders separated by `;` on Windows and `:` elsewhere; replaces the list in the config)
-- **Defaults:** `PARLENS_DEFAULT_MODEL`, `PARLENS_DEFAULT_MODE`, `PARLENS_DEFAULT_EFFORT`, `PARLENS_CALLER_MODEL`, `PARLENS_FALLBACK_MODELS`, `PARLENS_BLOCKED_MODELS`, `PARLENS_OPENCODE_MODEL`
-- **Viewer and tools:** `PARLENS_VIEWER_ENABLED`, `PARLENS_VIEWER_HOST`, `PARLENS_VIEWER_PORT`, `PARLENS_CHAT_MD`, `PARLENS_ENABLE_NPM`, `PARLENS_ALLOW_AGY_SLASH_COMMANDS`
+- **Defaults:** `PARLENS_DEFAULT_MODEL`, `PARLENS_DEFAULT_MODE`, `PARLENS_DEFAULT_EFFORT`, `PARLENS_CALLER_MODEL`, `PARLENS_DEFAULT_TIMEOUT_S`, `PARLENS_WATCHDOG_IDLE_S`, `PARLENS_FALLBACK_MODELS`, `PARLENS_BLOCKED_MODELS`, `PARLENS_OPENCODE_MODEL`
+- **Viewer and tools:** `PARLENS_VIEWER_ENABLED`, `PARLENS_VIEWER_HOST`, `PARLENS_VIEWER_PORT`, `PARLENS_CHECK_UPDATES`, `PARLENS_CHAT_MD`, `PARLENS_ENABLE_NPM`, `PARLENS_ALLOW_AGY_SLASH_COMMANDS`
 - **Rooms:** `PARLENS_ROOM_AGY_MODEL`, `PARLENS_ROOM_CLAUDE_MODEL`, `PARLENS_ROOM_CLAUDE_MODELS`, `PARLENS_ROOM_CODEX_MODEL`, `PARLENS_ROOM_EFFORT`, `PARLENS_ROOM_ALL_FIRST`, `PARLENS_ROOM_CLAUDE_STRICT_MCP`
 
 ### OpenCode
@@ -495,7 +511,11 @@ Parlens was previously called **agy-lens**. Existing setups keep working without
 
 ### Update
 
-Run the command that matches how you installed Parlens:
+When a newer version is out, the viewer shows **New version available** next to its search box. Click it and choose **Update**: Parlens installs the new version, restarts itself and opens the page again. Not while agents are working, and never without you. If something goes wrong, the version you have stays.
+
+In a terminal `parlens update` does the same (on Windows `py -m parlens update`, because Windows locks `parlens.exe` while it runs).
+
+Both exist since 4.0.0. From an older version, or if Parlens says that it can't update itself, run the command that matches how you installed Parlens:
 
 - **Windows (`pip`):** `pip install -U parlens` (or `py -m pip install -U parlens`)
 - **Linux / macOS (`pipx`):** `pipx upgrade parlens`
@@ -503,7 +523,7 @@ Run the command that matches how you installed Parlens:
 
 Then:
 
-1. If you use the Parlens service, restart it: `parlens service restart`.
+1. If you use the Parlens service, restart it: `parlens service restart` (an update by Parlens itself has done that).
 2. Restart your MCP client — the app keeps running the old version until you do. On Claude Desktop, quit it from the system tray; closing the window is not enough.
 3. If you use Claude, run `parlens connect claude` (or `claude-desktop`) once more: it renews the [ready commands](#ready-commands).
 

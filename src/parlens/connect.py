@@ -438,9 +438,9 @@ def connect_command(
         raise ConfigError("--file goes with one app: claude-desktop or cursor.")
     config = find_config_file()
     if not remove and config is None:
-        from .cli import _own_command
+        from .terminal import own_command
 
-        print(f"Parlens isn't set up yet. Run this first: {_own_command('init')}")
+        print(f"Parlens isn't set up yet. Run this first: {own_command('init')}")
         return 1
     apps = named or _choose(remove, commands)
     if apps is None:

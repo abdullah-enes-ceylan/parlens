@@ -286,6 +286,7 @@ class BridgeConfig:
     viewer_host: str = "127.0.0.1"
     viewer_port: int = 8765
     # Also write every call to chat.md, a copy to read in a text editor. Parlens itself only uses chat.jsonl.
+    check_updates: bool = True  # whether the viewer asks PyPI for a newer version
     chat_md: bool = False
     # Room Claude turns ignore the user's MCP servers (--strict-mcp-config): a room turn that
     # started Parlens again could call back into the rooms; it also starts faster.
@@ -474,6 +475,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         viewer_enabled=_bool("viewer_enabled", True, "VIEWER_ENABLED"),
         viewer_host=viewer_host,
         viewer_port=viewer_port,
+        check_updates=_bool("check_updates", True, "CHECK_UPDATES"),
         chat_md=_bool("chat_md", False, "CHAT_MD"),
         allow_agy_slash_commands=_bool("allow_agy_slash_commands", False, "ALLOW_AGY_SLASH_COMMANDS"),
         room_claude_strict_mcp=_bool("room_claude_strict_mcp", True, "ROOM_CLAUDE_STRICT_MCP"),

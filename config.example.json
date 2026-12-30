@@ -1,5 +1,8 @@
 {
   "agy_path": null,
+  "claude_path": null,
+  "codex_path": null,
+  "opencode_path": null,
   "allowed_roots": [
     "~/Projects",
     "~/Desktop"
@@ -18,10 +21,12 @@
   "default_timeout_s": 0,
   "watchdog_idle_s": 1200,
   "max_output_chars": 50000,
+  "max_err_chars": 4000,
   "enable_npm_tools": true,
   "viewer_enabled": true,
   "viewer_host": "127.0.0.1",
   "viewer_port": 8765,
+  "check_updates": true,
   "chat_md": false,
   "room_claude_strict_mcp": true,
   "room_agy_model": "helium",

@@ -55,6 +55,10 @@ __PARLENS_STYLES__
         <h1 id="crumbText" class="crumb-text"></h1>
         <div id="crumbSub" class="crumb-sub"></div>
       </div>
+      <button id="updateBtn" class="btn update-btn" aria-haspopup="dialog" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 8v8M8.5 12.5L12 16l3.5-3.5"/></svg>
+        <span id="updateBtnLbl"></span>
+      </button>
       <input id="searchInput" class="search" type="search">
       <div class="popover-wrap" id="filterWrap">
         <button id="filterBtn" class="btn" aria-expanded="false" aria-controls="filterPopover">
@@ -171,6 +175,16 @@ __PARLENS_STYLES__
   <p id="quotaHint" class="quota-hint"></p>
   <div id="quotaList" class="quota-list"></div>
   <div class="theme-foot"><span></span><button id="quotaClose" class="btn"></button></div>
+</dialog>
+
+<dialog id="updateDialog" class="ask themes update-dialog" translate="no" aria-labelledby="updateTitle">
+  <h2 id="updateTitle"></h2>
+  <div id="updateBody" role="status"></div>
+  <div class="ask-buttons">
+    <a id="updateNews" class="btn" target="_blank" rel="noopener noreferrer"></a>
+    <button id="updateNo" class="btn"></button>
+    <button id="updateYes" class="btn primary"></button>
+  </div>
 </dialog>
 
 <dialog id="askDialog" class="ask" translate="no" aria-labelledby="askText">

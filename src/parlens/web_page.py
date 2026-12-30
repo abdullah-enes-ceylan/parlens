@@ -15,7 +15,7 @@ from pathlib import Path
 STYLES = ("base.css", "theme-plain.css", "theme-soft.css", "theme-chat.css", "narrow.css")
 SCRIPTS = (
     "token.js", "texts.js", "core.js", "layout.js", "messages.js", "stream.js", "logs.js", "rooms.js",
-    "conversations.js", "controls.js", "quota.js", "files.js", "start.js",
+    "conversations.js", "controls.js", "quota.js", "update.js", "files.js", "start.js",
 )
 
 _FOLDER = Path(__file__).resolve().parent / "web"

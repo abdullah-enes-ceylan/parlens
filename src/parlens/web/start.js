@@ -3,7 +3,7 @@ els.refreshLogBtn.onclick = loadNpmLogs;
 els.copyLogBtn.onclick = () => copyToClipboard(els.copyLogBtn, visibleLogText());
 
 document.addEventListener("keydown", (e) => {
-  if (els.askDialog.open || els.themeDialog.open || els.quotaDialog.open) return;  // the browser handles their keys
+  if (els.askDialog.open || els.themeDialog.open || els.quotaDialog.open || els.updateDialog.open) return;  // the browser handles their keys
   const tag = (document.activeElement?.tagName || "").toLowerCase();
   if (e.key === "/" && !e.ctrlKey && !e.metaKey && !e.altKey && !["input", "textarea", "select"].includes(tag)) {
     e.preventDefault();
@@ -41,3 +41,4 @@ render();
 })();
 pollJobs();
 pollQuota();
+pollUpdate();

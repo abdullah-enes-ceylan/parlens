@@ -10,6 +10,7 @@
   - Like the others it runs nothing that a project brings along: no plugins, no MCP servers, and on Windows no `git.exe` that lies in the folder.
 - Rooms: a long list of models is grouped by provider and has a search box. For a free model the settings say that its provider may learn from what it is sent.
 - `parlens doctor` checks OpenCode.
+- **Parlens can update itself.** When a newer version is out, the viewer shows a button for it next to the search box; `parlens update` does the same in a terminal. For this Parlens asks PyPI at most once a day while the viewer is open; `"check_updates": false` in `config.json` turns that off. Nothing is installed unless you ask for it.
 
 If you use the ready commands in Claude, run `parlens connect claude` once more, and they know OpenCode too.
 

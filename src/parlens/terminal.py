@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import re
 import shlex
+import shutil
 import sys
 from pathlib import Path
 
@@ -30,6 +31,12 @@ def terminal_line(args: list[str]) -> str:
         a if re.fullmatch(r"[\w:.\\/=-]+", a) else "'" + re.sub("['\u2018-\u201b]", lambda m: m[0] * 2, a) + "'" for a in args
     ]
     return ("& " if quoted[0].startswith("'") else "") + " ".join(quoted)
+
+
+def own_command(*args: str) -> str:
+    """How to run Parlens in a terminal. After `py -m pip install` on Windows the folder of the
+    `parlens` command is often not on the PATH."""
+    return terminal_line([*(["parlens"] if shutil.which("parlens") else [_console_python(), "-m", "parlens"]), *args])
 
 
 def _console_python() -> str:

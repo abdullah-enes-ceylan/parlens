@@ -50,6 +50,7 @@ function updateLabels() {
   updateHeading();
   renderThemes();
   renderQuota();
+  renderUpdate();
   els.newRoomToggleBtn.textContent = t("newRoom");
   els.roomRenameBtn.textContent = t("roomRename");
   els.roomDeleteBtn.textContent = t("roomDelete");

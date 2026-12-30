@@ -28,6 +28,7 @@ from .config import IS_WINDOWS, ConfigError, add_allowed_root
 from .live import LiveBoard
 from .permissions import DECISIONS, answer_request, find_request, open_requests, still_the_same
 from .quota import QuotaBoard
+from .updates import UpdateBoard
 from .web_page import HTML_PAGE
 
 log = logging.getLogger("parlens.viewer")
@@ -129,6 +130,7 @@ class _BridgeHTTPServer(ThreadingHTTPServer):
         self.store = store
         self.runner = runner
         self.quota = QuotaBoard(runner) if runner else None
+        self.updates = UpdateBoard(runner.config.log_dir, runner.config.check_updates) if runner else None
         self.npm_mgr = npm_mgr
         self.room_mgr = room_mgr
         # Write requests must carry this token (X-Parlens-Token) when it is set; the page gets
@@ -397,6 +399,9 @@ class _ViewerHandler(BaseHTTPRequestHandler):
         if path == "/api/quota":
             self._send_json(self.server.quota.snapshot() if self.server.quota else {"refreshing": False, "agents": []})
             return
+        if path == "/api/update":
+            self._send_json(self.server.updates.snapshot() if self.server.updates else {"newer": None, "asking": False, "run": None})
+            return
         if path == "/api/jobs":
             self._send_json([j for j in self.server.merged_jobs() if not _is_room_item(j)])
             return
@@ -524,6 +529,17 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 return
             self._send_json({"ok": True, "pid": os.getpid()})
             self.server.on_shutdown()
+            return
+        if path == "/api/update":
+            if not self.server.updates:
+                self._send_error("There is no newer version.", 409, code="update_none")
+                return
+            try:
+                self.server.updates.start(self.server.runner.config.config_file)
+            except Exception as e:
+                self._send_error(e, 409)
+                return
+            self._send_json({"ok": True}, status=202)
             return
         if path.startswith("/api/rooms/") and path.endswith("/agent-messages"):
             # Room tools of a bridge post their client's message through here.

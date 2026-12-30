@@ -382,6 +382,17 @@ def _pythonw() -> str:
     return str(exe)
 
 
+def detached() -> dict[str, Any]:
+    """Popen options for a process that goes on without this one, and without a window."""
+    if not IS_WINDOWS:
+        return {"start_new_session": True}
+    return {"creationflags": (
+        getattr(subprocess, "DETACHED_PROCESS", 0x8)
+        | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
+        | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
+    )}
+
+
 def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float = 20.0) -> int:
     """Start `parlens service run` hidden in the background and wait until it answers."""
     client = ServiceClient(cfg)
@@ -395,15 +406,6 @@ def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float =
     if cfg.config_file:
         env["PARLENS_CONFIG"] = str(cfg.config_file)
     env.pop(NESTED_ENV, None)  # the service outlives an agent that may have started it
-    kwargs: dict[str, Any] = {}
-    if IS_WINDOWS:
-        kwargs["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0x8)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0x200)
-            | getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
-        )
-    else:
-        kwargs["start_new_session"] = True
     log_file = Path(cfg.log_dir) / SERVICE_LOG
     log_start = log_file.stat().st_size if log_file.is_file() else 0
     # What it prints before it can open its log (e.g. a broken installation) goes here.
@@ -411,7 +413,7 @@ def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float =
         proc = subprocess.Popen(
             [_pythonw(), "-m", "parlens", "service", "run", "--quiet"],
             env=env, stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL, stderr=early, close_fds=True, **kwargs,
+            stdout=subprocess.DEVNULL, stderr=early, close_fds=True, **detached(),
         )
         return _wait_until_up(proc, client, open_browser, wait_s, log_file, log_start, early)
 

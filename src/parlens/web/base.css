@@ -531,6 +531,12 @@
   .themes h2 { margin: 0 0 16px; font-size: 20px; line-height: 1.25; font-weight: 600; }
   .themes .quota-hint { margin: -10px 0 18px; color: var(--muted); }
   .ask.themes.quota-dialog { width: min(440px, calc(100vw - 32px)); }
+  .ask.themes.update-dialog { width: min(440px, calc(100vw - 32px)); }
+  .update-dialog p { margin: 0 0 18px; }
+  .update-dialog pre { margin: -6px 0 18px; padding: 10px 12px; max-height: 30vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: var(--radius); background: var(--input); font-family: var(--font-mono); font-size: 13px; }
+  .update-dialog .ask-buttons { flex-wrap: wrap; }
+  .update-dialog a.btn { margin-right: auto; text-decoration: none; }
+  .topbar .update-btn { border-color: var(--focus); }
   .quota-list { display: flex; flex-direction: column; gap: 20px; }
   .quota-box { display: grid; grid-template-columns: minmax(0, 1fr) minmax(72px, auto) minmax(92px, auto); gap: 4px 16px; align-items: baseline; font-variant-numeric: tabular-nums; }
   .quota-box .quota-head { grid-column: 1 / -1; display: flex; align-items: center; justify-content: space-between; gap: 10px; }

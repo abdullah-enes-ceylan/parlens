@@ -33,6 +33,7 @@ from .config import (
     write_config_file,
 )
 from .filelock import file_lock
+from .terminal import own_command
 
 
 def _note_if_home(folder: Path) -> None:
@@ -251,16 +252,16 @@ def _cmd_init(args: argparse.Namespace) -> int:
     # Parlens only finds the default path by itself
     setups = client_setup(sys.executable, None if is_default else str(target), path_for_apps())
     if args.non_interactive or not _offer_apps(target):
-        print(f"\nNow add Parlens to the app you use: run `{_own_command('connect')}`, or do it yourself and restart that app:")
+        print(f"\nNow add Parlens to the app you use: run `{own_command('connect')}`, or do it yourself and restart that app:")
     else:
         print("\nFor another app, add this to its MCP settings:")
         setups = [(title.rsplit(" and ", 1)[-1].capitalize(), text) for title, text in setups[-1:]]
     for title, text in setups:
         print(f"\n{title}\n\n{text}")
-    print(f"\nCheck the result with: {_own_command('doctor')}")
-    print(f"Open the viewer with:  {_own_command('service', 'start', '--open')}")
+    print(f"\nCheck the result with: {own_command('doctor')}")
+    print(f"Open the viewer with:  {own_command('service', 'start', '--open')}")
     if not shutil.which("parlens"):
-        print(f"`parlens` alone is not found in this terminal; write `{_own_command()}` instead of it.")
+        print(f"`parlens` alone is not found in this terminal; write `{own_command()}` instead of it.")
     return 0
 
 
@@ -269,14 +270,6 @@ def _offer_apps(config: Path) -> bool:
 
     print()
     return offer(config)
-
-
-def _own_command(*args: str) -> str:
-    """How to run Parlens in this terminal. After `py -m pip install` on Windows the folder of the
-    `parlens` command is often not on the PATH."""
-    from .terminal import _console_python, terminal_line
-
-    return terminal_line([*(["parlens"] if shutil.which("parlens") else [_console_python(), "-m", "parlens"]), *args])
 
 
 # What an app started from the menu searches on macOS and Linux.
@@ -581,6 +574,10 @@ def main(argv: list[str] | None = None) -> int:
     p_trust.add_argument("--remove", action="store_true", help="Remove the project from the list instead.")
     p_trust.add_argument("--config", default=None, help="Config file to change (default: the one Parlens finds).")
 
+    p_update = sub.add_parser("update", help="Install the newest version of Parlens and restart its service.")
+    p_update.add_argument("--now", action="store_true", help="Also while agents are working: those of the Parlens service are stopped.")
+    p_update.add_argument("--for-page", action="store_true", help=argparse.SUPPRESS)  # started by the viewer
+
     sub.add_parser("doctor", help="Check environment, agy CLI, allowed roots, and viewer status.")
 
     args = parser.parse_args(argv)
@@ -650,6 +647,10 @@ def _run(args: argparse.Namespace, parser: argparse.ArgumentParser) -> int:
 
     if args.command == "trust":
         return _cmd_trust(args)
+
+    if args.command == "update":
+        from .updates import update_command
+        return update_command(now=args.now, for_page=args.for_page)
 
     if args.command == "doctor":
         return _cmd_doctor(args)
