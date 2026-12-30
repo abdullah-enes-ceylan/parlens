@@ -427,7 +427,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 return
             qs = urllib.parse.parse_qs(parsed.query)
             refresh = (qs.get("refresh") or ["0"])[0] in ("1", "true", "yes")
-            self._send_json(rm.room_options(refresh=refresh))
+            self._send_json(rm.settings.room_options(refresh=refresh))
             return
         if path == "/api/rooms":
             rm = self.server.room_mgr
@@ -440,7 +440,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
                 return
             try:
                 payload = {
-                    "capabilities": rm.capabilities(), "rooms": rm.list_rooms(),
+                    "capabilities": rm.settings.capabilities(), "rooms": rm.list_rooms(),
                     "rooms_available": True, "service": bool(self.server.is_service),
                 }
             except Exception as e:

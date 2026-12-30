@@ -58,7 +58,9 @@ parlens service stop
 | `agents.py` | The list of agents, and what a new one needs. |
 | `backends.py` | What is special about Claude and Codex: their command lines and their output; what is the same for all agents. |
 | `agy_backend.py` | The same for Antigravity, with its models and their quota. |
-| `room.py` | Rooms: messages, whose turn it is, what each agent gets to read. |
+| `room.py` | Rooms: the messages, and whose turn it is. |
+| `room_agents.py` | The agents of a room: whom a message is for, their model, effort and mode. |
+| `room_context.py` | What an agent of a room gets to read. |
 | `service.py` | The background service with the viewer and the rooms. |
 | `chat_store.py` | The log of all calls, and how it is searched. |
 | `viewer_http.py` | The viewer's web server: its addresses, and who may use them. `viewer.py` starts it. |

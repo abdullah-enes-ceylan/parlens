@@ -32,7 +32,8 @@ from .diff import Changes, collect
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmCall, NpmManager
 from .processes import NESTED_TEXT
 from .prompts import add_commands
-from .room import ADDRESSING_RULE, quote_labels, room_members, speaker_label
+from .room_agents import room_members
+from .room_context import ADDRESSING_RULE, quote_labels, speaker_label
 from .service import ServiceClient, load_or_create_token
 from .permissions import can_ask
 from .runner import MAX_PROMPT_BYTES, AgyRunner, BridgeError, FolderNotAllowed

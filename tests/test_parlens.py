@@ -28,7 +28,8 @@ if not os.environ.get("PARLENS_TEST_INSTALLED") and str(_SRC) not in sys.path:
 
 from parlens.config import BridgeConfig, load_config  # noqa: E402
 from parlens.npm_tools import extract_local_urls  # noqa: E402
-from parlens.room import RoomManager, SharedMessage, first_blocked_seq, resolve_targets  # noqa: E402
+from parlens.room import RoomManager, SharedMessage, first_blocked_seq  # noqa: E402
+from parlens.room_agents import resolve_targets  # noqa: E402
 from parlens.backends import (  # noqa: E402
     AgentCommand,
     AgentOutcome,
@@ -5329,7 +5330,7 @@ class TestCaller(unittest.TestCase):
         self.assertEqual(caller_name({"event": "request", "caller": None, "tool": "room_agy"}), "Room")
 
     def test_room_post_shows_who_wrote_it(self) -> None:
-        from parlens.room import speaker_label
+        from parlens.room_context import speaker_label
         from parlens.service import load_or_create_token
         from parlens.viewer import _BridgeHTTPServer, _ViewerHandler
 
@@ -6686,7 +6687,7 @@ class TestRoomManager(unittest.TestCase):
         self.assertEqual(resolve_targets("@claude", explicit_target="agy"), {"agy"})
 
     def test_the_screen_knows_every_name_the_rooms_know(self) -> None:
-        from parlens.room import MENTION_ALL_RE, ROOM_AGENTS
+        from parlens.room_agents import MENTION_ALL_RE, ROOM_AGENTS
         from parlens.web_page import HTML_PAGE
 
         shown = set(re.search(r"const MENTION_RE = .*?@\(([a-z|]+)\)", HTML_PAGE)[1].split("|"))
@@ -7079,7 +7080,7 @@ class TestRoomAgentSettings(RoomSettingsCase):
     """Per-agent model / effort / mode in rooms, defaults from config, live changes."""
 
     def test_model_families_group_levels(self) -> None:
-        fams = {f["base"]: f for f in self.rm.agy_model_families()}
+        fams = {f["base"]: f for f in self.rm.settings.agy_model_families()}
         self.assertEqual(fams["gemini-helium"]["label"], "Gemini Helium")
         self.assertEqual(fams["gemini-helium"]["levels"], ["low", "medium", "high"])
         self.assertEqual(fams["gemini-4-neon"]["levels"], ["low", "high"])
@@ -7194,7 +7195,7 @@ class TestRoomAgentSettings(RoomSettingsCase):
 
     def test_old_rooms_read_their_single_mode(self) -> None:
         legacy = {"mode": "accept-edits", "agy_model": "gemini-4-neon-low", "claude_model": None}
-        agents = self.rm._agents_from_meta(legacy)
+        agents = self.rm.settings.agents_from_meta(legacy)
         self.assertEqual(agents["agy"], {"model": "gemini-4-neon-low", "effort": "low", "mode": "accept-edits"})
         self.assertEqual(agents["claude"]["mode"], "accept-edits")
         self.assertEqual(agents["claude"]["model"], "sonnet")
@@ -7402,7 +7403,7 @@ class TestRoomAgentSettings(RoomSettingsCase):
         self.assertEqual((end.model, end.note), ("claude-opus-5-6", ""))
 
     def test_a_long_absence_does_not_make_the_prompt_too_long(self) -> None:
-        from parlens.room import CONTEXT_BYTES
+        from parlens.room_context import CONTEXT_BYTES
 
         rid = self.rm.create_room("r", str(self.root))["room_id"]
         with self.rm._room_file(rid).open("w", encoding="utf-8") as f:
@@ -7581,7 +7582,7 @@ class TestRoomAgentSettings(RoomSettingsCase):
         self.assertFalse(self.rm.get_room(rid)["busy"]["agy"])
 
     def test_context_says_who_each_user_message_is_for(self) -> None:
-        from parlens.room import ADDRESSING_RULE, speaker_label
+        from parlens.room_context import ADDRESSING_RULE, speaker_label
 
         self.assertEqual(speaker_label({"sender": "user", "targets": ["agy"]}), "USER → Antigravity")
         self.assertEqual(speaker_label({"sender": "user", "targets": ["claude"]}), "USER → Claude")
@@ -7784,7 +7785,7 @@ class TestRoomMembers(RoomSettingsCase):
             self.rm.set_member(rid, "codex", True)
         del self.runner.backends["claude"]
         self._room("agy", "claude")  # Claude can also answer through Claude Desktop
-        installed = {a["id"]: a["installed"] for a in self.rm.capabilities()["agents"]}
+        installed = {a["id"]: a["installed"] for a in self.rm.settings.capabilities()["agents"]}
         self.assertEqual(installed, {"agy": True, "claude": False, "codex": False})
 
     def test_an_agent_joins_later(self) -> None:
@@ -7871,19 +7872,19 @@ class TestRoomMembers(RoomSettingsCase):
             {"slug": "gpt-9-secret", "display_name": "x", "visibility": "hide", "priority": 2},
         ]}
         with mock.patch.object(self.runner, "_exec_process", return_value=(0, json.dumps(catalog), "")) as run:
-            options = self.rm.room_options()["codex"]
-            self.rm.room_options()
+            options = self.rm.settings.room_options()["codex"]
+            self.rm.settings.room_options()
         self.assertEqual((options["available"], options["models"]), (True, ["gpt-9-first", "gpt-9-late"]))
         self.assertIn("medium", options["efforts"])
         self.assertEqual(run.call_count, 1)  # remembered
         for answer in ((1, "", "unknown command"), (0, "no json", ""), (0, '{"models": 3}', "")):
             with mock.patch.object(self.runner, "_exec_process", return_value=answer):
-                options = self.rm.room_options(refresh=True)["codex"]
+                options = self.rm.settings.room_options(refresh=True)["codex"]
             self.assertEqual((options["available"], options["models"]), (True, []))  # its own default still works
         with mock.patch.object(self.runner, "_exec_process", return_value=(0, json.dumps(catalog), "")) as run:
-            self.assertEqual(self.rm.room_options()["codex"]["models"], [])  # not on every request
+            self.assertEqual(self.rm.settings.room_options()["codex"]["models"], [])  # not on every request
             with mock.patch("parlens.runner.MODELS_RETRY_S", 0):
-                self.assertEqual(len(self.rm.room_options()["codex"]["models"]), 2)  # but not empty for good
+                self.assertEqual(len(self.rm.settings.room_options()["codex"]["models"]), 2)  # but not empty for good
         self.assertEqual(run.call_count, 1)
 
     def test_models_are_listed_although_the_first_folder_is_gone(self) -> None:
@@ -7930,7 +7931,7 @@ class TestRoomMembers(RoomSettingsCase):
         self.assertFalse(self.rm.update_agent_settings(rid, "claude", model="")["changed"])
 
     def test_the_page_knows_every_room_agent(self) -> None:
-        from parlens.room import ROOM_AGENTS
+        from parlens.room_agents import ROOM_AGENTS
         from parlens.web_page import HTML_PAGE
 
         table = re.search(r"const AGENTS = \{.*?\};", HTML_PAGE, re.S).group(0)
@@ -7942,7 +7943,7 @@ class TestRoomMembers(RoomSettingsCase):
             self.assertNotIn(fixed, HTML_PAGE)
 
     def test_labels_name_every_agent(self) -> None:
-        from parlens.room import speaker_label
+        from parlens.room_context import speaker_label
 
         msg = {"sender": "user", "targets": ["agy", "claude"]}
         self.assertEqual(speaker_label(msg, ["agy", "claude"]), "USER → all")
