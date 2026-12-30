@@ -69,6 +69,7 @@ parlens service stop
 | `quota.py` | How much of each agent's quota is left. |
 | `diff.py` | The git changes for a review, and git itself in a folder that may be somebody else's. |
 | `agy_git.py` | Git for read-only Antigravity: the list of commands and options that may run. |
+| `git_programs.py` | Git settings of a project that start programs or lead outside of it. |
 | `project_trust.py` | Files of a project that start programs, and whether the user trusts it. |
 | `connect.py`, `cli.py` | `parlens connect` and the other commands. |
 

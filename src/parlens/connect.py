@@ -153,6 +153,18 @@ def _call(app: App, *args: str, stdin: str | None = None) -> None:
         raise ConfigError(f"{app.name} could not be changed: {(done.stderr.strip() or done.stdout.strip())[-600:]}")
 
 
+def _check_signs(app: App, args: list[str]) -> None:
+    """npm starts a program through a .cmd file, and Windows reads some signs in its arguments as commands."""
+    program = str(app.program() or "") if app.program else ""
+    if not program.lower().endswith((".cmd", ".bat")):
+        return
+    if signs := sorted({c for a in args for c in str(a) if c in '&|<>^%!"\r\n'}):
+        raise ConfigError(
+            f"{app.name} can't be changed from here, because a path or a setting contains {' '.join(repr(c) for c in signs)}. "
+            "`parlens init` prints what to add by hand."
+        )
+
+
 def _backup(file: Path) -> Path:
     copy = file.with_name(file.name + ".parlens-bak")
     if file.is_file():
@@ -230,6 +242,9 @@ def _replace_in_claude(app: App, file: Path, name: str, entry: dict[str, Any], o
 def _add(app: App, file: Path, name: str, entry: dict[str, Any], old: dict[str, Any] | None = None) -> None:
     env = [f"{k}={v}" for k, v in (entry.get("env") or {}).items()]
     start = ["--", entry["command"], *entry["args"]]
+    if app.program:
+        old_env = [f"{k}={v}" for k, v in ((old or {}).get("env") or {}).items()] if app.id == "claude" else []
+        _check_signs(app, [*env, *old_env, *start])
     if app.id == "claude" and old:
         _replace_in_claude(app, file, name, entry, old)
     elif app.id == "claude":

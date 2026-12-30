@@ -13,6 +13,22 @@
 
 If you use the ready commands in Claude, run `parlens connect claude` once more, and they know OpenCode too.
 
+## 3.5.2
+
+**Please update, above all if you open projects that you got as an archive (a zip, for example).** Until then don't let agents look into such a project. Projects from `git clone` are not affected.
+
+### Security
+
+- A project from a stranger that came with its `.git` folder could start programs through Claude or Codex, also read-only. Parlens now looks at it first, and starts neither there until you trust the project with `parlens trust`.
+- Rooms: a message could contain lines that an agent took for a message from you.
+- The commands that Parlens gives you to paste, and `parlens connect` on Windows, now cope with every sign that the name of a folder can have.
+- The viewer no longer answers requests that come from other websites. They couldn't read anything, but could make Parlens start programs.
+
+### Fixed
+
+- Folders with a curved apostrophe in their name (`Anna’s project`): the command to allow them didn't work in PowerShell.
+- Windows: a helper program that was stopped could leave another one running.
+
 ## 3.5.1
 
 ### Fixed

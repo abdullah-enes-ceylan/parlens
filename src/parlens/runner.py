@@ -43,8 +43,8 @@ from .live import HEARTBEAT_S, LiveBoard
 from .opencode_backend import OpenCodeBackend, discover_opencode_path
 from .permissions import FolderPermissions
 from .proc_exec import exec_stream, kill_process_tree, popen_platform_kwargs
-from .processes import NESTED_TEXT, agent_env, ancestors, marked_nested
-from .project_trust import unknown_agy_programs, unknown_claude_settings
+from .processes import NESTED_TEXT, agent_env, ancestors, let_go, marked_nested, start_tracked
+from .project_trust import unknown_agy_programs, unknown_claude_settings, unknown_git_programs
 from .quota import remember
 from .terminal import allow_command
 
@@ -423,6 +423,20 @@ class AgyRunner:
             "Otherwise use another agent in `plan` mode: Claude, Codex and OpenCode don't start these programs."
         )
 
+    def _check_git_settings(self, cwd: Path, agent: str) -> None:
+        """git would start what they name as soon as the agent looks (see git_programs.py)."""
+        project, found = unknown_git_programs(cwd, self.config, agent)
+        if not found:
+            return
+        names = "\n".join(f"  {what}" for what in found[:10])
+        raise BridgeError(
+            f"{AGENT_NAMES[agent]} was not started. The .git folder of this project has settings that start programs on this "
+            f"computer, or lead outside of the project, as soon as somebody looks at it with git, also read-only:\n{names}\nin {project}\n"
+            "Projects from `git clone` never bring such settings; one that came as an archive can. Only the user can decide to "
+            "trust the project. Tell them; if they know it and these settings, they run this in a terminal (it applies at once):\n"
+            f"{allow_command(project, self.config, 'trust')}\nOtherwise use Antigravity or OpenCode in `plan` mode: they don't run the project's git settings."
+        )
+
     def is_model_blocked(self, model: str | None) -> bool:
         if not model:
             return False
@@ -475,6 +489,9 @@ class AgyRunner:
                 f"Antigravity CLI (agy) not found ({self.config.agy_path!r}). "
                 "Ensure `agy` is installed and on PATH or set agy_path in config.json."
             )
+        # First: check_run may already start the agent in this folder.
+        if agent not in ("agy", "opencode") or mode == "auto":  # otherwise these two run no git themselves
+            self._check_git_settings(cwd, agent)
         backend.check_run(cwd, mode, model)
         return cwd
 
@@ -527,7 +544,7 @@ class AgyRunner:
     ) -> tuple[int, str, str]:
         """Run subprocess via Popen so it can be cancelled cleanly from another thread."""
         try:
-            proc = subprocess.Popen(
+            proc = start_tracked(
                 cmd,
                 cwd=cwd,
                 stdin=subprocess.DEVNULL,
@@ -547,6 +564,7 @@ class AgyRunner:
             with job.lock:
                 if job.cancelled:
                     kill_process_tree(proc)
+                    let_go(proc)
                     raise BridgeError("Job was cancelled before start.")
                 job.proc = proc
 
@@ -560,6 +578,7 @@ class AgyRunner:
                 pass
             raise BridgeError(f"Timeout: {label} did not finish within {timeout_s}s.") from None
         finally:
+            let_go(proc)
             if job is not None:
                 with job.lock:
                     job.proc = None

@@ -34,7 +34,7 @@ from .caller import UNKNOWN_NAME, describe_client
 from .config import BridgeConfig
 from .live import _ends_with_newline, _read_with_retry, _replace_with_retry
 from .room_agents import DEFAULT_MEMBERS, MODE_ORDER, ROOM_AGENTS, RoomSettings, resolve_targets, room_members
-from .room_context import CONTEXT_NOTE_STATUSES, coordination_notes, transcript
+from .room_context import CONTEXT_NOTE_STATUSES, coordination_notes, label_code, transcript
 from .runner import ALLOWED_MODES, CANCELLED_TEXT, AgyRunner
 
 log = logging.getLogger("parlens.room")
@@ -345,7 +345,7 @@ class RoomManager:
             note = None
         if claude_model and "claude" in agents:
             agents["claude"]["model"] = claude_model
-        clean_name = (name or cwd.name).strip()[:80] or cwd.name
+        clean_name = " ".join((name or cwd.name).split())[:80] or cwd.name
         room_id = uuid.uuid4().hex[:10]
         now = _now_iso()
         meta: dict[str, Any] = {
@@ -371,7 +371,7 @@ class RoomManager:
 
     def rename_room(self, room_id: str, name: str) -> dict[str, Any]:
         """Rename a room without posting a message."""
-        clean = (name if isinstance(name, str) else "").strip()[:80]
+        clean = " ".join((name if isinstance(name, str) else "").split())[:80]
         if not clean:
             raise BridgeError("Room name cannot be empty.", code="room_name_empty")
         changed = False
@@ -745,10 +745,11 @@ class RoomManager:
             members = room_members(self._load_index().get(room_id) or {})
         all_msgs = [m for m in self.get_messages(room_id) if upto_seq is None or m["_seq"] <= upto_seq]
         last_seq = all_msgs[-1]["_seq"] if all_msgs else 0
-        lines = transcript(all_msgs, members, for_agent, own_sender, since_seq, limit)
+        code = label_code(str(m.get("text") or "") for m in all_msgs)
+        lines = transcript(all_msgs, members, for_agent, own_sender, code, since_seq, limit)
         agent = next((a for a, info in ROOM_AGENTS.items() if info.sender == own_sender), None)
         if agent is not None:
-            lines += coordination_notes(*self._others_at_work(room_id, agent, last_seq), all_msgs)
+            lines += coordination_notes(*self._others_at_work(room_id, agent, last_seq), all_msgs, code)
         return "\n".join(lines), last_seq
 
     def _others_at_work(

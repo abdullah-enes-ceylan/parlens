@@ -3,7 +3,8 @@
 agy runs the hooks and MCP servers that a project brings along as soon as it opens the folder:
 in plan mode too, and in print mode also in a folder the user never trusted (seen with agy
 1.6.4). Nothing turns that off, so agy isn't started there. `claude -p` runs a project's hooks
-without asking as well, but can leave the project's settings out. Codex runs neither.
+without asking as well, but can leave the project's settings out. Codex runs neither. What the
+project's git settings can start is in git_programs.py.
 """
 
 from __future__ import annotations
@@ -15,6 +16,7 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from .config import BridgeConfig, ConfigError, find_config_file, read_config_file
+from .git_programs import git_programs
 
 log = logging.getLogger("parlens.trust")
 
@@ -101,6 +103,13 @@ def unknown_agy_programs(folder: Path, config: BridgeConfig) -> list[Path]:
     """The files that keep agy from being started here."""
     found = agy_programs(folder)
     return [] if not found or _trusts(_by_parlens(config), found) or _trusts(_by_agy(), found) else found
+
+
+def unknown_git_programs(folder: Path, config: BridgeConfig, agent: str) -> tuple[Path, list[str]]:
+    """Where the project begins, and what in its git settings keeps `agent` from being started here."""
+    root, found = git_programs(folder)
+    trusted = found and (_trusts(_by_parlens(config), [root]) or (agent == "claude" and _trusts(_by_claude(), [root])))
+    return root, [] if trusted else found
 
 
 def unknown_claude_settings(folder: Path, config: BridgeConfig) -> list[Path]:

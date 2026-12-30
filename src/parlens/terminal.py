@@ -23,8 +23,12 @@ def terminal_line(args: list[str]) -> str:
     """A command to paste into a terminal: PowerShell on Windows, a POSIX shell elsewhere."""
     if not IS_WINDOWS:
         return shlex.join(args)
-    # PowerShell: single quotes are literal; "&" runs a quoted program.
-    quoted = [a if re.fullmatch(r"[\w:.\\/-]+", a) else "'" + a.replace("'", "''") + "'" for a in args]
+    if any(c in a for a in args for c in "\r\n\0"):  # no path has them there
+        raise ValueError("a line break can't be pasted")
+    # PowerShell: single quotes are literal; "&" runs a quoted program. The curved ones end a text as well.
+    quoted = [
+        a if re.fullmatch(r"[\w:.\\/=-]+", a) else "'" + re.sub("['\u2018-\u201b]", lambda m: m[0] * 2, a) + "'" for a in args
+    ]
     return ("& " if quoted[0].startswith("'") else "") + " ".join(quoted)
 
 

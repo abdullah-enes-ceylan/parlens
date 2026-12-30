@@ -33,7 +33,7 @@ from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmCall, NpmManager
 from .processes import NESTED_TEXT
 from .prompts import add_commands
 from .room_agents import room_members
-from .room_context import ADDRESSING_RULE, quote_labels, speaker_label
+from .room_context import ADDRESSING_RULE, CODE_RULE, label_code, quote_labels, speaker_label
 from .service import ServiceClient, load_or_create_token
 from .permissions import can_ask
 from .runner import MAX_PROMPT_BYTES, AgyRunner, BridgeError, FolderNotAllowed
@@ -782,9 +782,10 @@ def create_server(
             header = f"[room={meta['room_id']} | name={meta['name']} | folder={meta['folder']} | {agents}]"
             if not msgs:
                 return f"{header}\n(no new messages)"
-            lines = [header, ADDRESSING_RULE]
+            code = label_code(str(m.get("text") or "") for m in msgs)
+            lines = [header, ADDRESSING_RULE, CODE_RULE.format(code=code)]
             for m in msgs:
-                lines.append(f"\n#{m['_seq']} [{speaker_label(m, room_members(meta))} | {m.get('ts', '')}]\n{quote_labels(str(m.get('text') or ''))}")
+                lines.append(f"\n#{m['_seq']} [{code} {speaker_label(m, room_members(meta))} | {m.get('ts', '')}]\n{quote_labels(str(m.get('text') or ''))}")
             return "\n".join(lines)
 
         @_tool("Post into a room", WORKS)
