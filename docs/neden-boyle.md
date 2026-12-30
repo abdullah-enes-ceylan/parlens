@@ -179,7 +179,11 @@ Son güncelleme: 4.0.0 (30 Aralık 2026)
 
 **Neden 4.0.0'dan önce dosyaları böldük?** `viewer.py` 5.000 satırı geçmişti, ajan isimleri de 11 dosyaya dağılmıştı. Dördüncü ajanı (OpenCode) eklemeden önce toparladık.
 
-**Neden `server.py` hâlâ büyük?** Bölme planı hazır ama 4.0.0'dan sonraya bırakıldı. Kullanıcıya bir şey kazandırmıyordu, yayından hemen önce de risk olurdu.
+**Neden MCP araçları ayrı dosyalarda?** 22 aracın hepsi `server.py` içinde 660 satırlık tek bir fonksiyondaydı. 4.0.0'dan hemen sonra gruplara böldük. Önce yapmadık, çünkü kullanıcıya bir şey kazandırmıyordu ve yayından önce risk olurdu. Küçük gruplar (geçmiş ve npm) `server.py`'de kaldı, kendi dosyalarına değmezlerdi.
+
+**Neden araçlar bir fonksiyonun (`add`) içinde tanımlı?** Bazıları kurulu ajanlara göre değişiyor. Dışarıda dursalar bir sunucunun ajan listesi ötekine karışırdı.
+
+**Neden klasör izni sorusu ayrı dosyada?** Güvenlikle ilgili tek iş o, diğer yardımcılara karışmasın.
 
 **Neden satır sınırı koymadık?** Amaç kısa dosya değil, her dosyanın tek bir işi olması. Yeni özellik kendi dosyasına gider.
 

@@ -112,7 +112,7 @@ Adında `agy` geçse de `ask_agy_result`, `ask_agy_list` ve `ask_agy_cancel` bü
 
 `ask_agents` soran ajanı kendiliğinden listeden çıkarır. OpenCode'a sadece ayarda bir model seçiliyse sorar. Biri hata verirse diğerlerinin cevabı yine gelir.
 
-**Kodda:** `server.py`.
+**Kodda:** `tools_agents.py` (iş verme, arka plan işleri, compact), `tools_review.py` (inceleme, analiz, arama), `tools_rooms.py` (odalar), `server.py` (geçmiş, npm ve hepsini birleştiren kısım).
 
 ## 5. Compact
 
@@ -135,7 +135,7 @@ Sohbetin numarası değişmez, aynı yerden devam edersin.
 - Konu değişiyorsa compact yerine yeni sohbet aç.
 - **Sadece agy için var.** Claude, Codex ve OpenCode için yok, odalarda düğmesi yok, kendiliğinden de çalışmaz.
 
-**Kodda:** `server.py` (`agy_compact`), `runner.py` (`start_compact`), kontrol kısmı `agy_backend.py` (`outcome`).
+**Kodda:** `tools_agents.py` (`agy_compact`), `runner.py` (`start_compact`), kontrol kısmı `agy_backend.py` (`outcome`).
 
 ## 6. Değişiklik inceleme
 
@@ -155,7 +155,7 @@ Sohbetin numarası değişmez, aynı yerden devam edersin.
 5. İnceleyen ajan salt okunur çalışır, önem sırasına göre yazar.
 6. Cevabın başında neyin gönderildiği ve neyin dışarıda kaldığı yazar.
 
-**Kodda:** `diff.py` (`collect`), istek metni `server.py` (`_review_prompt`).
+**Kodda:** `diff.py` (`collect`), istek metni `tools_review.py` (`_review_prompt`).
 
 ## 7. Hazır komutlar (/parlens:...)
 
@@ -283,7 +283,7 @@ Hepsi birlikte en fazla 150.000 bayt. Fazlaysa en eskiler kısalır. Ajana ayrı
 - OpenCode projenin ayarlarını hiçbir modda okumaz.
 - `.git` ayarları program başlatıyorsa Claude ve Codex hiç, agy ve OpenCode `auto` modunda başlamaz.
 
-**Kodda:** `permissions.py`, `project_trust.py`, `git_programs.py`.
+**Kodda:** `folder_question.py` (soruyu soran kısım), `permissions.py`, `project_trust.py`, `git_programs.py`.
 
 ## 12. Salt okunur ajan git'e nasıl bakıyor
 

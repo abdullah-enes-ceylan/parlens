@@ -4690,7 +4690,7 @@ class TestToolHints(unittest.TestCase):
 
         for tool, args in calls:
             with self.subTest(tool=tool, **args), mock.patch.object(runner, "ask_sync", return_value="ok") as ask, \
-                    mock.patch("parlens.server.collect"), mock.patch("parlens.server._review_prompt", return_value="p"):
+                    mock.patch("parlens.tools_review.collect"), mock.patch("parlens.tools_review._review_prompt", return_value="p"):
                 result = asyncio.run(call(tool, args))
                 self.assertFalse(result.is_error, result.content)
                 self.assertEqual({c.kwargs["mode"] for c in ask.call_args_list}, {"plan"})
@@ -7206,7 +7206,7 @@ class TestFolderPermission(unittest.TestCase):
         self.assertTrue(self._call(self.new)[0])
 
     def test_the_answer_applies_to_the_folder_that_was_shown(self) -> None:
-        from parlens.server import FolderAnswer, folder_access
+        from parlens.folder_question import FolderAnswer, folder_access
         from mcp.server.elicitation import AcceptedElicitation
 
         # The path moved elsewhere while the dialog was open (a link was redirected).

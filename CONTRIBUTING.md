@@ -51,7 +51,10 @@ parlens service stop
 
 | File in `src/parlens` | What it does |
 | --- | --- |
-| `server.py` | The MCP tools. |
+| `server.py` | The MCP server: puts the tools together and runs them. The small ones (history, npm) are in it. |
+| `tools_agents.py`, `tools_review.py`, `tools_rooms.py` | The MCP tools: handing work to agents and background tasks; analysis, reviews and search; rooms. |
+| `tool_kit.py` | What all tools share: what they say of themselves, and how they call an agent. |
+| `folder_question.py` | The question to the user before a tool works in a folder that isn't allowed. |
 | `commands.py`, `prompts.py` | The ready commands: their texts and the files for Claude Code, and the same as MCP prompts. |
 | `runner.py` | Calls agents: who may run where, the jobs, what happens now. |
 | `proc_exec.py` | Runs a program, reads its output, and stops it with everything it started. |
