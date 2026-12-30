@@ -13,6 +13,11 @@
 
 If you use the ready commands in Claude, run `parlens connect claude` once more, and they know OpenCode too.
 
+### Fixed
+
+- An answer is no longer lost when an agent reports its tokens in a form that Parlens doesn't know.
+- A setting of the wrong kind in `config.json`, such as a number for `default_model`, gives a clear message instead of an error in the middle of a call. `max_output_chars: 0`, which cut every answer away, is refused.
+
 ## 3.5.2
 
 **Please update, above all if you open projects that you got as an archive (a zip, for example).** Until then don't let agents look into such a project. Projects from `git clone` are not affected.

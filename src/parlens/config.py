@@ -360,7 +360,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
     if cfg_file:
         raw = read_config_file(cfg_file)
 
-    def _int(key: str, default: int, env_name: str | None = None) -> int:
+    def _int(key: str, default: int, env_name: str | None = None, least: int = 0) -> int:
         """A whole number from the environment or the file; missing, null or "" = default."""
         val = env(env_name) if env_name else None
         source = f"PARLENS_{env_name}" if val else f'"{key}" in {cfg_file}'
@@ -368,9 +368,23 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         if val is None or val == "":
             return default
         try:
-            return int(val)
-        except (TypeError, ValueError):
-            raise ConfigError(f"{source} must be a whole number, not {val!r}.") from None
+            number = int(val)
+        except (TypeError, ValueError, OverflowError):
+            number = None
+        if number is None or isinstance(val, bool):
+            raise ConfigError(f"{source} must be a whole number, not {val!r}.")
+        if number < least:
+            raise ConfigError(f"{source} must be at least {least}, not {val!r}.")
+        return number
+
+    def _text(key: str, env_name: str) -> str | None:
+        """Text from the environment or the file; missing, null or "" = None."""
+        val = env(env_name) or raw.get(key)
+        if val is None or val == "":
+            return None
+        if not isinstance(val, str):
+            raise ConfigError(f'"{key}" in {cfg_file} must be text in quotes, not {val!r}.')
+        return val
 
     def _bool(key: str, default: bool, env_name: str) -> bool:
         """True or false from the environment or the file; missing, null or "" = default."""
@@ -446,16 +460,16 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
             env("DEFAULT_MODE")
             or raw.get("default_mode") or "plan"
         ),
-        default_model=env("DEFAULT_MODEL") or raw.get("default_model"),
-        default_effort=env("DEFAULT_EFFORT") or raw.get("default_effort"),
-        caller_model=env("CALLER_MODEL") or raw.get("caller_model"),
+        default_model=_text("default_model", "DEFAULT_MODEL"),
+        default_effort=_text("default_effort", "DEFAULT_EFFORT"),
+        caller_model=_text("caller_model", "CALLER_MODEL"),
         fallback_models=fallback_models,
         blocked_model_patterns=blocked,
         quota_cooldown_s=_int("quota_cooldown_s", 300),
         default_timeout_s=_int("default_timeout_s", 0, "DEFAULT_TIMEOUT_S"),
         watchdog_idle_s=_int("watchdog_idle_s", 1200, "WATCHDOG_IDLE_S"),
-        max_output_chars=_int("max_output_chars", 50_000),
-        max_err_chars=_int("max_err_chars", 4_000),
+        max_output_chars=_int("max_output_chars", 50_000, least=1),
+        max_err_chars=_int("max_err_chars", 4_000, least=1),
         enable_npm_tools=_bool("enable_npm_tools", True, "ENABLE_NPM"),
         viewer_enabled=_bool("viewer_enabled", True, "VIEWER_ENABLED"),
         viewer_host=viewer_host,

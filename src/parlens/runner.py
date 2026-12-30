@@ -37,7 +37,7 @@ from .backends import (
     truncate,
 )
 from .changes import Snapshot, changes_since, changes_text, snapshot
-from .config import BridgeConfig, env
+from .config import BridgeConfig, env, make_private_dir
 from .filelock import file_lock
 from .live import HEARTBEAT_S, LiveBoard
 from .opencode_backend import OpenCodeBackend, discover_opencode_path
@@ -1217,6 +1217,16 @@ class AgyRunner:
             })
         return result
 
+    def check_log_dir(self) -> None:
+        """Make the log folder again if somebody deleted it: agents are asked about themselves in there,
+        because no project's files lie in it."""
+        try:
+            make_private_dir(self.config.log_dir)
+        except OSError as e:
+            raise BridgeError(f"The log folder {self.config.log_dir} can't be created: {e}") from None
+        if not self.config.log_dir.is_dir():
+            raise BridgeError(f"The log folder {self.config.log_dir} is not a folder.")
+
     def list_cli_models(self, agent: str, refresh: bool = False) -> list[str]:
         """The models an agent's CLI offers to the signed-in user, best first; empty if it doesn't say.
 
@@ -1230,6 +1240,7 @@ class AgyRunner:
             return known
         models: list[str] = []
         try:
+            self.check_log_dir()
             rc, out, err = self._exec_process(cmd, self.config.log_dir, 20, label=backend.cli)
             if rc != 0:
                 raise BridgeError(truncate(err.strip(), 300))

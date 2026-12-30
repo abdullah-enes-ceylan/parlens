@@ -7,6 +7,7 @@ the same for every agent and lives in runner.py. A Backend only knows its own CL
 from __future__ import annotations
 
 import json
+import math
 import os
 import re
 import time
@@ -88,6 +89,13 @@ def truncate(text: str, limit: int, tail: bool = False) -> str:
     if len(text) <= limit:
         return text
     return ("...[truncated]\n" + text[-limit:]) if tail else (text[:limit] + "\n...[truncated]")
+
+
+def token_sum(*counts: Any) -> int | None:
+    """The sum of token counts as a CLI gave them, None if none is a number: a count is only for show and
+    must not cost the user the answer."""
+    numbers = [int(c) for c in counts if isinstance(c, (int, float)) and not isinstance(c, bool) and math.isfinite(c)]
+    return sum(numbers) if numbers else None
 
 
 def no_reply_text(info: dict[str, Any]) -> str:
@@ -316,9 +324,9 @@ class AgyStream:
         """A token count of this turn. The result has the sum of all turns of the conversation,
         so it is only used for an agy that doesn't give the counts per step."""
         if self._usage:
-            return sum(int(u.get(key) or 0) for u in self._usage.values())
+            return token_sum(*(u.get(key) for u in self._usage.values()))
         usage = (self.result or {}).get("usage")
-        return usage.get(key) if isinstance(usage, dict) else None
+        return token_sum(usage.get(key)) if isinstance(usage, dict) else None
 
     @property
     def ended(self) -> bool:
@@ -504,7 +512,7 @@ def main_model_from_usage(usage: Any) -> str | None:
     def total_in(v: Any) -> int:
         if not isinstance(v, dict):
             return 0
-        return sum(int(v.get(k) or 0) for k in ("inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"))
+        return token_sum(*(v.get(k) for k in ("inputTokens", "cacheReadInputTokens", "cacheCreationInputTokens"))) or 0
 
     entries = [(k, v) for k, v in usage.items() if k]
     if not entries:
@@ -595,14 +603,13 @@ class ClaudeBackend(Backend):
         if not ok and not text and isinstance(res.get("errors"), list):
             text = "\n".join(str(e) for e in res["errors"])  # e.g. an unknown conversation
         usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
-        counts = [usage.get(k) for k in ("input_tokens", "cache_creation_input_tokens", "output_tokens")]
         model = stream.model or main_model_from_usage(res.get("modelUsage"))
         return AgentOutcome(
             status="SUCCESS" if ok else str(res.get("subtype") if res.get("subtype") != "success" else "ERROR"),
             text=text or stream.partial_text,
             session=stream.session_id,
-            tokens=sum(int(c or 0) for c in counts) if any(c is not None for c in counts) else None,
-            cache_tokens=usage.get("cache_read_input_tokens"),
+            tokens=token_sum(*(usage.get(k) for k in ("input_tokens", "cache_creation_input_tokens", "output_tokens"))),
+            cache_tokens=token_sum(usage.get("cache_read_input_tokens")),
             error="" if ok else text,
             model=model,
             note="\n".join(filter(None, (
@@ -819,12 +826,12 @@ class CodexBackend(Backend):
         if not stream.completed:
             return None
         used, cached, written = (
-            stream.usage.get(k) for k in ("input_tokens", "cached_input_tokens", "output_tokens")
+            token_sum(stream.usage.get(k)) for k in ("input_tokens", "cached_input_tokens", "output_tokens")
         )
         return AgentOutcome(
             status="SUCCESS", text=stream.answer, session=stream.session_id,
             # Codex counts the cached tokens as input too.
-            tokens=None if used is None else max(0, int(used) - int(cached or 0)) + int(written or 0),
+            tokens=None if used is None else max(0, used - (cached or 0)) + (written or 0),
             cache_tokens=cached,
         )
 

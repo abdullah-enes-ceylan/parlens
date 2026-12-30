@@ -276,6 +276,45 @@ def fake_exec_stream(events, seen=None, rc=0, err="", raise_exc=None):
     return _run
 
 
+class TestOddCounts(unittest.TestCase):
+    """A CLI that gives something else than a number for its tokens must not cost the user the answer."""
+
+    ODD = ("many", None, [1], {"a": 1}, True, float("nan"), float("inf"))
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        cfg = BridgeConfig(
+            agy_path=sys.executable, claude_path=sys.executable, codex_path=sys.executable, allowed_roots=[self.root], log_dir=self.root / "logs",
+        )
+        self.events: list[dict] = []
+        self.runner = AgyRunner(cfg, on_event=self.events.append)
+        self.addCleanup(self.runner.cleanup_all)
+        self.runner.agy.help_text = "--print --settings"
+
+    def _tokens(self, agent: str, events: list[dict]) -> tuple:
+        with mock.patch("parlens.runner.exec_stream", side_effect=fake_exec_stream(events)):
+            self.assertIn("KIRAZ", self.runner.ask_sync("hi", str(self.root), agent=agent))
+        return self.events[-1]["tokens"], self.events[-1]["cache_tokens"]
+
+    def test_the_answer_arrives_all_the_same(self) -> None:
+        for odd in self.ODD:
+            with self.subTest(odd=odd):
+                claude = claude_events("KIRAZ", usage={"claude-x": {"inputTokens": odd}, "claude-y": {"inputTokens": 5}})
+                claude[-1]["usage"] = {"input_tokens": odd, "output_tokens": 7, "cache_read_input_tokens": odd}
+                self.assertEqual(self._tokens("claude", claude), (7, None))
+                self.assertEqual(self.events[-1]["model"], "claude-y")
+                codex = codex_events("KIRAZ", usage={"input_tokens": 9, "cached_input_tokens": odd, "output_tokens": odd})
+                self.assertEqual(self._tokens("codex", codex), (9, None))
+                codex = codex_events("KIRAZ", usage={"input_tokens": odd, "output_tokens": 3})
+                self.assertEqual(self._tokens("codex", codex), (None, None))
+                end = {"event": "result", "result": {"status": "SUCCESS", "response": "KIRAZ", "usage": {"total_tokens": odd}}}
+                step = {"event": "step_update", "step_update": {"step_index": 1, "state": "DONE", "usage": {"total_tokens": odd}}}
+                self.assertEqual(self._tokens("agy", [end]), (None, None))
+                self.assertEqual(self._tokens("agy", [step, end]), (None, None))
+
+
 def _uncoded(prompt: str) -> str:
     """A prompt without the code in its labels, which is another one each time."""
     return re.sub(r"(?m)^(#\d+ )?([\[(])[0-9a-f]{8} ", lambda m: (m[1] or "") + m[2], prompt)
@@ -3430,6 +3469,26 @@ class TestOpenCode(unittest.TestCase):
     def _config(self) -> dict:
         return json.loads(self.seen["kw"]["env"]["OPENCODE_CONFIG_CONTENT"])
 
+    def test_the_log_folder_may_be_gone(self) -> None:
+        folders = []
+
+        def process(cmd, cwd, *a, **kw):
+            folders.append((Path(cwd), Path(cwd).is_dir()))
+            return (0, "deepseek/deepseek-chat\n", "") if cmd[1] == "models" else self._process(cmd, cwd, *a, **kw)
+
+        with mock.patch.object(self.runner, "_exec_process", side_effect=process):
+            for ask in (self._ask, lambda: self.runner.list_cli_models("opencode")):
+                shutil.rmtree(self.cfg.log_dir)
+                self.assertTrue(ask())
+                self.assertEqual(folders[-1], (self.cfg.log_dir, True))
+            shutil.rmtree(self.cfg.log_dir)
+            self.cfg.log_dir.write_text("a file", encoding="utf-8")  # it can't be made
+            self.backend._checked = None
+            with self.assertRaisesRegex(BridgeError, "log folder"):
+                self.runner.check_log_dir()
+            self.assertEqual(self.runner.list_cli_models("opencode", refresh=True), [])
+            self.cfg.log_dir.unlink()
+
     def test_how_it_is_started(self) -> None:
         out = self._ask()
         cmd, kw = self.seen["cmd"], self.seen["kw"]
@@ -5780,6 +5839,34 @@ class TestConfigSafety(unittest.TestCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["viewer_port"], 9123)
         self.assertNotIn("Invalid port", out)
+
+    def test_config_text_and_numbers_of_the_wrong_kind(self) -> None:
+        from parlens.config import ConfigError
+
+        def refused(key: str, *values: object) -> None:
+            for bad in values:
+                with self.subTest(key=key, bad=bad):
+                    self._write(self.home_cfg, {key: bad})
+                    with self.assertRaises(ConfigError) as ctx:
+                        load_config()
+                    self.assertIn(key, str(ctx.exception))
+                    self.assertIn(str(self.home_cfg), str(ctx.exception))
+
+        for key in ("default_model", "default_effort", "caller_model"):
+            refused(key, 123, True, ["a"], {"a": 1})
+            for empty in (None, ""):
+                self._write(self.home_cfg, {key: empty})
+                self.assertIsNone(getattr(load_config(), key))
+            self._write(self.home_cfg, {key: "low"})
+            self.assertEqual(getattr(load_config(), key), "low")
+        for key in ("max_output_chars", "max_err_chars"):  # with 0 every answer would be cut away
+            refused(key, 0, -5, True, float("inf"))
+            self._write(self.home_cfg, {key: 1})
+            self.assertEqual(getattr(load_config(), key), 1)
+        for key in ("watchdog_idle_s", "default_timeout_s", "quota_cooldown_s"):
+            refused(key, -1)
+            self._write(self.home_cfg, {key: 0})
+            self.assertEqual(getattr(load_config(), key), 0)
 
     def test_config_booleans_accept_words_and_reject_invalid(self) -> None:
         from parlens.config import ConfigError

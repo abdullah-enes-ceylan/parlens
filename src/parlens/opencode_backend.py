@@ -21,7 +21,7 @@ import threading
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from .backends import AgentCommand, AgentOutcome, AgentRequest, Backend, BridgeError, _find_cli, truncate
+from .backends import AgentCommand, AgentOutcome, AgentRequest, Backend, BridgeError, _find_cli, token_sum, truncate
 from .config import IS_WINDOWS
 from .processes import agent_env
 
@@ -183,7 +183,7 @@ class OpenCodeStream:
             ("new", (tokens.get("input"), tokens.get("output"), tokens.get("reasoning"), cache.get("write"))),
             ("cached", (cache.get("read"),)),
         ):
-            self.usage[name] = self.usage.get(name, 0) + sum(int(v) for v in values if isinstance(v, (int, float)))
+            self.usage[name] = self.usage.get(name, 0) + (token_sum(*values) or 0)
 
     @property
     def ended(self) -> bool:
@@ -307,6 +307,7 @@ class OpenCodeBackend(Backend):
             if self._checked == program:
                 return
             # In our own folder: here a project has no programs lying around.
+            self.runner.check_log_dir()
             said = self._ask(["debug", "agents", "--standalone"], self.runner.config.log_dir, job)
             agents = {a.get("id"): a.get("permissions") for a in said if isinstance(a, dict)} if isinstance(said, list) else {}
             for mode in TOOLS:
