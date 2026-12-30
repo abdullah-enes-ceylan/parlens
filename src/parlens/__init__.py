@@ -1,3 +1,3 @@
-"""Parlens: an MCP server through which Claude, Codex and Antigravity hand work to each other."""
+"""Parlens: an MCP server through which Claude, Codex, Antigravity and OpenCode hand work to each other."""
 
-__version__ = "3.5.2"
+__version__ = "4.0.0"
