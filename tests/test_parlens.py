@@ -4696,6 +4696,83 @@ class TestToolHints(unittest.TestCase):
                 self.assertEqual({c.kwargs["mode"] for c in ask.call_args_list}, {"plan"})
 
 
+class TestSmallTools(unittest.TestCase):
+    """The tools that only pass something on, called as an app calls them."""
+
+    def setUp(self) -> None:
+        from parlens.server import create_server
+
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.mcp, self.runner, self.npm, self.store = create_server(BridgeConfig(
+            agy_path=sys.executable, allowed_roots=[self.root], log_dir=self.root / "logs", enable_npm_tools=True,
+        ))[:4]
+        self.addCleanup(self.runner.cleanup_all)
+        self.addCleanup(self.npm.cleanup_all)
+
+    def _call(self, tool: str, **args: object) -> tuple[bool, str]:
+        import asyncio
+
+        from mcp import Client
+
+        async def go():
+            async with Client(self.mcp) as client:
+                return await client.call_tool(tool, args)
+
+        got = asyncio.run(go())
+        return bool(got.is_error), got.content[0].text
+
+    def test_agy_models(self) -> None:
+        with mock.patch.object(self.runner.agy, "list_models", return_value="gemini-x\tGemini X") as asked:
+            self.assertEqual(self._call("agy_models"), (False, "gemini-x\tGemini X"))
+            self._call("agy_models", refresh=True)
+        self.assertEqual([c.kwargs for c in asked.call_args_list], [{"refresh": False}, {"refresh": True}])
+        with mock.patch.object(self.runner.agy, "list_models", side_effect=BridgeError("agy is gone")):
+            error, text = self._call("agy_models")
+        self.assertTrue(error)
+        self.assertIn("agy is gone", text)
+
+    def test_agy_stats(self) -> None:
+        self.assertIn("Requests: 0", self._call("agy_stats")[1])
+        common = {"turn_id": "t1", "tool": "ask_agy", "folder": str(self.root), "model": "gemini-x"}
+        self.store.append_event({**common, "event": "request", "text": "q"})
+        self.store.append_event({**common, "event": "response", "status": "SUCCESS", "text": "a", "tokens": 1200, "cache_tokens": 300, "elapsed_s": 2.0})
+        error, text = self._call("agy_stats")
+        self.assertFalse(error, text)
+        for part in ("Requests: 1 | Responses: 1 | Errors: 0", "Total tokens: 1,200", "By model:", "gemini-x: 1 calls, 1,200 tokens"):
+            self.assertIn(part, text)
+
+    def test_ask_agy_cancel(self) -> None:
+        with mock.patch.object(self.runner, "cancel_job", side_effect=lambda job_id: job_id == "abc") as cancel:
+            self.assertEqual(self._call("ask_agy_cancel", job_id="abc"), (False, "job_id=abc | status=CANCELLED"))
+        cancel.assert_called_once_with("abc")
+        self.assertEqual(self._call("ask_agy_cancel", job_id="nope"), (False, "job_id=nope | not running or unknown."))
+
+    def test_npm_log_status_and_stop(self) -> None:
+        from parlens.proc_exec import popen_platform_kwargs
+
+        where = {"folder": str(self.root), "task": "dev"}
+        self.assertEqual(self._call("npm_status"), (False, "No running processes."))
+        self.assertEqual(self._call("npm_stop", **where), (False, "No running process."))
+        proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], **popen_platform_kwargs())
+        self.addCleanup(proc.wait, 10)
+        self.addCleanup(proc.kill)
+        self.npm._procs[(str(self.root), "dev")] = proc
+        log = self.npm._log_path(self.root, "dev")
+        log.parent.mkdir(parents=True, exist_ok=True)
+        log.write_text("one\ntwo\nthree\n", encoding="utf-8")
+        self.assertIn(f"pid={proc.pid} | running", self._call("npm_status")[1])
+        error, text = self._call("npm_log", **where, lines=2)
+        self.assertEqual((error, text.split()), (False, ["[dev", "|", "running]", "two", "three"]))
+        self.assertEqual(self._call("npm_stop", **where), (False, f"Stopped (pid={proc.pid})."))
+        self.assertIsNotNone(proc.wait(10))
+        for tool in ("npm_log", "npm_stop"):  # a folder that isn't allowed: the reason, not a crash
+            error, text = self._call(tool, folder=str(self.root.parent), task="dev")
+            self.assertTrue(error, tool)
+            self.assertIn("outside allowed_roots", text)
+
+
 class TestReadyCommands(unittest.TestCase):
     """MCP prompts: Claude Code shows them as commands (commands.py)."""
 
