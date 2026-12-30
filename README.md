@@ -365,6 +365,7 @@ So don't count on the list to keep files secret from an agent, and use `auto` on
 - Antigravity runs the hooks and MCP servers in a project's `.agents` folder, read-only too, and has no switch against it. Parlens doesn't start it there and tells you which files are in the way.
 - Claude, when it may change files, runs without the project's `.claude` settings (hooks, permissions, skills). The answer says so.
 - Claude read-only and Codex don't run any of this.
+- A project that reaches you as an archive can also bring a `.git` folder with settings that start programs. Claude and Codex aren't started there; Parlens shows you the settings. `git clone` never brings any. If you use git-crypt or something similar that is set up in the project itself, trust that project once.
 
 If you know the project, trust it in Antigravity or Claude Code, or for all of them:
 
