@@ -6768,6 +6768,160 @@ class TestConfigSafety(unittest.TestCase):
         self.assertEqual(cfg.room_claude_models, ["opus"])
 
 
+class TestOneLineInstall(unittest.TestCase):
+    """install.sh and install.ps1, with a stand-in for uv. The real thing runs on GitHub, see .github/workflows/install.yml."""
+
+    ROOT = Path(__file__).resolve().parents[1]
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name).resolve() / "home dir"
+        self.stands = self.home / "stand-ins"
+        self.bin = self.home / ".local" / "bin"
+        self.stands.mkdir(parents=True)
+        self.bin.mkdir(parents=True)
+        self.calls = self.home / "calls.txt"
+
+    def _program(self, folder: Path, name: str, sh: str, cmd: str) -> None:
+        if os.name == "nt":
+            (folder / f"{name}.cmd").write_text(f"@echo off\r\n{cmd}\r\n", encoding="ascii")
+        else:
+            (folder / name).write_text(f"#!/bin/sh\n{sh}\n", encoding="utf-8")
+            (folder / name).chmod(0o755)
+
+    def _uv(self, rc: int = 0) -> None:
+        log, home = self.calls, self.bin
+        made = self.home / "made"
+        made.mkdir(exist_ok=True)
+        self._program(made, "parlens", f'echo "parlens $*" >> "{log}"; echo "parlens 9.9.9"', f'echo parlens %*>> "{log}"\r\necho parlens 9.9.9')
+        file = "parlens.cmd" if os.name == "nt" else "parlens"
+        self._program(self.stands, "uv", f"""echo "uv $* [$UV_PYTHON_PREFERENCE]" >> "{log}"
+case "$*" in "tool dir --bin") echo "{home}";; "tool install"*) [ {rc} = 0 ] && cp "{made / file}" "{home}/"; exit {rc};; esac""",
+                      f"""echo uv %* [%UV_PYTHON_PREFERENCE%]>> "{log}"
+if "%1 %2"=="tool dir" echo {home}
+if "%1 %2"=="tool install" if {rc}==0 copy /y "{made / file}" "{home}" >nul
+if "%1 %2"=="tool install" exit /b {rc}""".replace("\n", "\r\n"))
+
+    def _env(self, **more: str) -> dict[str, str]:
+        system = os.environ.get("SystemRoot", "")
+        path = [str(self.stands), *([rf"{system}\System32", rf"{system}\System32\WindowsPowerShell\v1.0"] if os.name == "nt" else ["/usr/bin", "/bin"])]
+        keep = {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "TEMP", "TMP", "COMSPEC", "PATHEXT", "PSMODULEPATH", "WINDIR")}
+        return {**keep, "HOME": str(self.home), "USERPROFILE": str(self.home), "LOCALAPPDATA": str(self.home), "APPDATA": str(self.home),
+                "PATH": os.pathsep.join(path), "UV_NO_MODIFY_PATH": "1", **more}
+
+    def _install(self, **env: str) -> tuple[int, str, list[str]]:
+        """(exit code, what it said, the programs it called), started as in the README."""
+        if os.name == "nt":
+            file = str(self.ROOT / "install.ps1").replace("'", "''")
+            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "ByPass", "-c", f"Get-Content -Raw -LiteralPath '{file}' | iex"]
+            done = subprocess.run(cmd, env=self._env(**env), stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
+        else:
+            done = subprocess.run(["sh"], env=self._env(**env), input=(self.ROOT / "install.sh").read_text(encoding="utf-8"),
+                                  capture_output=True, text=True, timeout=60, start_new_session=True)  # no terminal
+        calls = self.calls.read_text(encoding="utf-8", errors="replace").splitlines() if self.calls.exists() else []
+        return done.returncode, done.stdout + done.stderr, [c.strip() for c in calls]
+
+    def test_it_installs_with_a_python_of_its_own(self) -> None:
+        self._uv()
+        rc, out, calls = self._install(PARLENS_YES="1")
+        self.assertEqual(rc, 0, out)
+        install = [c for c in calls if c.startswith("uv tool install")]
+        self.assertEqual(len(install), 1, calls)
+        self.assertRegex(install[0], r"^uv tool install --python 3\.\d+ parlens \[only-managed\]$")
+        self.assertIn("parlens --version", calls)
+        self.assertFalse([c for c in calls if "init" in c or "update-shell" in c], calls)
+        self.assertIn("9.9.9", out)
+        self.assertIn("parlens init", out)  # what comes next
+
+    def test_who_has_parlens_keeps_it(self) -> None:
+        self._uv()
+        for folder in (self.stands, self.bin):  # on the PATH, or only in the folder of uv
+            with self.subTest(folder.name):
+                self._program(folder, "parlens", "echo parlens 4.1.0", "echo parlens 4.1.0")
+                rc, out, calls = self._install(PARLENS_YES="1")
+                self.assertEqual((rc, calls), (0, []), out)
+                self.assertIn("4.1.0", out)
+                self.assertIn("parlens update", out)
+                next(folder.glob("parlens*")).unlink()
+
+    def test_without_a_terminal_it_does_nothing_unasked(self) -> None:
+        self._uv()
+        rc, out, calls = self._install()
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual(calls, [])
+        self.assertIn("PARLENS_YES", out)
+
+    def test_it_says_so_when_it_did_not_work(self) -> None:
+        self._uv(rc=2)
+        rc, out, calls = self._install(PARLENS_YES="1")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("Parlens was not installed", out)
+        self.assertNotIn("parlens --version", calls)
+
+    @unittest.skipIf(os.name == "nt", "a pseudo terminal")
+    def test_it_asks_in_the_terminal_although_it_comes_through_a_pipe(self) -> None:
+        import pty
+
+        for answer, started in (("n", False), ("", True)):
+            with self.subTest(answer=answer):
+                self._uv()
+                self.calls.unlink(missing_ok=True)
+                pid, fd = pty.fork()
+                if pid == 0:
+                    os.execve("/bin/sh", ["sh", "-c", f'cat "{self.ROOT / "install.sh"}" | sh'], self._env())
+                said = b""
+                with contextlib.suppress(OSError):  # the end, on Linux
+                    while part := os.read(fd, 4096):
+                        said += part
+                        if said.endswith(b"[Y/n]: "):
+                            os.write(fd, answer.encode() + b"\n")
+                os.waitpid(pid, 0)
+                os.close(fd)
+                calls = self.calls.read_text(encoding="utf-8").splitlines() if self.calls.exists() else []
+                self.assertEqual(any("tool install" in c for c in calls), started, said)
+                self.assertEqual("parlens init" in calls, started, said)
+                for file in self.bin.glob("parlens"):
+                    file.unlink()
+
+    @unittest.skipIf(os.name == "nt", "a stand-in for curl")
+    def test_it_gets_uv_if_it_is_missing(self) -> None:
+        self._uv()
+        uv = self.home / "uv-to-install"
+        (self.stands / "uv").rename(uv)
+        installer = f'echo "installer $UV_INSTALL_DIR" >> "{self.calls}"; mkdir -p "$UV_INSTALL_DIR"; cp "{uv}" "$UV_INSTALL_DIR/uv"'
+        self._program(self.stands, "curl", f"""echo "curl $*" >> "{self.calls}"
+while [ $# -gt 0 ]; do [ "$1" = -o ] && out=$2; shift; done
+echo '{installer}' > "$out\"""", "")
+        rc, out, calls = self._install(PARLENS_YES="1")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("https://astral.sh/uv/install.sh", calls[0])
+        self.assertEqual(calls[1], f"installer {self.bin}")
+        self.assertTrue(any("tool install" in c for c in calls), calls)
+        # No internet: nothing else is tried.
+        for file in (self.bin / "uv", self.bin / "parlens", self.calls):
+            file.unlink()
+        self._program(self.stands, "curl", "exit 6", "")
+        rc, out, calls = self._install(PARLENS_YES="1")
+        self.assertNotEqual(rc, 0)
+        self.assertEqual(calls, [])
+        self.assertIn("Parlens was not installed", out)
+
+    def test_what_is_in_the_scripts(self) -> None:
+        for name, last in (("install.sh", 'main "$@"'), ("install.ps1", "Install-Parlens")):
+            with self.subTest(name):
+                raw = (self.ROOT / name).read_bytes()
+                text = raw.decode("ascii")  # a terminal may read it in any code page
+                self.assertEqual(text.rstrip().splitlines()[-1].strip(), last)  # half a download does nothing
+                self.assertEqual(set(re.findall(r"https?://([^/\s\"')]+)", text)), {"github.com", "raw.githubusercontent.com", "astral.sh", "docs.astral.sh"})
+                self.assertNotIn("http://", text)
+                code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
+                self.assertNotRegex(code, r"\bsudo\b(?! )|RunAs|Set-ExecutionPolicy")
+                self.assertLess(len(code.splitlines()), 110)  # short enough to be read
+        self.assertNotIn(b"\r", (self.ROOT / "install.sh").read_bytes())
+        self.assertNotRegex((self.ROOT / "install.ps1").read_text(encoding="ascii"), r"(?m)^\s*exit\b")  # it would close the user's terminal
+
+
 class TestPastConversations(unittest.TestCase):
     """agy_conversations: lists, searches and reads what is in the log, only of allowed folders."""
 

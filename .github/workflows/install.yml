@@ -1,0 +1,98 @@
+name: One-line install
+
+# Runs the command of the README on computers that have never seen Parlens: it installs the newest
+# release from PyPI. Once a week as well, because uv and PyPI change without us.
+
+on:
+  push:
+    branches: [main, "ci/**"]
+    paths: [install.sh, install.ps1, .github/workflows/install.yml]
+  schedule:
+    - cron: "17 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  FROM: https://raw.githubusercontent.com/${{ github.repository }}/${{ github.sha }}
+
+jobs:
+  without-python:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { image: "ubuntu:22.04", get: "apt-get -qq update && apt-get -qq install -y curl ca-certificates >/dev/null" }
+          - { image: "debian:stable-slim", get: "apt-get -qq update && apt-get -qq install -y curl ca-certificates >/dev/null" }
+          - { image: "fedora:latest", get: "dnf -q install -y tar gzip >/dev/null" }
+          - { image: "alpine:latest", get: "apk add -q curl" }
+    steps:
+      - name: Install, twice, and use it
+        run: |
+          docker run --rm -e FROM -e GET='${{ matrix.get }}' '${{ matrix.image }}' sh -ec '
+            eval "$GET"
+            ! command -v python3
+            curl -LsSf "$FROM/install.sh" | PARLENS_YES=1 sh
+            sh -lc "parlens --version"
+            PATH="$HOME/.local/bin:$PATH"
+            curl -LsSf "$FROM/install.sh" | PARLENS_YES=1 sh | grep "already have"
+            mkdir /project; parlens init --non-interactive --roots /project >/dev/null
+            parlens service start; curl -fsS http://127.0.0.1:8765/api/health; parlens service stop
+            uv tool uninstall parlens; ! command -v parlens'
+
+  with-a-terminal:
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - name: Answer the questions
+        run: |
+          mkdir -p "$HOME/project"
+          line="curl -LsSf $FROM/install.sh | sh"
+          answers() { sleep 2; printf 'y\n'; sleep 60; for a in "$HOME/project" n 8790 n n n; do printf '%s\n' "$a"; sleep 2; done; sleep 5; }
+          if [ "$RUNNER_OS" = macOS ]; then answers | script -q /dev/null sh -c "$line"; else answers | script -qec "$line" /dev/null; fi
+          grep "$HOME/project" "$HOME/.parlens/config.json"
+          grep 8790 "$HOME/.parlens/config.json"
+      - name: A new terminal finds it
+        run: |
+          if [ "$RUNNER_OS" = macOS ]; then zsh -lc 'parlens --version'; else bash -lc 'parlens --version'; fi
+          "$HOME/.local/bin/parlens" service start
+          curl -fsS http://127.0.0.1:8790/api/health
+          "$HOME/.local/bin/parlens" service stop
+
+  windows:
+    runs-on: windows-latest
+    timeout-minutes: 15
+    steps:
+      - name: Install, twice
+        shell: cmd
+        run: |
+          set PARLENS_YES=1
+          powershell -ExecutionPolicy ByPass -c "irm %FROM%/install.ps1 | iex" || exit /b 1
+          powershell -ExecutionPolicy ByPass -c "irm %FROM%/install.ps1 | iex" | findstr /c:"already have" || exit /b 1
+      - name: A new terminal finds it
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $env:PATH = [Environment]::GetEnvironmentVariable('Path', 'User')
+          parlens --version
+          mkdir C:\project | Out-Null
+          parlens init --non-interactive --roots C:\project | Out-Null
+          parlens service start
+          Invoke-RestMethod http://127.0.0.1:8765/api/health
+          parlens service stop
+          if ($LASTEXITCODE) { exit 1 }
+      - name: PowerShell 7
+        shell: pwsh
+        run: |
+          uv tool uninstall parlens
+          $env:PARLENS_YES = 1
+          irm "$env:FROM/install.ps1" | iex
+          & "$env:USERPROFILE\.local\bin\parlens.exe" --version
+          if ($LASTEXITCODE) { exit 1 }
