@@ -2,7 +2,7 @@
 
 Her özelliğin arkasında ne olduğunu anlatan dosya. Neden böyle yapıldığı burada değil, [neden-boyle.md](neden-boyle.md) dosyasında.
 
-Son güncelleme: 4.0.0 (30 Aralık 2026)
+Son güncelleme: 4.1.0 (1 Ocak 2027)
 
 **İçindekiler**
 

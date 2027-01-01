@@ -14,9 +14,11 @@ Parlens connects the AI agents on your computer. Claude, Codex, Google Antigravi
 
 - **Let your agents hand work to each other.** Ask Claude to get a second opinion from Codex, or let Antigravity read a huge log so that Claude doesn't have to. There are ready-made tools for file analysis, critical reviews and searching a whole project.
 - **Ask several at once.** "Ask the others whether this design holds up": each agent looks at the project on its own, and the answers come back under each other.
+- **Let them debate.** `/parlens:debate` has the agents answer a question, then look for errors in each other's answers without knowing whose they are. You hear who was right, and how that is known.
 - **Talk with all of them in one room.** Write `@codex` or `@all`, and they read each other's answers. Each agent has its own model and its own permissions.
 - **Bring in models of other providers.** With OpenCode, DeepSeek, Qwen, a local model or whatever else you have a key for works along, as one more agent.
 - **See what they do.** Every request, answer and running step appears in the viewer, with time and token counts. You can stop a task with one click.
+- **Look up what was said.** "What did Codex say about the login last week?" Your agent finds and reads past conversations in Parlens's own log, without starting another agent.
 - **Give them long tasks.** Tasks can run in the background, so an app that stops waiting after a minute doesn't lose the work.
 - **Keep going when a quota is used up.** Antigravity can switch to another model that you choose.
 - **Stay in control.** Agents are only started in folders you allow, and they are read-only unless the task asks for changes. ([What this does and doesn't protect](#what-the-folder-list-protects))
