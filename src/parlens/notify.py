@@ -14,10 +14,12 @@ from collections.abc import Callable
 from .config import BridgeConfig
 
 log = logging.getLogger("parlens.notify")
+_one_at_a_time = threading.Lock()
 
 
 def duration(seconds: float) -> str:
-    return f"{seconds:.0f} s" if seconds < 60 else f"{seconds // 60:.0f} min"
+    whole = round(seconds)
+    return f"{whole} s" if whole < 60 else f"{whole // 60} min"
 
 
 def done_text(names: list[str], where: str, seconds: float, failed: bool) -> tuple[str, str]:
@@ -25,12 +27,17 @@ def done_text(names: list[str], where: str, seconds: float, failed: bool) -> tup
     return f"{who} {'has' if len(names) == 1 else 'have'} {'failed' if failed else 'finished'}", f"{where}, {duration(seconds)}"
 
 
+def question_text(name: str, where: str) -> tuple[str, str]:
+    return f"{name} asks you something", where
+
+
 def _show(title: str, text: str) -> None:
     from .notice import show_toast
 
     def run() -> None:
         try:
-            show_toast(title, text)
+            with _one_at_a_time:
+                show_toast(title, text)
         except Exception as e:  # no desktop, an old system, a program that hangs
             log.info("no message on the desktop: %s", e)
 

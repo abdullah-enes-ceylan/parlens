@@ -223,13 +223,22 @@ Hepsi birlikte en fazla 150.000 bayt. Fazlaysa en eskiler kısalır. Ajana ayrı
 - Sadece okuyanlar aynı anda çalışır.
 - Dosya değiştirebilenler sırayla çalışır. Önce `room_all_first` ayarındaki (varsayılan agy), sonra agy, Claude, Codex, OpenCode sırasıyla diğerleri. Sonrakiler "baştan yapma, kontrol et, eksiği tamamla" notunu alır.
 
+**Ajan sana soru sorarsa:** Kararsız kalan ajan cevabını bir soru ve 2-5 seçenekle bitirir, sen düğmeye basarsın ya da elle yazarsın. Ajan kaldığı yerden devam eder.
+
+- Düğme üstünde ne yazıyorsa aynen onu gönderir, sadece soran ajana. İçinde `@all` yazsa bile başkasına gitmez, ayar ya da izin değiştirmez.
+- Bekleyen soru oda listesinde "sana soruyor" diye, sekmede sayıyla görünür, bilgisayarda bildirim çıkar.
+- Cevaplayınca, o ajana başka bir şey yazınca ya da ajan odadan çıkınca soru kapanır.
+- `@all` ile yazdığında sırayla çalışan ajanlardan biri soru sorarsa sıradaki beklemez. Ona "bu soru daha cevaplanmadı, sen karar verme, sadece ona bağlı olmayan işi yap" denir.
+- Ajanlar bu kuralı odadaki ilk turlarında öğrenir. Bu özellikten önce başlamış bir odada ajan soru düğmesi çıkarmayabilir.
+- Oda dışında (`ask_agent` gibi) düğme yoktur: soran uygulama ajanın sorusunu zaten okur ve sana kendisi sorar.
+
 **Durdur:** Bir ajanı ya da hepsini durdurabilirsin. O ana kadar yazdığı "yarım" işaretiyle kalır, bekleyen mesajları da silinir.
 
 **Ayar değişikliği:** Ajana tıklayıp model, seviye ya da modu değiştirirsen sonraki turundan itibaren geçerli olur ve odaya küçük bir not düşer.
 
 **Parlens bir tur sırasında zorla kapanırsa:** `open-turns.json` kimin cevabının eksik kaldığını tutar. Servis yeniden açılınca odaya bununla ilgili not yazar.
 
-**Kodda:** `room.py` (mesajlar ve sıra), `room_agents.py` (kime, hangi ayarla), `room_context.py` (ajanın okuduğu metin).
+**Kodda:** `questions.py` (soru biçimi ve kuralı), `room.py` (mesajlar ve sıra), `room_agents.py` (kime, hangi ayarla), `room_context.py` (ajanın okuduğu metin).
 
 ## 9. Terminal komutları
 

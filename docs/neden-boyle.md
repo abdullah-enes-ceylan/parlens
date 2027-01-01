@@ -127,6 +127,10 @@ Son güncelleme: 4.1.0 (1 Ocak 2027)
 
 ## 5. Odalar
 
+**Neden ajan çalışırken durup sormuyor da turunu bitirip soruyor?** Dört ajan da penceresiz, tur tur çalışıyor. Ortada beklemek her birinde başka bir yol ve açık kalan bir program isterdi. Turu bitirip cevapla devam etmek dördünde de aynı ve sen saatler sonra cevaplasan da çalışıyor.
+
+**Neden soru izin penceresine benzemiyor?** Soruyu ajan yazıyor, ajan da okuduğu bir dosya yüzünden yanılabilir. Parlens'in kendi sorusu sanılmasın diye ajanın mesajının içinde, "Claude sana soruyor" diye duruyor. Gözle görülmeyen harf içeren soru düğmeye çevrilmiyor.
+
 **Neden mesajlar her turda baştan gönderilmiyor?** Token harcamasın diye. Ajan kendi oturumunu hatırlıyor, biz sadece son cevabından sonra gelenleri yolluyoruz.
 
 **Neden ilk turda son 14 mesaj?** Odaya yeni giren ajan bir şey bilsin ama bütün geçmiş yüklenmesin diye. Sayının neden tam 14 olduğunun kaydı yok, ilk sürümden beri böyle. Zayıf yanı: sonradan katılan, daha eski kararları bilmiyor. Daha iyisini sonra düşüneceğiz.

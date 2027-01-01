@@ -33,7 +33,8 @@ from .backends import (
 from .caller import UNKNOWN_NAME, describe_client
 from .config import BridgeConfig
 from .live import _ends_with_newline, _read_with_retry, _replace_with_retry
-from .notify import done_text
+from .notify import done_text, question_text
+from .questions import find_question
 from .room_agents import DEFAULT_MEMBERS, MODE_ORDER, ROOM_AGENTS, RoomSettings, resolve_targets, room_members
 from .room_context import CONTEXT_NOTE_STATUSES, coordination_notes, label_code, transcript
 from .runner import ALLOWED_MODES, CANCELLED_TEXT, AgyRunner
@@ -161,6 +162,10 @@ class RoomManager:
         """Say in the rooms which agents were still to answer when the last service ended without
         being able to stop them (a crash, the Task Manager). Only for the service, once it has the port."""
         try:
+            self._check_questions()
+        except (BridgeError, OSError) as e:
+            log.warning("could not check the open questions: %s", e)
+        try:
             found = json.loads(_read_with_retry(self.open_turns_path))
         except FileNotFoundError:
             return
@@ -237,6 +242,7 @@ class RoomManager:
             members = r["members"] = room_members(r)
             r["busy"], r["queued"] = self._busy_snapshot(rid, members), self._queued_snapshot(rid, members)
             r["agents"] = self.settings.agents_from_meta(r)
+            r["questions"] = self._open_questions(r, members)
         rooms.sort(key=lambda x: x.get("updated_at") or x.get("created_at") or "", reverse=True)
         return rooms
 
@@ -458,6 +464,7 @@ class RoomManager:
                         f"{AGENT_NAMES[agent]} is still working or has messages waiting. Wait until it is done, or press Stop.",
                         code="member_busy", agent=agent,
                     )
+                (meta.get("questions") or {}).pop(agent, None)
             meta["members"] = [a for a in ROOM_AGENTS if a in now]
             self._save_index(index)
         self._append_message(room_id, {
@@ -481,7 +488,13 @@ class RoomManager:
         meta["queued"] = self._queued_snapshot(room_id, members)
         meta["live"] = self.live_snapshot(room_id, members)
         meta["agents"] = self.settings.agents_from_meta(meta)
+        meta["questions"] = self._open_questions(meta, members)
         return meta
+
+    def _open_questions(self, meta: dict[str, Any], members: list[str]) -> dict[str, str]:
+        """Those that can be answered: see _track_question."""
+        saved = meta.get("questions")
+        return {a: m for a, m in saved.items() if a in members and self.settings.can_run(a)} if isinstance(saved, dict) else {}
 
     def get_messages(self, room_id: str, since_seq: int = 0) -> list[dict[str, Any]]:
         path = self._room_file(room_id)
@@ -551,6 +564,7 @@ class RoomManager:
         rec["_seq"] = seq  # real line number in the room file
         if index is not None:
             try:
+                self._track_question(index[room_id], rec)
                 index[room_id]["updated_at"] = rec["ts"]
                 index[room_id]["message_count"] = seq
                 self._save_index(index)
@@ -559,6 +573,48 @@ class RoomManager:
         elif index_err is not None:
             log.warning("room %s: message saved, but could not update index: %s", room_id, index_err)
         return rec
+
+    @staticmethod
+    def _track_question(meta: dict[str, Any], rec: dict[str, Any]) -> None:
+        """Which agent waits for an answer, and in which message it asked. It is over when the agent or the
+        user says something new to each other. In the index, so that the list of rooms can show it."""
+        saved = meta.get("questions")
+        waiting = {a: m for a, m in saved.items() if isinstance(m, str)} if isinstance(saved, dict) else {}
+        sender = next((a for a, info in ROOM_AGENTS.items() if info.sender == rec.get("sender")), None)
+        over = [sender] if sender else rec.get("targets") or [] if rec.get("sender") == "user" else []
+        for agent in over:
+            waiting.pop(agent, None)
+        if sender and rec.get("question"):
+            waiting[sender] = rec["id"]
+        meta["questions"] = waiting
+
+    def _close_question(self, room_id: str, agent: str) -> None:
+        """The lock must be held."""
+        index = self._load_index()
+        saved = (index.get(room_id) or {}).get("questions")
+        if isinstance(saved, dict) and saved.pop(agent, None):
+            try:
+                self._save_index(index)
+            except OSError as e:
+                log.warning("room %s: could not close the question of %s: %s", room_id, agent, e)
+
+    def _check_questions(self) -> None:
+        """Close those that the messages say are over: a crash between a message and the index, or an older
+        Parlens, which doesn't know of questions."""
+        with self._lock:
+            index = self._load_index()
+            changed = False
+            for room_id, meta in index.items():
+                if not (saved := meta.get("questions")):
+                    continue
+                told: dict[str, Any] = {}
+                for msg in self.get_messages(room_id):
+                    self._track_question(told, msg)
+                real = told.get("questions") or {}
+                meta["questions"] = {a: m for a, m in saved.items() if real.get(a) == m} if isinstance(saved, dict) else {}
+                changed = changed or meta["questions"] != saved
+            if changed:
+                self._save_index(index)
 
     def _update_room_meta(self, room_id: str, **updates: Any) -> None:
         with self._lock:
@@ -619,6 +675,7 @@ class RoomManager:
                 msgs = self.get_messages(room_id)
             queues.pop(agent)
             slot[agent] = True
+            self._close_question(room_id, agent)  # whoever started the turn, and however it ends
             self._turn_cancel[(room_id, agent)] = threading.Event()
             self._running.setdefault(room_id, {})[agent] = self._describe_turn(room_id, agent, agents[agent], msgs)
             ready.append(agent)
@@ -744,14 +801,15 @@ class RoomManager:
         Messages after `upto_seq` are left out: the agent's next turn gets them. `since_seq`:
         see transcript()."""
         with self._lock:
-            members = room_members(self._load_index().get(room_id) or {})
+            meta = self._load_index().get(room_id) or {}
+        members = room_members(meta)
         all_msgs = [m for m in self.get_messages(room_id) if upto_seq is None or m["_seq"] <= upto_seq]
         last_seq = all_msgs[-1]["_seq"] if all_msgs else 0
         code = label_code(str(m.get("text") or "") for m in all_msgs)
         lines = transcript(all_msgs, members, for_agent, own_sender, code, since_seq, limit)
         agent = next((a for a, info in ROOM_AGENTS.items() if info.sender == own_sender), None)
         if agent is not None:
-            lines += coordination_notes(*self._others_at_work(room_id, agent, last_seq), all_msgs, code)
+            lines += coordination_notes(*self._others_at_work(room_id, agent, last_seq), all_msgs, code, self._open_questions(meta, members))
         return "\n".join(lines), last_seq
 
     def _others_at_work(
@@ -791,29 +849,13 @@ class RoomManager:
         self._check_message(text)
         members = self.get_room(room_id)["members"]  # raises for an unknown room
         named = resolve_targets(text, target, members)
-        targets = named.intersection(members)
-        first = self.config.room_all_first
-        runnable = sorted(
-            (a for a in members if a in targets and self.settings.can_run(a)), key=lambda a: a != first
-        )
-        with self._lock:
-            # In one go: no turn may read the message before it is known who has to wait on it.
-            rec = self._append_locked(room_id, {
-                "sender": "user",
-                "text": text.strip(),
-                "targets": sorted(targets),
-            })
-            if len(runnable) > 1 and rec.get("_seq"):
-                self._shared.setdefault(room_id, []).append(SharedMessage(int(rec["_seq"]), runnable))
-            for a in runnable:
-                self._queued.setdefault(room_id, {}).setdefault(a, []).append(rec["id"])
-        self._start_ready(room_id)
+        rec = self._post(room_id, text, named, members)
         for agent in ROOM_AGENTS:
-            if agent in named - targets:
+            if agent in named - set(members):
                 self._append_message(room_id, {
                     "sender": "system", "agent": agent, "absent": True, "text": f"{AGENT_NAMES[agent]} is not in this room.",
                 })
-        if "claude" in targets and not self.settings.can_run("claude"):
+        if "claude" in named.intersection(members) and not self.settings.can_run("claude"):
             # Claude through Claude Desktop (MCP): it has to be asked there.
             self._append_message(room_id, {
                 "sender": "system",
@@ -823,6 +865,51 @@ class RoomManager:
                     f"Ask Claude Desktop to call `room_read(room_id='{room_id}')` and `room_post(...)`."
                 ),
             })
+        return rec
+
+    def answer_question(self, room_id: str, message_id: str, option: Any) -> dict[str, Any]:
+        """The user's answer to a question of an agent: one of its options, to this agent only."""
+        closed = BridgeError("This question has been answered already, or the conversation went on.", code="question_closed")
+        meta = self.get_room(room_id)
+        agent = next((a for a, m in (meta.get("questions") or {}).items() if m == message_id), None)
+        if agent not in meta["members"] or not self.settings.can_run(agent):
+            raise closed
+        asked = next((m for m in self.get_messages(room_id) if m.get("id") == message_id), {})
+        options = (asked.get("question") or {}).get("options") or []
+        if type(option) is not int or not 0 <= option < len(options):
+            raise BridgeError("There is no such option.")
+
+        def still_open() -> None:  # a double click, or an answer in another window
+            now = self._load_index().get(room_id, {})
+            if (now.get("questions") or {}).get(agent) != message_id or agent not in room_members(now):
+                raise closed
+
+        return self._post(room_id, options[option], {agent}, meta["members"], {"answer_to": message_id}, still_open)
+
+    def _post(
+        self, room_id: str, text: str, named: set[str], members: list[str], more: dict[str, Any] | None = None,
+        check: Callable[[], None] = lambda: None,
+    ) -> dict[str, Any]:
+        """Save a message of the user and start the agents it is for. `check` may refuse it at the last moment."""
+        targets = named.intersection(members)
+        first = self.config.room_all_first
+        runnable = sorted(
+            (a for a in members if a in targets and self.settings.can_run(a)), key=lambda a: a != first
+        )
+        with self._lock:
+            check()
+            # In one go: no turn may read the message before it is known who has to wait on it.
+            rec = self._append_locked(room_id, {
+                "sender": "user",
+                "text": text.strip(),
+                "targets": sorted(targets),
+                **(more or {}),
+            })
+            if len(runnable) > 1 and rec.get("_seq"):
+                self._shared.setdefault(room_id, []).append(SharedMessage(int(rec["_seq"]), runnable))
+            for a in runnable:
+                self._queued.setdefault(room_id, {}).setdefault(a, []).append(rec["id"])
+        self._start_ready(room_id)
         return rec
 
     def post_agent_message_from_mcp(
@@ -863,7 +950,8 @@ class RoomManager:
         No total time limit: the turn is stopped only after `watchdog_idle_s` of silence or by
         the user; either way the text written so far is kept."""
         started = time.monotonic()
-        failed = ran = False
+        failed = ran = goes_on = False
+        question = None
         cancel_ev = threading.Event()
         settings: dict[str, Any] = {}
         name = AGENT_NAMES.get(agent, agent)
@@ -918,6 +1006,9 @@ class RoomManager:
                 end, last_seq = _attempt(None, 0)
             if end.session:
                 self._update_room_meta(room_id, **{session_field: end.session, seen_field: last_seq})
+            question = find_question(end.text or "")
+            with self._lock:
+                goes_on = bool(self._queued.get(room_id, {}).get(agent))  # its next turn closes the question at once
             self._append_message(room_id, {
                 "sender": sender,
                 "model": end.model or "default",
@@ -925,6 +1016,7 @@ class RoomManager:
                 "text": end.text or "(empty output)",
                 **({"tokens": end.tokens} if end.tokens else {}),
                 **({"files": end.files} if end.files else {}),
+                **({"question": question} if question else {}),
             })
             if end.note:
                 self._append_message(room_id, {"sender": "system", "status": "WARNING", "text": end.note})
@@ -966,15 +1058,16 @@ class RoomManager:
                 log.warning("room %s: could not write error message for %s: %s", room_id, agent, write_err)
         finally:
             if ran and not cancel_ev.is_set():
-                self._tell_done(room_id, name, time.monotonic() - started, failed)
+                self._tell_done(room_id, name, time.monotonic() - started, failed, bool(question) and not failed and not goes_on)
             self._finish_turn(room_id, agent, failed)
 
-    def _tell_done(self, room_id: str, name: str, seconds: float, failed: bool) -> None:
+    def _tell_done(self, room_id: str, name: str, seconds: float, failed: bool, asks: bool) -> None:
         """A word on the desktop (notify.py)."""
         if self.on_done is None:
             return
         try:
-            self.on_done(*done_text([name], str(self.get_room(room_id)["name"]), seconds, failed), seconds)
+            room = str(self.get_room(room_id)["name"])
+            self.on_done(*(question_text(name, room) if asks else done_text([name], room, seconds, failed)), None if asks else seconds)
         except Exception as e:  # e.g. the room was deleted meanwhile
             log.warning("room %s: no message that %s is done: %s", room_id, name, e)
 

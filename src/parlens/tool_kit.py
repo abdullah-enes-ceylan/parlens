@@ -19,7 +19,7 @@ from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
 from .caller import caller_from_context
 from .open_tasks import OpenTasks
-from .runner import AgyRunner, BridgeError
+from .runner import AgyRunner, BridgeError, JobRecord
 from .service import ServiceClient
 
 log = logging.getLogger("parlens")
@@ -134,8 +134,9 @@ class ToolKit:
                 self.tasks.closed(job_id)
         return state, output
 
-    async def ask(self, ctx: Context | None, **request: Any) -> str:
-        call = self.runner.new_call()
+    async def ask(self, ctx: Context | None, call: JobRecord | None = None, **request: Any) -> str:
+        """`call`: to see afterwards whether the user stopped it."""
+        call = call or self.runner.new_call()
         return await self.in_thread(
             self.runner.ask_sync, call=call, caller=caller_from_context(ctx), on_cancel=lambda: self.runner.cancel_call(call), **request
         )

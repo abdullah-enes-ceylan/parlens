@@ -339,8 +339,10 @@ function roomFeedError(error) {
   patchList(els.roomFeed, [`<div class="empty"><h3>${t("tabRoom")}</h3><p style="overflow-wrap:anywhere">${escHtml(error)}</p></div>`]);
 }
 
+let roomsAsked = 0;
 async function loadRooms() {
   loadRoomOptions();
+  roomsAsked++;
   try {
     const r = await fetch("/api/rooms");
     if (!r.ok) {
@@ -351,6 +353,7 @@ async function loadRooms() {
     state.roomCaps = data.capabilities || state.roomCaps;
     state.rooms = data.rooms || [];
     setRoomsAvailable(data.rooms_available !== false);
+    renderQuestionCount();
     renderRoomPicks();
     if (!els.roomFolderInput.value && state.roomCaps.allowed_roots?.length) {
       els.roomFolderInput.value = state.roomCaps.allowed_roots[0];
@@ -397,6 +400,7 @@ async function loadRoomMessages() {
     state.roomMeta = data.room || null;
     const listed = state.rooms.findIndex(rm => rm.room_id === room);
     if (listed >= 0 && data.room) state.rooms[listed] = { ...state.rooms[listed], ...data.room };
+    renderQuestionCount();
     roomChanged();
     updateRoomLive();
   } catch (_) {}
@@ -431,13 +435,42 @@ async function openRoom(id) {
   renderRoomFeed(true);
 }
 
+// A question of an agent (questions.py). The words are the agent's, so it stands in its message, and a
+// button shows exactly what it sends. Only the newest one of an agent can be answered.
+function textBeforeQuestion(m) {
+  return m.question ? m.text.slice(0, m.text.lastIndexOf("```question")).trimEnd() : m.text;
+}
+function questionHtml(m, agent) {
+  const q = m.question;
+  if (!q) return "";
+  const open = ((state.roomMeta && state.roomMeta.questions) || {})[agent] === m.id;
+  const options = q.options.map((o, i) => open
+    ? `<button class="btn" data-act="answer" data-msg="${escHtml(m.id)}" data-option="${i}">${escHtml(o)}</button>`
+    : `<li>${escHtml(o)}</li>`).join("");
+  return `<div class="room-question${open ? " open" : ""}">
+    <div class="rq-who">${escHtml(ta(open ? "roomAsks" : "roomAsked", agentName(agent)))}</div>
+    <p class="rq-text">${escHtml(q.text)}</p>
+    ${open ? `<div class="rq-options" role="group" aria-label="${escHtml(q.text)}">${options}</div>` : `<ul class="rq-options">${options}</ul>`}
+  </div>`;
+}
+const openQuestions = rooms => rooms.reduce((n, rm) => n + Object.keys(rm.questions || {}).length, 0);
+// --- (end of questions)
+async function answerQuestion(btn) {
+  const all = btn.closest(".rq-options").querySelectorAll("button");
+  all.forEach(b => { b.disabled = true; });  // one answer for a double click
+  const { error } = await post(roomPath(state.selectedRoom, "answer"), { message: btn.dataset.msg, option: Number(btn.dataset.option) });
+  if (error) { notify(error); all.forEach(b => { b.disabled = false; }); }
+  await loadRoomMessages();
+  renderRoomFeed(!error);
+}
+
 let roomFeedSig = "";
 function roomFeedSignature() {
   const last = state.roomMessages[state.roomMessages.length - 1];
   return [
     state.selectedRoom, state.lang, state.roomMessages.length, state.roomsAvailable ? 1 : 0,
     last ? last._seq : 0, JSON.stringify(state.roomBusy),
-    JSON.stringify((state.roomMeta && state.roomMeta.queued) || {}), state.find.room,
+    JSON.stringify((state.roomMeta && state.roomMeta.queued) || {}), JSON.stringify((state.roomMeta && state.roomMeta.questions) || {}), state.find.room,
   ].join("|");
 }
 
@@ -532,7 +565,7 @@ function renderRoomFeedDom() {
     parts.push(messageHtml({
       cls: mine ? "side-r msg-me from-other" : `side-l from-${kind}`, mark: roleMark(guest ? "caller" : "agent", kind),
       name: escHtml(roomSender(m)), ts: m.ts, facts, flags, info, infoKey: key,
-      copy: "copy-room", seq: m._seq, body: cachedMarkdown(m, m.text), files: filesHtml(m.files),
+      copy: "copy-room", seq: m._seq, body: cachedMarkdown(m, textBeforeQuestion(m)) + questionHtml(m, agent), files: filesHtml(m.files),
     }));
   }
   for (const id of working) {
@@ -558,4 +591,31 @@ function updateRoomLive() {
 setInterval(() => {
   if (state.tab === "room" && state.selectedRoom) loadRoomMessages();
 }, 1500);
+
+// An agent may ask something in a room that isn't open, or while another tab is shown.
+let questionsSig = "";
+async function pollQuestions() {
+  const asked = ++roomsAsked;
+  let data;
+  try {
+    const r = await fetch("/api/rooms");
+    if (!r.ok) return;
+    data = await r.json();
+  } catch (_) { return; }
+  if (asked !== roomsAsked) return;  // a newer list is on its way or here
+  const open = state.tab === "room" && state.roomMeta;  // the open room is asked for more often, so what is known is newer
+  state.rooms = data.rooms_available === false ? [] : (data.rooms || []).map(rm => open && rm.room_id === open.room_id ? { ...rm, ...open } : rm);
+  const sig = JSON.stringify(state.rooms.map(rm => [rm.room_id, rm.questions || {}]));
+  if (sig === questionsSig) return;
+  questionsSig = sig;
+  renderQuestionCount();
+  if (state.tab === "room") renderSidebar();
+}
+function renderQuestionCount() {
+  const n = openQuestions(state.rooms);
+  els.tabRoom.textContent = t("tabRoom") + (n ? ` (${n})` : "");
+  els.tabRoom.title = n ? t("roomWaitsTip") : "";
+  updateTitle();
+}
+setInterval(pollQuestions, 5000);
 

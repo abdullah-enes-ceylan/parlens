@@ -763,7 +763,7 @@ class AgyRunner:
         if self.on_done is None:
             return
         try:
-            self.on_done(*done_text([AGENT_NAMES[a] for a in agents], folder.name, seconds, failed), seconds)
+            self.on_done(*done_text([AGENT_NAMES[a] for a in agents], folder.name or str(folder), seconds, failed), seconds)
         except Exception:  # the answer is worth more
             log.exception("no message that a run has ended")
 

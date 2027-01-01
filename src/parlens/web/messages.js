@@ -198,6 +198,7 @@ const CARD_ACTIONS = {
   "cancel-job": btn => cancelJob(btn, btn.dataset.job),
   "permission": btn => answerPermission(btn),
   "stop-agent": btn => stopRoom(btn, { agent: btn.dataset.agent }),
+  "answer": btn => answerQuestion(btn),
 };
 
 function copyMessage(btn, messages) {

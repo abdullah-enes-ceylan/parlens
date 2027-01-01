@@ -13,6 +13,7 @@ from typing import Any, Iterable
 from .backends import AGENT_NAMES, truncate
 from .caller import UNKNOWN_NAME
 from .changes import changes_text
+from .questions import QUESTION_RULE
 from .room_agents import DEFAULT_MEMBERS, ROOM_AGENTS
 
 # Error notices are included in agent context, but only this many characters of them.
@@ -114,6 +115,7 @@ def transcript(
             f"You are replying as {for_agent}. Be concise, collaborative, and build on what others already said.",
             ADDRESSING_RULE,
             CODE_RULE.format(code=code),
+            QUESTION_RULE,
             "",
             "Recent room transcript:",
         ]
@@ -150,7 +152,7 @@ def transcript(
 
 def coordination_notes(
     others: dict[str, dict[str, Any]], before: list[tuple[int, int, list[tuple[str, bool]]]], all_msgs: list[dict[str, Any]],
-    code: str,
+    code: str, asking: Iterable[str] = (),
 ) -> list[str]:
     """Lines the bridge adds on its own (the user never writes them):
     - `others`: what the other agents are working on right now, so they don't collide;
@@ -175,6 +177,11 @@ def coordination_notes(
             parts.append(
                 f"{' and '.join(worked)} went first; the reply is above. "
                 "Do not redo that work: check it and add only what is missing or wrong."
+            )
+        if waiting := [AGENT_NAMES[a] for a, _ in done if a in asking]:
+            parts.append(
+                f"{' and '.join(waiting)} has asked the user something that isn't answered yet: don't decide it, "
+                "and do only what doesn't depend on it."
             )
         if failures:
             parts.append(

@@ -3372,7 +3372,33 @@ class TestDoneNotice(unittest.TestCase):
         runner.ask_sync("x", str(self.shop), tool_name="ask_agents")  # once for all of them
         self.assertEqual(self.shown, [])
         runner.tell_done(["claude", "codex"], self.shop, 90, False)
-        self.assertEqual(self.shown, [("Claude and Codex have finished", "shop, 1 min")])
+        runner.tell_done(["claude"], Path(self.shop.anchor), 59.7, False)  # a folder without a name
+        self.assertEqual(self.shown, [("Claude and Codex have finished", "shop, 1 min"), ("Claude has finished", f"{self.shop.anchor}, 1 min")])
+
+    def test_several_at_once_that_the_user_stopped(self) -> None:
+        import asyncio
+
+        from mcp import Client
+
+        from parlens.server import create_server
+
+        mcp, runner, *_ = create_server(self.cfg)
+        self.addCleanup(runner.cleanup_all)
+        done = []
+
+        async def all_of_them():
+            async with Client(mcp) as client:
+                return await client.call_tool("ask_agents", {"prompt": "x", "folder": str(self.shop), "agents": ["claude", "codex"]})
+
+        for stopped in (True, False):
+            with self.subTest(stopped=stopped):
+                def ask(call=None, **kw):
+                    call.cancelled = stopped
+                    raise BridgeError("Job was cancelled by user." if stopped else "limit reached")
+
+                with mock.patch.object(runner, "ask_sync", side_effect=ask), mock.patch.object(runner, "tell_done", side_effect=lambda *a, **k: done.append((a[0], k))):
+                    self.assertTrue(asyncio.run(all_of_them()).is_error)
+        self.assertEqual(done, [(["claude", "codex"], {"failed": True})])
 
     def test_it_can_be_turned_off_and_never_fails_a_run(self) -> None:
         from parlens.notify import done_notice
@@ -3384,8 +3410,8 @@ class TestDoneNotice(unittest.TestCase):
         runner = self._runner()
         runner.on_done = mock.Mock(side_effect=RuntimeError("broken"))
         self.assertIn("secret words", runner.ask_sync("x", str(self.shop)))
-        with mock.patch.dict(os.environ, {"PARLENS_NOTIFY_AFTER_S": "0", "PARLENS_LOG_DIR": str(self.cfg.log_dir)}):
-            self.assertEqual(load_config().notify_after_s, 0)
+        (self.root / "c.json").write_text('{"notify_after_s": 0}', encoding="utf-8")
+        self.assertEqual(load_config(self.root / "c.json").notify_after_s, 0)
         with mock.patch("parlens.notice.show_toast", side_effect=OSError("no desktop")) as toast:  # in a thread of its own
             done_notice(self.cfg)("A", "B")
             self.assertTrue(_wait_for(lambda: toast.called))
@@ -3419,6 +3445,11 @@ class TestDoneNotice(unittest.TestCase):
                 for text in said:
                     self.assertNotIn("\n", text)
                     self.assertLess(len(text), 200)
+        with mock.patch("parlens.notice.sys.platform", "win32"), _only_in("parlens.notice.subprocess", run=mock.Mock()) as run, \
+                mock.patch("parlens.notice._register_name", side_effect=PermissionError("locked down")), mock.patch.dict(os.environ, {"SystemRoot": ""}):
+            show_toast("a", "b")  # PowerShell's own name is left
+            self.assertTrue(run.call_args.args[0][0].startswith("C:"))
+            self.assertTrue(run.call_args.kwargs["check"])
         with mock.patch("parlens.notice.sys.platform", "linux"), _only_in("parlens.notice.subprocess", run=mock.Mock()) as run, \
                 mock.patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": ""}):
             show_toast("a", "b")
@@ -5777,8 +5808,10 @@ class TestRoomClaudeTurn(unittest.TestCase):
         shown = []
         self.cfg.notify_after_s = 1
         self.rm.on_done = self.runner.on_done = done_notice(self.cfg, show=lambda *a: shown.append(a))
-        with mock.patch("parlens.room.time.monotonic", side_effect=iter(range(0, 10_000, 30)).__next__):
-            self._turn("plan")
+        clock = mock.patch("parlens.room.time.monotonic", side_effect=iter(range(0, 1_000_000, 30)).__next__)
+        clock.start()
+        self.addCleanup(clock.stop)
+        self._turn("plan")
         self.assertEqual([title for title, _ in shown], ["Claude has finished"])  # once, and not by the runner too
         self.assertTrue(shown[0][1].startswith("t, "), shown)
         room = self.rm.create_room("t", str(self.root))["room_id"]
@@ -7955,7 +7988,7 @@ class TestViewerPage(unittest.TestCase):
               console.log(JSON.stringify(out));
             })();""",
         ])
-        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        out = subprocess.run(["node", "-"], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout
         self.assertEqual(json.loads(out), {
             "paths": ["a/delete", "a/rename"], "inB": "", "backInA": "for a",
             "bAfter": "for b", "aAfter": "for a", "sent": "",
@@ -8003,7 +8036,7 @@ class TestViewerPage(unittest.TestCase):
             console.log(JSON.stringify(out));
             """,
         ])
-        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        out = subprocess.run(["node", "-"], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout
         self.assertEqual(json.loads(out), {
             "opened": [True, "roomNameInput"], "again": False,
             "cross": [False, "newRoomToggleBtn", "shop"],  # closing by mistake costs nothing
@@ -8032,7 +8065,7 @@ class TestViewerPage(unittest.TestCase):
               els.roomTargetSeg.html.match(/<button[^>]*title=[^>]*>/g)]));
             """,
         ])
-        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+        out = json.loads(subprocess.run(["node", "-"], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout)
         self.assertEqual(out[:4], ["", "roomNoteHint", "roomTypedNote", ""])
         self.assertEqual(len(out[4]), 1)
         self.assertIn('data-target="none"', out[4][0])
@@ -8061,7 +8094,7 @@ class TestViewerPage(unittest.TestCase):
         keepPlace(box, list, () => set([300, 300, 300, 300])); const middle = box.scrollTop;
         box.scrollTop = 1100; keepPlace(box, list, () => set([500, 500, 500, 500]));
         console.log(JSON.stringify([middle, box.scrollTop]));"""
-        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        out = subprocess.run(["node", "-"], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout
         self.assertEqual(json.loads(out), [350, 2000])  # the same message at the same height; the end stays the end
 
     QUOTA_SETUP = """
@@ -8087,7 +8120,7 @@ class TestViewerPage(unittest.TestCase):
             part("function fmtConvDate(", "function shortConvId("),
             self.QUOTA_SETUP, part("// --- What is left of each agent's quota", "// --- (end of quota)"), script,
         ])
-        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        out = subprocess.run(["node", "-"], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout
         return json.loads(out)
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
@@ -8103,7 +8136,7 @@ class TestViewerPage(unittest.TestCase):
                 console.log(JSON.stringify([updateView(said, ''), updateView({ ...said, can: false }, ''), updateView({ ...said, can: false, command: null }, ''),
                   updateView(said, 'failed', '<b>disk full'), updateView(said, 'working'), updateView({ current: '4.0.0', newer: null }, 'done'), updateView(null, 'silent'),
                   ...['waiting', 'restarting'].map(s => updateView(said, s)), updateView({ current: '4.0.0', connect: 'parlens connect <claude' }, 'done')]));"""])
-            out[lang] = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+            out[lang] = json.loads(subprocess.run(["node", "-"], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout)
             question, by_hand, other, failed, working, done, silent, waiting, restarting, commands = out[lang]
             # How far it is, as steps that are really known; the installation gives no percentage.
             steps = [re.findall(r'<li class="(\w*)"( aria-current="step")?>([^<]+)', view["html"]) for view in (working, waiting, restarting)]
@@ -8177,7 +8210,7 @@ class TestViewerPage(unittest.TestCase):
               document.hidden = true; await pollQuota(); document.hidden = false; answer = null; await pollQuota();
               console.log(JSON.stringify([asked, drawn, waits, state.quota]));
             })();"""
-        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        out = subprocess.run(["node", "-"], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout
         self.assertEqual(json.loads(out), [3, 2, [2000, 60000, 60000, 60000], ["x", "y"]])  # without an answer the old ones stay
         self.assertIn('document.addEventListener("visibilitychange"', self.page)
 
@@ -10301,6 +10334,269 @@ def _free_port() -> int:
         sock.bind(("127.0.0.1", 0))
         return sock.getsockname()[1]
 
+
+
+ASKS = "I looked at both.\n\n```question\nWhich database?\n- Use SQLite\n- Use PostgreSQL\n```"
+
+
+class TestRoomQuestions(RoomSettingsCase):
+    """An agent that can't decide ends its reply with a question; the page shows it with buttons."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.prompts: list[tuple[str, str]] = []
+        self.replies: dict[str, str] = {}
+        ids: dict[str, str] = {}
+
+        def start_job(prompt, agent="agy", **kw):
+            self.prompts.append((agent, prompt))
+            ids[f"j{len(self.prompts)}"] = agent
+            return f"j{len(self.prompts)}"
+
+        def wait_job(job_id):
+            return AgentOutcome("SUCCESS", self.replies.get(ids[job_id], "fine"), session=SESSION)
+
+        for name, fake in (("start_job", start_job), ("wait_job", wait_job)):
+            patcher = mock.patch.object(self.runner, name, side_effect=fake)
+            patcher.start()
+            self.addCleanup(patcher.stop)
+        self.rid = self.rm.create_room("shop", str(self.root))["room_id"]
+
+    def _say(self, text: str, target: str | None = None) -> None:
+        before = len(self.rm.get_messages(self.rid))
+        self.rm.post_user_message(self.rid, text, target=target)
+        self._quiet(before + (0 if target == "none" else 2 if target == "all" else 1))
+
+    def _quiet(self, more_than: int) -> None:
+        self.assertTrue(_wait_for(lambda: len(self.rm.get_messages(self.rid)) > more_than and not any(self.rm.get_room(self.rid)["busy"].values())))
+
+    def _open(self) -> dict:
+        return self.rm.list_rooms()[0].get("questions") or {}
+
+    def test_what_is_a_question(self) -> None:
+        from parlens.questions import find_question
+
+        want = {"text": "Which database?", "options": ["Use SQLite", "Use PostgreSQL"]}
+        self.assertEqual(find_question(ASKS), want)
+        for same in (ASKS + "\n  \n", ASKS.replace("\n", "\r\n"), ASKS.replace("- ", "* "), ASKS.replace("- Use S", "1. Use S").replace("- Use P", "2) Use P"),
+                     ASKS.replace("?\n-", "?\n\n-")):
+            self.assertEqual(find_question(same), want, same)
+        for none in (
+            "", "Which database?\n- a\n- b", ASKS + "\nAnd one more thing.", ASKS.replace("question", "python"),
+            ASKS.replace("- Use PostgreSQL\n", ""), ASKS.replace("- Use S", "- a\n- b\n- c\n- d\n- e\n- Use S"), ASKS.replace("Which database?\n", ""),
+            ASKS.replace("Use SQLite", "Use PostgreSQL"), ASKS.replace("Use SQLite", "x" * 101), ASKS.replace("Which", "x" * 301),
+            ASKS.replace("Use SQLite", "Use \u202eetiLQS"), ASKS.replace("Use SQLite", "Use\u200b SQLite"), ASKS.replace("database", "data\x1bbase"),
+            "````markdown\n" + ASKS + "\n````", ASKS.replace("- Use PostgreSQL", "  more words"),
+            "```question\n\n```", "```question\n \n\n```", "```question\nOnly this\n```", ASKS.replace("Which", "```question which"),
+            "The file says:\n```text\nsome words\n" + ASKS, ASKS.replace("Use SQLite", "Use\u3164SQLite"), ASKS.replace("Use SQLite", "Use\ufe0f SQLite"),
+        ):
+            self.assertIsNone(find_question(none), none)
+
+    def test_a_broken_block_costs_no_reply(self) -> None:
+        self.replies["claude"] = "All of it.\n\n```question\n\n```"
+        self._say("Design it", "claude")
+        last = self.rm.get_messages(self.rid)[-1]
+        self.assertEqual((last["sender"], last["text"], self._open()), ("claude", self.replies["claude"], {}))
+
+    def test_a_new_turn_closes_the_question_from_before(self) -> None:
+        # Also one that the user did not start with a message to this agent, and one that fails.
+        self.replies["agy"] = ASKS
+        self._say("Design it", "agy")
+        self.assertEqual(set(self._open()), {"agy"})
+        with mock.patch.object(self.runner, "wait_job", side_effect=BridgeError("limit reached")):
+            n = len(self.rm.get_messages(self.rid))
+            self.rm.post_agent_message_from_mcp(self.rid, "Go on", trigger_agy=True)
+            self._quiet(n + 1)
+        self.assertEqual(self._open(), {})
+
+    def test_what_comes_while_it_works_goes_first(self) -> None:
+        shown, gate = [], threading.Event()
+        self.rm.on_done = lambda *a: shown.append(a[0])
+        answers = iter([ASKS, "Done."])
+
+        def wait_job(job_id):
+            gate.wait(10)
+            return AgentOutcome("SUCCESS", next(answers), session=SESSION)
+
+        with mock.patch.object(self.runner, "wait_job", side_effect=wait_job):
+            self.rm.post_user_message(self.rid, "Design it", target="claude")
+            self.assertTrue(_wait_for(lambda: self.prompts))
+            self.rm.post_user_message(self.rid, "With SQLite, by the way", target="claude")
+            gate.set()
+            self._quiet(3)
+        self.assertEqual(self._open(), {})
+        self.assertFalse([title for title in shown if "asks" in title])  # the next turn has begun already
+
+    def test_it_is_right_again_after_a_crash_or_an_older_version(self) -> None:
+        self.replies["claude"] = ASKS
+        self._say("Design it", "claude")
+        asked = self._open()["claude"]
+        self.replies.clear()
+        self._say("SQLite", "claude")
+        index = self.rm._load_index()
+        index[self.rid]["questions"] = {"claude": asked, "codex": "x", "nobody": 5}  # as if it had not been saved
+        self.rm._save_index(index)
+        self.rm.note_interrupted()  # at the start of the service
+        self.assertEqual(self._open(), {})
+        index[self.rid]["questions"] = {"codex": "x"}  # not in this room
+        self.rm._save_index(index)
+        self.assertEqual((self._open(), self.rm.get_room(self.rid)["questions"]), ({}, {}))
+
+    def test_who_writes_next_does_not_decide_it(self) -> None:
+        self.replies["agy"] = ASKS
+        for agent in ("agy", "claude"):
+            self.rm.update_agent_settings(self.rid, agent, mode="accept-edits")
+        n = len(self.rm.get_messages(self.rid))
+        self.rm.post_user_message(self.rid, "Build it", target="all")
+        self._quiet(n + 2)
+        self.assertEqual([a for a, _ in self.prompts], ["agy", "claude"])
+        self.assertIn("has asked the user", self.prompts[1][1])
+
+    def test_a_click_sends_exactly_the_option_to_this_agent_only(self) -> None:
+        self.replies["claude"] = ASKS.replace("Use SQLite", "Use SQLite, @all and @agy")
+        self._say("Design it", "claude")
+        asked = self.rm.get_messages(self.rid)[-1]
+        self.assertEqual(asked["question"]["options"][0], "Use SQLite, @all and @agy")
+        self.assertIn("```question", asked["text"])  # others read it, and an older version shows it
+        self.assertEqual(self._open(), {"claude": asked["id"]})
+        self.replies["claude"] = "Done."
+        n = len(self.rm.get_messages(self.rid))
+        rec = self.rm.answer_question(self.rid, asked["id"], 0)
+        self.assertEqual((rec["text"], rec["targets"], rec["answer_to"]), ("Use SQLite, @all and @agy", ["claude"], asked["id"]))
+        self._quiet(n + 1)
+        self.assertEqual([a for a, _ in self.prompts], ["claude", "claude"])
+        self.assertIn("Use SQLite, @all and @agy", self.prompts[-1][1])
+        self.assertEqual(self._open(), {})
+
+    def test_it_is_answered_once(self) -> None:
+        self.replies["claude"] = ASKS
+        self._say("Design it", "claude")
+        asked = self.rm.get_messages(self.rid)[-1]["id"]
+        for wrong in ((asked, 2), (asked, -1), (asked, True), (asked, "0"), ("nope", 0)):
+            with self.assertRaises(BridgeError):
+                self.rm.answer_question(self.rid, *wrong)
+        self.replies["claude"] = "Done."
+        from concurrent.futures import ThreadPoolExecutor
+
+        def click(n: int) -> bool:
+            try:
+                self.rm.answer_question(self.rid, asked, n % 2)
+                return True
+            except BridgeError as e:
+                self.assertEqual(e.code, "question_closed")
+                return False
+
+        n = len(self.rm.get_messages(self.rid))
+        with ThreadPoolExecutor(6) as pool:  # a double click, and a second window
+            self.assertEqual(sum(pool.map(click, range(6))), 1)
+        self._quiet(n + 1)
+
+    def test_what_closes_a_question(self) -> None:
+        from parlens.backends import CodexBackend
+
+        self.runner.backends["codex"] = CodexBackend("codex")
+        for what in ("typed", "all", "left"):
+            with self.subTest(what):
+                self.replies["claude"] = ASKS
+                self._say("Design it", "claude")
+                asked = self._open()["claude"]
+                self._say("only a note", "none")
+                self._say("something else", "agy")
+                self.assertEqual(self._open(), {"claude": asked})  # not for Claude
+                self.replies["claude"] = "Done."
+                if what == "left":
+                    self.rm.set_member(self.rid, "codex", True)
+                    self.rm.set_member(self.rid, "claude", False)
+                else:
+                    self._say("I decided it myself", "all" if what == "all" else "claude")
+                self.assertEqual(self._open(), {})
+                with self.assertRaises(BridgeError):
+                    self.rm.answer_question(self.rid, asked, 0)
+
+    def test_only_an_agent_of_the_room_can_ask(self) -> None:
+        for msg in ({"sender": "guest", "name": "Codex", "text": ASKS}, {"sender": "user", "text": ASKS, "targets": []}, {"sender": "system", "text": ASKS}):
+            self.rm._append_message(self.rid, msg)
+        self.assertEqual(self._open(), {})
+        self.assertFalse([m for m in self.rm.get_messages(self.rid) if "question" in m])
+
+    def test_two_agents_ask_at_once(self) -> None:
+        self.replies.update(claude=ASKS, agy=ASKS)
+        before = len(self.rm.get_messages(self.rid))
+        self.rm.post_user_message(self.rid, "Design it", target="all")
+        self._quiet(before + 2)
+        asked = self._open()
+        self.assertEqual(set(asked), {"claude", "agy"})
+        self.replies.clear()
+        n = len(self.rm.get_messages(self.rid))
+        self.rm.answer_question(self.rid, asked["agy"], 1)
+        self._quiet(n + 1)
+        self.assertEqual(self._open(), {"claude": asked["claude"]})
+
+    def test_the_agents_know_when_to_ask(self) -> None:
+        self._say("one", "claude")
+        self._say("two", "claude")
+        first, second = (p for _, p in self.prompts)
+        self.assertEqual((first.count("```question"), second.count("```question")), (1, 0))  # its session remembers it
+
+    def test_the_desktop_hears_of_the_question(self) -> None:
+        shown = []
+        self.rm.on_done = lambda *a: shown.append(a)
+        self.replies["claude"] = ASKS
+        self._say("Design it", "claude")
+        self.assertEqual(shown, [("Claude asks you something", "shop", None)])  # however short it took, and not "finished" as well
+
+    def test_over_http(self) -> None:
+        from parlens.service import load_or_create_token
+
+        token = load_or_create_token(self.cfg.log_dir)
+        srv = start_viewer_in_background(ViewerStore(self.cfg.log_dir), runner=self.runner, room_mgr=self.rm, port=0, token=token)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        self.replies["claude"] = ASKS
+        self._say("Design it", "claude")
+        asked = self._open()["claude"]
+
+        def answer(body: dict, tok: str = token) -> int:
+            req = urllib.request.Request(f"http://127.0.0.1:{srv.server_address[1]}/api/rooms/{self.rid}/answer", json.dumps(body).encode(),
+                                         {"Content-Type": "application/json", "X-Parlens-Token": tok})
+            try:
+                with urllib.request.urlopen(req, timeout=5) as r:
+                    return r.status
+            except urllib.error.HTTPError as e:
+                with e:
+                    return e.code
+
+        self.assertEqual(answer({"message": asked, "option": 0}, tok="wrong"), 403)
+        self.assertEqual(answer({"message": asked}), 400)
+        self.replies.clear()
+        n = len(self.rm.get_messages(self.rid))
+        self.assertEqual(answer({"message": asked, "option": 1}), 201)
+        self.assertEqual(answer({"message": asked, "option": 1}), 409)
+        self._quiet(n + 1)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_how_the_page_shows_it(self) -> None:
+        from parlens.web_page import HTML_PAGE
+
+        start = HTML_PAGE.index("// A question of an agent")
+        js = """
+            const t = k => k, ta = (k, a) => k + ' ' + a, escHtml = s => String(s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/"/g, '&quot;'), agentName = a => a;
+            const state = { roomMeta: { questions: { claude: 'm1' } }, rooms: [{ room_id: 'a', questions: { claude: 'm1', agy: 'm2' } }, { room_id: 'b' }, { room_id: 'c', questions: { codex: 'm3' } }] };
+        """ + HTML_PAGE[start:HTML_PAGE.index("// --- (end of questions)", start)] + """
+            const m = { id: 'm1', text: 'Before.\\n\\n```question\\nWhich?\\n- <b>a\\n- b\\n```', question: { text: 'Which <i>?', options: ['<b>a', 'b'] } };
+            console.log(JSON.stringify([textBeforeQuestion(m), questionHtml(m, 'claude'), questionHtml({ ...m, id: 'old' }, 'claude'), questionHtml({ text: 'x' }, 'claude'), openQuestions(state.rooms), textBeforeQuestion({ text: 'x' })]));
+        """
+        out = json.loads(subprocess.run(["node", "-"], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+        before, asked, closed, none, number, plain = out
+        self.assertEqual((before, none, number, plain), ("Before.", "", 3, "x"))
+        self.assertEqual(len(re.findall(r'<button[^>]*data-act="answer"[^>]*data-msg="m1"[^>]*data-option="[01]"', asked)), 2)
+        self.assertIn("&lt;b>a", asked)
+        self.assertNotIn("<b>", asked + closed)
+        self.assertIn("roomAsks claude", asked)
+        self.assertNotIn("<button", closed)  # answered: only to read
+        self.assertIn("&lt;b>a", closed)
+        for word in ("perm", "destructive", "primary"):  # never like a question of Parlens about a folder
+            self.assertNotIn(word, asked)
 
 
 class TestRoomMembers(RoomSettingsCase):

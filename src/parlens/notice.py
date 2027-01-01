@@ -43,17 +43,21 @@ def _register_name() -> None:
 def show_toast(title: str, text: str) -> None:
     """A short message that goes away by itself. Waits until it is shown; raises if that isn't possible."""
     title, text = (" ".join("".join(c if c.isprintable() else " " for c in part).split())[:150] for part in (title, text))
-    options = {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": 20}
+    options = {"stdin": subprocess.DEVNULL, "capture_output": True, "timeout": 20, "check": True}
     if sys.platform == "win32":
-        _register_name()
-        program = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+        try:
+            _register_name()
+        except OSError:  # not allowed on this computer: PowerShell's own name is left
+            pass
+        windows = os.environ.get("SystemRoot") or r"C:\Windows"
+        program = os.path.join(windows, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
         subprocess.run(
             [program, "-NoProfile", "-NonInteractive", "-Command", _TOAST], creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            env={**os.environ, "PARLENS_TITLE": title, "PARLENS_TEXT": text}, **options,
+            env={**os.environ, "PARLENS_TITLE": title, "PARLENS_TEXT": text}, cwd=windows, **options,
         )
     elif sys.platform == "darwin":
         script = "on run argv\ndisplay notification (item 2 of argv) with title (item 1 of argv)\nend run"
-        subprocess.run(["osascript", "-e", script, "--", title, text], **options)
+        subprocess.run(["/usr/bin/osascript", "-e", script, "--", title, text], **options)
     elif sys.platform.startswith("linux") and (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
         if program := shutil.which("notify-send"):
             subprocess.run([program, "--app-name=Parlens", f"--icon={ICON}", "--", title, html.escape(text, quote=False)], **options)

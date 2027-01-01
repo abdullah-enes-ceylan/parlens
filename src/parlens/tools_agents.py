@@ -197,14 +197,14 @@ def add(kit: ToolKit) -> None:
             chosen = list(dict.fromkeys(agents or _others(ctx)))
             if not chosen:
                 raise ToolError("There is no other agent to ask without naming it in `agents`.")
-            started = time.monotonic()
+            started, calls = time.monotonic(), {agent: runner.new_call() for agent in chosen}
             answers: dict[str, str] = {}
             failed: dict[str, str] = {}
 
             async def one(agent: str) -> None:
                 try:
                     answers[agent] = await kit.ask(
-                        ctx, prompt=prompt, folder=folder, mode="plan", timeout_s=timeout_s,
+                        ctx, calls[agent], prompt=prompt, folder=folder, mode="plan", timeout_s=timeout_s,
                         caller_model=caller_model, tool_name="ask_agents", effort=effort, agent=agent,
                     )
                 except ToolError as e:
@@ -213,7 +213,8 @@ def add(kit: ToolKit) -> None:
             async with anyio.create_task_group() as group:
                 for agent in chosen:
                     group.start_soon(one, agent)
-            runner.tell_done(chosen, Path(folder), time.monotonic() - started, failed=not answers)
+            if heard := [agent for agent in chosen if not calls[agent].cancelled]:  # who pressed Stop knows it
+                runner.tell_done(heard, Path(folder).expanduser().resolve(), time.monotonic() - started, failed=not answers)
             if not answers:
                 reasons = list(dict.fromkeys(failed.values()))  # e.g. a folder that isn't allowed: once is enough
                 raise ToolError(reasons[0] if len(reasons) == 1 else "\n\n".join(f"{AGENT_NAMES[a]}: {failed[a]}" for a in chosen))

@@ -19,6 +19,7 @@ Parlens connects the AI agents on your computer. Claude, Codex, Google Antigravi
 - **Bring in models of other providers.** With OpenCode, DeepSeek, Qwen, a local model or whatever else you have a key for works along, as one more agent.
 - **See what they do.** Every request, answer and running step appears in the viewer, with time and token counts. You can stop a task with one click.
 - **Look up what was said.** "What did Codex say about the login last week?" Your agent finds and reads past conversations in Parlens's own log, without starting another agent.
+- **Let them ask you.** An agent in a room that is stuck on a choice of yours asks, and you answer with a click. The list of rooms and your desktop tell you that somebody waits.
 - **Hear when they are done.** A message on your desktop says when a run of more than a minute has ended.
 - **Give them long tasks.** Tasks can run in the background, so an app that stops waiting after a minute doesn't lose the work.
 - **Keep going when a quota is used up.** Antigravity can switch to another model that you choose.

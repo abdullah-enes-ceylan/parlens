@@ -45,7 +45,7 @@ function updateLabels() {
   if (els.offlineBar.textContent) els.offlineBar.textContent = t("offline");
   const short = state.theme === "chat";
   els.tabStream.textContent = t(short ? "tabStreamShort" : "tabStream");
-  els.tabRoom.textContent = t("tabRoom");
+  renderQuestionCount();
   els.tabLogs.textContent = t(short ? "tabLogsShort" : "tabLogs");
   updateHeading();
   renderThemes();
@@ -201,7 +201,8 @@ function renderSidebar() {
 function renderRoomList() {
   patchList(els.convList, state.rooms.map(rm => sideItem({
     attr: "room", id: rm.room_id, selected: rm.room_id === state.selectedRoom, tip: rm.folder, name: rm.name, letter: rm.name,
-    time: escHtml(fmtConvDate(rm.updated_at || rm.created_at)), sub: escHtml(folderName(rm.folder)),
+    time: `${openQuestions([rm]) ? `<span class="conv-asks" title="${escHtml(t("roomWaitsTip"))}">${escHtml(t("roomWaits"))}</span>` : escHtml(fmtConvDate(rm.updated_at || rm.created_at))}`,
+    sub: escHtml(folderName(rm.folder)),
   })));
   els.convList.querySelectorAll(".conv-item").forEach(el => { el.onclick = () => openRoom(el.dataset.room); });
 }
@@ -390,7 +391,8 @@ setInterval(pollLive, 3000);
 let permissionSig = "";
 let permissionCount = 0;
 function updateTitle() {
-  document.title = (permissionCount ? `(${permissionCount}) ` : "") + `Parlens · ${t("pageTitle")}`;
+  const n = permissionCount + openQuestions(state.rooms);
+  document.title = (n ? `(${n}) ` : "") + `Parlens · ${t("pageTitle")}`;
 }
 let permissionDrawnAt = 0;
 async function pollPermissions() {

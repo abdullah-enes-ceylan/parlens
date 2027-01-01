@@ -448,6 +448,14 @@
   .room-panel.active { display: flex; }
   .agent-bar { flex-shrink: 0; }
   .agent-bar:not(:has(.room-settings:not([hidden]))) { display: none; }
+  .room-question { margin-top: 12px; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: var(--radius); color: var(--muted); }
+  .room-question.open { border-color: var(--focus); color: var(--text); }
+  .rq-who { font-size: 13px; color: var(--muted); }
+  .rq-text { margin: 4px 0 10px; font-weight: 600; overflow-wrap: anywhere; }
+  .rq-options { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; padding: 0; }
+  ul.rq-options { display: block; padding-left: 20px; }
+  .room-question .rq-options .btn { border: 1px solid var(--border-strong); white-space: normal; text-align: left; height: auto; padding: 6px 14px; overflow-wrap: anywhere; flex-shrink: 1; }
+  .conv-asks { color: var(--warn-text); font-weight: 600; }
   .room-form {
     position: relative; display: none; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 12px; align-items: end;
     margin: 12px var(--pad); padding: 16px 56px 16px 16px; border-radius: var(--radius-box); background: var(--card); flex-shrink: 0;
