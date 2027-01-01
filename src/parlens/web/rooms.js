@@ -107,7 +107,8 @@ function renderRoomMembers() {
   }
   const targets = [["all", t("everyone")], ...members.map(id => [id, agentName(id)]), ["none", t("roomNote")]];
   setHtml(els.roomTargetSeg, targets.map(([id, label]) =>
-    `<button data-target="${escHtml(id)}" aria-pressed="${active(id)}" class="${active(id) ? "active" : ""}">${escHtml(label)}</button>`
+    `<button data-target="${escHtml(id)}" aria-pressed="${active(id)}" class="${active(id) ? "active" : ""}"` +
+    `${id === "none" ? ` title="${escHtml(t("roomNoteHint"))}"` : ""}>${escHtml(label)}</button>`
   ).join(""));
   els.roomTargetSeg.querySelectorAll("button").forEach(b => {
     b.onclick = () => { state.roomTarget = b.dataset.target; renderRoomMembers(); };
@@ -115,7 +116,7 @@ function renderRoomMembers() {
   const absent = (goesTo || []).filter(id => id !== "all" && !members.includes(id));
   els.roomHint.textContent = absent.length ? ta("roomAbsent", absent.map(agentName).join(", "))
     : goesTo ? ta("roomTyped", goesTo.map(id => id === "all" ? "@all" : agentName(id)).join(", "))
-    : typed ? t("roomTypedNote") : "";
+    : state.roomTarget === "none" ? t(typed ? "roomTypedNote" : "roomNoteHint") : "";
 }
 
 // The agents (or ["all"]) named with @ in a message; null if there are none. The same rules as
@@ -324,6 +325,12 @@ function setRoomsAvailable(on) {
 function openRoomForm(open) {
   els.newRoomForm.classList.toggle("open", open);
   els.newRoomToggleBtn.setAttribute("aria-expanded", String(open));
+}
+// What was typed stays, for a form closed by mistake.
+function closeRoomForm() {
+  openRoomForm(false);
+  const hidden = NARROW.matches || els.sidebar.classList.contains("collapsed");  // the button is in the menu
+  (hidden ? els.toggleSidebarBtn : els.newRoomToggleBtn).focus();
 }
 
 // Instead of the messages, when the rooms can't be shown.

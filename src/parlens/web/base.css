@@ -449,9 +449,11 @@
   .agent-bar { flex-shrink: 0; }
   .agent-bar:not(:has(.room-settings:not([hidden]))) { display: none; }
   .room-form {
-    display: none; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 12px; align-items: end;
-    margin: 12px var(--pad); padding: 16px; border-radius: var(--radius-box); background: var(--card); flex-shrink: 0;
+    position: relative; display: none; grid-template-columns: minmax(0, 1fr) minmax(0, 1.4fr) auto; gap: 12px; align-items: end;
+    margin: 12px var(--pad); padding: 16px 56px 16px 16px; border-radius: var(--radius-box); background: var(--card); flex-shrink: 0;
   }
+  #newRoomClose { position: absolute; top: 8px; right: 8px; }
+  @media (pointer: coarse) { #newRoomClose { top: 4px; right: 4px; width: 44px; min-height: 44px; } }
   .room-form.open { display: grid; }
   .room-form .field.folder, .room-form .field.agents { grid-column: span 2; }
   .room-form .note { color: var(--muted); font-size: 13px; }

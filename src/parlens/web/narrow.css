@@ -12,7 +12,8 @@
     [data-theme="soft"] .shell { padding: 10px; }
     [data-theme="soft"] .shell .sidebar { padding: 12px; }
     [data-theme="soft"] .kpi-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; }
-    .room-form { grid-template-columns: minmax(0, 1fr); }
+    .room-form { grid-template-columns: minmax(0, 1fr); padding-right: 16px; }
+    #newRoomClose { top: 4px; right: 6px; min-height: 34px; }  /* beside the first label, above its field */
     .room-form .field.folder, .room-form .field.agents { grid-column: auto; }
   }
   @media (max-width: 600px) {
@@ -25,6 +26,7 @@
     [data-theme="plain"] .card { max-width: 95%; column-gap: 12px; padding: 10px 12px 11px; }
     .agent-bar .rs-agent { position: static; }  /* its panel starts at the left edge, not at the agent */
     .agent-bar .room-settings { position: relative; }
+    .room-form.open ~ .composer { display: none; }  /* there is no room for both */
     [data-theme="soft"] .crumb-text { font-size: 20px; }
     [data-theme="soft"] .composer { margin: 0 10px 10px; }
     .log-bar .select { min-width: 0; flex: 1 1 100%; }

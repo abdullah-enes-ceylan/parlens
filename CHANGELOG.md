@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- Rooms: the form for a new room has a × in its corner, and `Esc` closes it too. What you typed stays.
+- Rooms: the **Note** button says what it does: the message is saved without a reply, and the agents read it on their next turn.
+- Parlens sends its logo and its web address to the app it is connected to. Whether the logo is shown depends on the app.
+- The README says plainly that Parlens collects no usage data.
+
 ### Fixed
 
 - Claude's token count now includes the helpers (subagents) that Claude starts. With helpers in the background it also left out most of Claude's own work, so it could be far too low. Counts that are already in the log stay as they are.

@@ -7,15 +7,18 @@ in which they are added here is the order in which the app sees them.
 
 from __future__ import annotations
 
+import base64
 import logging
 import os
 import signal
 import sys
 import threading
+from pathlib import Path
 from typing import Any
 
 from mcp.server.mcpserver import MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import Icon
 
 from . import __version__, tools_agents, tools_review, tools_rooms
 from .backends import AGENT_NAMES
@@ -42,6 +45,15 @@ def _configure_logging() -> None:
             level=logging.INFO,
             format="%(asctime)s parlens %(levelname)s %(message)s",
         )
+
+
+def _logo() -> list[Icon]:
+    """For apps that show one next to the name; inside the answer, so that nobody has to fetch it."""
+    folder = Path(__file__).resolve().parent / "icons"
+    return [
+        Icon(src=f"data:{kind};base64,{base64.b64encode((folder / name).read_bytes()).decode()}", mime_type=kind, sizes=[size])
+        for name, kind, size in (("parlens.png", "image/png", "64x64"), ("parlens.svg", "image/svg+xml", "any"))
+    ]
 
 
 def create_server(
@@ -73,6 +85,9 @@ def create_server(
 
     mcp = ParlensServer(
         "parlens",
+        title="Parlens",
+        website_url="https://github.com/abdullah-enes-ceylan/parlens",
+        icons=_logo(),
         version=__version__,
         instructions=(
             f"Hands work to other AI agents on this computer: {', '.join(AGENT_NAMES[a] for a in agents or ['agy'])}. "

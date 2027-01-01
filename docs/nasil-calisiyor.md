@@ -184,7 +184,7 @@ Dosyaları elle değiştirme, `parlens connect` yeniden yazar. Kendi hâlini ist
 
 Bir oda = sen + en az iki ajan + bir klasör.
 
-**Mesaj kime gider?** `@codex` ya da `@all` yazarsan ona. Yazmazsan seçili düğme karar verir. Not olarak gönderilen mesaj kimseye gitmez.
+**Mesaj kime gider?** `@codex` ya da `@all` yazarsan ona. Yazmazsan seçili düğme karar verir. Not olarak gönderilen mesaj kimseye gitmez: kaydedilir, ajanlar sonraki turlarında okur.
 
 **Mesaj gönderince:**
 
@@ -314,7 +314,7 @@ Sayfadaki "kalan kota" bilgisi kota harcamadan alınır:
 
 ## 14. Güncelleme
 
-1. Sayfa açıkken günde en fazla bir kez PyPI'ya "en yeni sürüm ne?" diye sorulur. Sen ya da projen hakkında bir şey gönderilmez.
+1. Sayfa açıkken günde en fazla bir kez PyPI'ya "en yeni sürüm ne?" diye sorulur. Sen ya da projen hakkında bir şey gönderilmez. Parlens bunun dışında internete bir şey yollamaz, kullanım verisi toplamaz. Ajana verdiğin iş ise her zamanki gibi o ajanın şirketine gider.
 2. Yeni sürüm varsa **Yeni sürüm mevcut** düğmesi çıkar.
 3. Basıp onaylarsan: ajanlar çalışmıyorsa yeni sürüm kurulur, kontrol edilir, servis yeniden başlar, sayfa kendini yeniler.
 4. Kurulum bozulursa eski sürüm geri kurulur.

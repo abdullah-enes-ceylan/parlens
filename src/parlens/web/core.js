@@ -183,6 +183,7 @@ const els = {
   askCancel: document.getElementById("askCancel"),
   askOk: document.getElementById("askOk"),
   newRoomForm: document.getElementById("newRoomForm"),
+  newRoomClose: document.getElementById("newRoomClose"),
   roomNameLbl: document.getElementById("roomNameLbl"),
   roomFolderLbl: document.getElementById("roomFolderLbl"),
   roomNameInput: document.getElementById("roomNameInput"),

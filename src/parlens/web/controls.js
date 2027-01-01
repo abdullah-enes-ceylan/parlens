@@ -8,6 +8,7 @@ els.newRoomToggleBtn.onclick = () => {
   openRoomForm(!els.newRoomForm.classList.contains("open"));
   if (els.newRoomForm.classList.contains("open")) els.roomNameInput.focus();
 };
+els.newRoomClose.onclick = closeRoomForm;
 async function createRoom() {
   const folder = els.roomFolderInput.value.trim();
   if (!folder) { els.roomFolderInput.focus(); return; }

@@ -23,6 +23,8 @@ Parlens connects the AI agents on your computer. Claude, Codex, Google Antigravi
 
 Parlens runs on Windows, macOS and Linux. It runs on your own computer and uses the agent programs you are already signed in to.
 
+**No telemetry.** Parlens sends no usage data to anyone. It only asks PyPI, at most once a day, which version is the newest, and you can turn that off (`check_updates`). What you give an agent goes to the company behind that agent, as always.
+
 ![A group room: three agents answered a question, and Codex is writing the test it was asked for](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/room.png)
 
 *A room with Claude, Codex, Antigravity and OpenCode. (Sample data)*

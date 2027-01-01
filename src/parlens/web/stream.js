@@ -52,6 +52,8 @@ function updateLabels() {
   renderQuota();
   renderUpdate();
   els.newRoomToggleBtn.textContent = t("newRoom");
+  els.newRoomClose.title = t("close");
+  els.newRoomClose.setAttribute("aria-label", t("close"));
   els.roomRenameBtn.textContent = t("roomRename");
   els.roomDeleteBtn.textContent = t("roomDelete");
   els.roomNameLbl.textContent = t("roomName");

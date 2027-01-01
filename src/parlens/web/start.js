@@ -12,6 +12,10 @@ document.addEventListener("keydown", (e) => {
     e.preventDefault();  // conversations and badges act like buttons
     document.activeElement.click();
   } else if (e.key === "Escape") {
+    // The form for a new room is the last one to close, and not while the user writes something else.
+    const closeForm = state.tab === "room" && els.newRoomForm.classList.contains("open") && !e.isComposing &&
+      !state.roomOpenAgent && ![els.searchInput, els.roomInput].includes(document.activeElement) &&
+      ![[els.shell, "nav-open"], [els.roomMenu, "open"], [els.filterPopover, "open"]].some(([el, name]) => el.classList.contains(name));
     setNavOpen(false);
     const agent = state.roomOpenAgent;
     if (agent && els.roomSettings.contains(document.activeElement)) {
@@ -28,6 +32,7 @@ document.addEventListener("keydown", (e) => {
       els.searchInput.blur();
       search("", 0);
     }
+    if (closeForm) closeRoomForm();
   }
 });
 

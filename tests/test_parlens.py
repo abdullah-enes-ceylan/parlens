@@ -4883,6 +4883,22 @@ class TestReadyCommands(unittest.TestCase):
         self.assertIn("one that isn't you", self._ask(self._server("claude", "codex"), "review_plan"))
         self.assertNotIn("isn't you", self._ask(self._server("claude"), "review_plan"))
 
+    def test_the_app_gets_the_logo(self) -> None:
+        import base64
+
+        info = self._server("agy")
+        self.assertEqual((info.title, info.website_url), ("Parlens", "https://github.com/abdullah-enes-ceylan/parlens"))
+        kinds = {}
+        for icon in info.icons:
+            head, data = icon.src.split(",", 1)  # in the answer itself: nothing is fetched from the internet
+            self.assertEqual(head, f"data:{icon.mime_type};base64")
+            kinds[icon.mime_type] = (base64.b64decode(data), icon.sizes)
+        self.assertEqual(list(kinds), ["image/png", "image/svg+xml"])  # every app must know PNG, not every one SVG
+        png, sizes = kinds["image/png"]
+        self.assertEqual((png[:8], [f"{int.from_bytes(png[16:20])}x{int.from_bytes(png[20:24])}"]), (b"\x89PNG\r\n\x1a\n", sizes))
+        self.assertIn(b"<svg", kinds["image/svg+xml"][0])
+        self.assertLess(sum(len(i.src) for i in info.icons), 8000)  # it goes out with every connection
+
     def test_the_texts_name_only_what_exists(self) -> None:
         import asyncio
 
@@ -6866,6 +6882,83 @@ class TestViewerPage(unittest.TestCase):
             "bAfter": "for b", "aAfter": "for a", "sent": "",
         })
 
+    def _part(self, start: str, end: str) -> str:
+        at = self.page.index(start)
+        return self.page[at:self.page.index(end, at)]
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_the_new_room_form_can_be_closed_in_the_form(self) -> None:
+        js = "\n".join([
+            """
+            const on = new Set(), list = s => ({ contains: c => s.has(c), toggle: (c, v) => v ? s.add(c) : s.delete(c) });
+            const document = { addEventListener: (_, f) => { document.key = f; }, activeElement: null };
+            const el = (name, s = new Set()) => ({ name, value: '', open: false, classList: list(s), setAttribute() {}, contains: () => false,
+              querySelector: () => null, focus() { document.activeElement = this; }, blur() { document.activeElement = null; } });
+            const els = {}; for (const n of ['askDialog', 'themeDialog', 'quotaDialog', 'updateDialog', 'newRoomForm', 'newRoomToggleBtn', 'newRoomClose',
+              'roomNameInput', 'roomInput', 'searchInput', 'roomMenu', 'roomMenuBtn', 'roomSettings', 'filterPopover', 'filterBtn', 'shell', 'sidebar',
+              'toggleSidebarBtn']) els[n] = el(n);
+            const state = { tab: 'room', roomOpenAgent: '' }, NARROW = { matches: false };
+            const setNavOpen = v => els.shell.classList.toggle('nav-open', v), openAgent = a => { state.roomOpenAgent = a; };
+            const setRoomMenuOpen = v => els.roomMenu.classList.toggle('open', v), setFilterOpen = v => els.filterPopover.classList.toggle('open', v);
+            const search = () => {}, now = () => [els.newRoomForm.classList.contains('open'), document.activeElement?.name || ''];
+            """,
+            self._part("function openRoomForm(", "// Instead of the messages"),
+            self._part("els.newRoomToggleBtn.onclick", "async function createRoom("),
+            self._part('document.addEventListener("keydown"', "render();\n"),
+            """
+            const esc = (at, more = {}) => { at?.focus(); document.key({ key: 'Escape', preventDefault() {}, ...more }); return now(); };
+            const open = () => { openRoomForm(true); els.roomNameInput.focus(); };
+            const out = {};
+            els.newRoomToggleBtn.onclick(); out.opened = now(); els.newRoomToggleBtn.onclick(); out.again = now()[0];
+            open(); els.roomNameInput.value = 'shop'; els.newRoomClose.onclick(); out.cross = [...now(), els.roomNameInput.value];
+            open(); out.escape = esc();
+            open(); els.searchInput.value = 'x'; out.search = [...esc(els.searchInput), els.searchInput.value];
+            open(); out.writing = esc(els.roomInput);
+            open(); out.letters = esc(null, { isComposing: true });
+            open(); els.roomMenu.classList.toggle('open', true); out.menuFirst = esc(); out.thenForm = esc();
+            open(); state.roomOpenAgent = 'claude'; out.agentFirst = esc()[0];
+            open(); setNavOpen(true); out.navFirst = esc()[0];
+            open(); state.tab = 'stream'; out.otherTab = esc()[0]; state.tab = 'room';
+            open(); NARROW.matches = true; els.newRoomClose.onclick(); out.narrow = now(); NARROW.matches = false;
+            open(); els.sidebar.classList.toggle('collapsed', true); els.newRoomClose.onclick(); out.noSidebar = now();
+            console.log(JSON.stringify(out));
+            """,
+        ])
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        self.assertEqual(json.loads(out), {
+            "opened": [True, "roomNameInput"], "again": False,
+            "cross": [False, "newRoomToggleBtn", "shop"],  # closing by mistake costs nothing
+            "escape": [False, "newRoomToggleBtn"],
+            "search": [True, "", ""],  # Esc in the search empties it, as before
+            "writing": [True, "roomInput"], "letters": [True, "roomNameInput"],
+            "menuFirst": [True, "roomMenuBtn"], "thenForm": [False, "newRoomToggleBtn"],
+            "agentFirst": True, "navFirst": True, "otherTab": True,
+            "narrow": [False, "toggleSidebarBtn"], "noSidebar": [False, "toggleSidebarBtn"],  # the button is hidden there
+        })
+        self.assertIn('els.newRoomClose.setAttribute("aria-label", t("close"))', self.page)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_the_note_button_says_what_it_does(self) -> None:
+        js = "\n".join([
+            """
+            const state = { lang: 'en', selectedRoom: 'a', roomTarget: 'claude', roomCaps: { agents: [] }, roomMeta: { agents: { claude: {}, codex: {} } } };
+            const els = { roomInput: { value: '', addEventListener() {} }, roomTargetSeg: { querySelectorAll: () => [] }, roomHint: {} };
+            const t = k => k, ta = (k, a) => k + ' ' + a, agentName = a => a, escHtml = s => s, setHtml = (e, h) => { e.html = h; };
+            const CSS = { supports: () => true }, roomMembers = () => ['claude', 'codex'];
+            """,
+            self._part("let roomMembersSig", "async function changeRoomMember("),
+            """
+            const say = (target, text) => { state.roomTarget = target; els.roomInput.value = text; renderRoomMembers(); return els.roomHint.textContent; };
+            console.log(JSON.stringify([say('claude', 'hi'), say('none', 'hi'), say('none', '@codex hi'), say('all', ''),
+              els.roomTargetSeg.html.match(/<button[^>]*title=[^>]*>/g)]));
+            """,
+        ])
+        out = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout)
+        self.assertEqual(out[:4], ["", "roomNoteHint", "roomTypedNote", ""])
+        self.assertEqual(len(out[4]), 1)
+        self.assertIn('data-target="none"', out[4][0])
+        self.assertIn('title="roomNoteHint"', out[4][0])
+
     def test_the_message_box_grows_and_the_settings_stay_on_the_page(self) -> None:
         rules = re.findall(r"\.composer textarea \{([^}]*)\}", self.css)
         self.assertEqual(len(rules), 3)
@@ -6873,6 +6966,7 @@ class TestViewerPage(unittest.TestCase):
             self.assertNotRegex(rule, r"(?<!-)\bheight: \d")  # a fixed one keeps it at one line
         narrow = self.css[self.css.index("@media (max-width: 600px)"):]
         self.assertIn(".agent-bar .rs-agent { position: static; }", narrow)  # so the panel starts at the edge
+        self.assertIn(".room-form.open ~ .composer { display: none; }", narrow)  # it was pushed off the screen
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_a_change_of_look_or_language_keeps_the_place(self) -> None:
