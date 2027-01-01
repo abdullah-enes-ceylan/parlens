@@ -11,6 +11,7 @@
 # Other ways to install: https://github.com/abdullah-enes-ceylan/parlens#quick-start
 
 function Install-Parlens {
+    Set-StrictMode -Off  # a profile may have turned it on
     $ErrorActionPreference = 'Stop'
     $ProgressPreference = 'SilentlyContinue'
     $failed = "Parlens was not installed: {0}`nOther ways: https://github.com/abdullah-enes-ceylan/parlens#quick-start"
@@ -19,18 +20,28 @@ function Install-Parlens {
         (Get-Command $name -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1).Source
     }
 
+    # Without its error messages, and not in the current folder, which could have a parlens.py of its own.
+    function Invoke-Quietly($command) {
+        $ErrorActionPreference = 'Continue'
+        Push-Location $env:SystemRoot
+        try { & $command 2>$null } finally { Pop-Location }
+    }
+
     foreach ($name in 'parlens', (Join-Path $env:USERPROFILE '.local\bin\parlens')) {
         if ($there = Find-Program $name) {
             Write-Host "You already have Parlens: $(& $there --version) ($there)"
-            Write-Host 'To update it, run: parlens update'
+            Write-Host "To update it, run: & '$there' update"
             return
         }
     }
-    if (Find-Program 'py') {
-        $there = cmd /c 'py -m parlens --version 2>nul'  # pip puts `parlens` where Windows often doesn't look
-        if ($LASTEXITCODE -eq 0) {
-            Write-Host "You already have Parlens: $there. To update it, run: py -m parlens update"
-            return
+    # pip puts `parlens` where Windows often doesn't look.
+    foreach ($python in 'py', 'python') {
+        if ($program = Find-Program $python) {
+            $there = Invoke-Quietly { & $program -m parlens --version }
+            if ($LASTEXITCODE -eq 0) {
+                Write-Host "You already have Parlens: $there. To update it, run: $python -m parlens update"
+                return
+            }
         }
     }
 
@@ -52,9 +63,12 @@ function Install-Parlens {
     }
 
     if (-not $uv) {
+        $before = $env:UV_INSTALL_DIR
         $env:UV_INSTALL_DIR = $uvDir
-        # In a process of its own: it ends the one it runs in when something goes wrong.
-        & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy ByPass -c 'irm https://astral.sh/uv/install.ps1 | iex'
+        # In a process of its own: it ends the one it runs in when something goes wrong. 3072 is TLS 1.2, for an old Windows 10.
+        $get = '[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; irm https://astral.sh/uv/install.ps1 | iex'
+        & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy ByPass -c $get
+        $env:UV_INSTALL_DIR = $before
         $uv = Find-Program (Join-Path $uvDir 'uv')
         if (-not $uv) { throw $failed -f 'uv could not be installed.' }
     }
@@ -65,7 +79,8 @@ function Install-Parlens {
     $code = $LASTEXITCODE
     $env:UV_PYTHON_PREFERENCE = $before
     if ($code -ne 0) { throw $failed -f 'uv reported an error, see above.' }
-    $bin = "$(& $uv tool dir --bin)".Trim()
+    # Not asked from uv: this PowerShell garbles a user name with letters such as an accented o.
+    $bin = @($env:UV_TOOL_BIN_DIR, $env:XDG_BIN_HOME, (Join-Path $env:USERPROFILE '.local\bin') | Where-Object { $_ })[0]
     $parlens = Find-Program (Join-Path $bin 'parlens')
     if (-not $parlens) { throw $failed -f "there is no parlens in $bin." }
     & $parlens --version
@@ -73,7 +88,10 @@ function Install-Parlens {
 
     $newTerminal = ($env:PATH -split ';') -notcontains $bin
     if ($newTerminal) {
-        if (-not $env:UV_NO_MODIFY_PATH) { cmd /c "`"$uv`" tool update-shell >nul 2>&1" }
+        if (-not $env:UV_NO_MODIFY_PATH) {
+            Invoke-Quietly { & $uv tool update-shell } | Out-Null
+            if ($LASTEXITCODE -ne 0) { Write-Host "Please add this folder to your PATH: $bin" }
+        }
         $env:PATH = "$bin;$env:PATH"
     }
 

@@ -167,6 +167,10 @@ Son güncelleme: 4.1.0 (1 Ocak 2027)
 
 **Neden hazır komutlar iki şekilde var (dosya ve MCP)?** Claude'un masaüstü uygulaması MCP olanları göstermiyor, dosyaları gösteriyor. Diğer uygulamalar için de MCP olanı var.
 
+**Neden kurulum kendi Python'unu indiriyor?** Kurulumda en çok Python'da takılınıyordu: hiç yok, eski ya da `pip` bulunamıyor. Bilgisayardaki Python güncellenince ya da silinince de Parlens bozulabiliyor. Bu yüzden `uv`'nin kendi indirdiği Python kullanılıyor. Karşılığında biraz daha yer kaplıyor.
+
+**Neden betik klasördeki Python dosyalarına bakmıyor?** Satırı yapıştıran kişi başkasının projesinin içinde olabilir. Orada `parlens.py` adlı bir dosya varsa `python -m parlens` onu çalıştırırdı. Betik bu kontrolü başka bir klasörden yapıyor.
+
 **Neden tartışmada adlar gizli ve ajanlar yeniden başlıyor?** Neon'un önerisi: modeller söylenene değil, kimin söylediğine bakabiliyor. Kendi sohbetine devam eden ajan da ilk cevabını savunur. Ayrıca `ask_agents` Claude'un plan modunda da çalışıyor, `ask_agent_start` çalışmıyor.
 
 **Neden hazır komutları Claude kendiliğinden başlatamıyor?** Diğer ajanların kotasını harcıyorlar. Buna sen karar verirsin.

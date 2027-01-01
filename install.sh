@@ -26,27 +26,39 @@ has_terminal() {
 
 get_uv() {
     file=$(mktemp) || fail "no temporary file can be made."
+    trap 'rm -f "$file"' EXIT
     url=https://astral.sh/uv/install.sh
     if command -v curl > /dev/null; then
-        curl -LsSf "$url" -o "$file" || fail "$url could not be loaded."
-    else
+        curl --proto '=https' --tlsv1.2 -LsSf "$url" -o "$file" || fail "$url could not be loaded."
+    elif command -v wget > /dev/null; then
         wget -qO "$file" "$url" || fail "$url could not be loaded."
+    else
+        fail "curl is missing."
     fi
     UV_INSTALL_DIR=$uv_dir sh "$file" || fail "uv could not be installed."
-    rm -f "$file"
+}
+
+# Not from the current folder, which could have a parlens.py of its own. On a Mac without the
+# developer tools the system's python3 only opens a window that offers them.
+pip_parlens() {
+    if [ "$(command -v python3)" = /usr/bin/python3 ] && command -v xcode-select > /dev/null; then
+        xcode-select -p > /dev/null 2>&1 || return 1
+    fi
+    (cd / && python3 -m parlens --version) 2> /dev/null
 }
 
 main() {
+    [ -z "${SUDO_USER:-}" ] || fail "please run it without sudo."
     uv_dir=${UV_INSTALL_DIR:-$HOME/.local/bin}
 
-    for there in "$(command -v parlens || true)" "$HOME/.local/bin/parlens"; do
+    for there in "$(command -v parlens || true)" "$HOME/.local/bin/parlens" "$HOME/.parlens-venv/bin/parlens"; do
         if [ -n "$there" ] && [ -e "$there" ]; then
             echo "You already have Parlens: $("$there" --version 2> /dev/null || echo "but it doesn't start") ($there)"
-            echo "To update it, run: parlens update"
+            echo "To update it, run: $there update"
             return
         fi
     done
-    if there=$(python3 -m parlens --version 2> /dev/null); then
+    if there=$(pip_parlens); then
         echo "You already have Parlens: $there. To update it, run: python3 -m parlens update"
         return
     fi
@@ -71,7 +83,7 @@ main() {
     fi
     # Not the Python of the system: it can be too old, and it can change or go away.
     UV_PYTHON_PREFERENCE=only-managed "$uv" tool install --python 3.13 parlens || fail "uv reported an error, see above."
-    bin=$("$uv" tool dir --bin)
+    bin=$("$uv" tool dir --bin) || fail "your uv is too old. Update it: uv self update"
     parlens=$bin/parlens
     "$parlens" --version || fail "$parlens doesn't start."
 
@@ -80,7 +92,7 @@ main() {
         *":$bin:"*) ;;
         *)
             new_terminal=1
-            [ -n "${UV_NO_MODIFY_PATH:-}" ] || "$uv" tool update-shell > /dev/null 2>&1 || true
+            [ -n "${UV_NO_MODIFY_PATH:-}" ] || "$uv" tool update-shell > /dev/null 2>&1 || echo "Please add this folder to your PATH: $bin"
             PATH=$bin:$PATH
             export PATH
             ;;

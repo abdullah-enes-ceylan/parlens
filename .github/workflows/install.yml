@@ -41,7 +41,7 @@ jobs:
             curl -LsSf "$FROM/install.sh" | PARLENS_YES=1 sh | grep "already have"
             mkdir /project; parlens init --non-interactive --roots /project >/dev/null
             parlens service start; curl -fsS http://127.0.0.1:8765/api/health; parlens service stop
-            uv tool uninstall parlens; ! command -v parlens'
+            uv tool uninstall parlens; test ! -e "$HOME/.local/bin/parlens"'
 
   with-a-terminal:
     runs-on: ${{ matrix.os }}
@@ -61,7 +61,7 @@ jobs:
           grep 8790 "$HOME/.parlens/config.json"
       - name: A new terminal finds it
         run: |
-          if [ "$RUNNER_OS" = macOS ]; then zsh -lc 'parlens --version'; else bash -lc 'parlens --version'; fi
+          if [ "$RUNNER_OS" = macOS ]; then zsh -lic 'parlens --version'; else bash -ic 'parlens --version'; fi
           "$HOME/.local/bin/parlens" service start
           curl -fsS http://127.0.0.1:8790/api/health
           "$HOME/.local/bin/parlens" service stop
@@ -73,6 +73,7 @@ jobs:
       - name: Install, twice
         shell: cmd
         run: |
+          where uv >nul 2>nul && echo uv is here already, so this does not try to get it
           set PARLENS_YES=1
           powershell -ExecutionPolicy ByPass -c "irm %FROM%/install.ps1 | iex" || exit /b 1
           powershell -ExecutionPolicy ByPass -c "irm %FROM%/install.ps1 | iex" | findstr /c:"already have" || exit /b 1
@@ -81,16 +82,17 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $env:PATH = [Environment]::GetEnvironmentVariable('Path', 'User')
-          parlens --version
+          function Check { if ($LASTEXITCODE) { throw "exit code $LASTEXITCODE" } }
+          parlens --version; Check
           mkdir C:\project | Out-Null
-          parlens init --non-interactive --roots C:\project | Out-Null
-          parlens service start
+          parlens init --non-interactive --roots C:\project | Out-Null; Check
+          parlens service start; Check
           Invoke-RestMethod http://127.0.0.1:8765/api/health
-          parlens service stop
-          if ($LASTEXITCODE) { exit 1 }
+          parlens service stop; Check
       - name: PowerShell 7
         shell: pwsh
         run: |
+          $env:PATH += ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
           uv tool uninstall parlens
           $env:PARLENS_YES = 1
           irm "$env:FROM/install.ps1" | iex

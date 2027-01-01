@@ -149,6 +149,14 @@ def locked_programs() -> list[Path]:
     return locked
 
 
+def _tool(name: str) -> str | None:
+    """pipx or uv. What is started from a menu on macOS and Linux often has a short PATH without their folder."""
+    if found := find_program(name):
+        return found
+    folders = [Path.home() / ".local" / "bin", *([] if IS_WINDOWS else [Path("/opt/homebrew/bin"), Path("/usr/local/bin")])]
+    return next((str(f) for folder in folders if (f := folder / (f"{name}.exe" if IS_WINDOWS else name)).is_file()), None)
+
+
 def installation(version: str) -> Installation:
     """How to get from this Parlens to `version`."""
     try:
@@ -167,7 +175,7 @@ def installation(version: str) -> Installation:
         ("uv-receipt.toml", "uv", ["tool", "upgrade", "parlens", *(["--prerelease=allow"] if trial else [])]),
     ):
         if (prefix / file).is_file():
-            program = find_program(tool)
+            program = _tool(tool)
             return Installation([program, *args], show) if program else Installation(show=" ".join([tool, *args]))
     managed = not _in_venv() and (Path(get_path("stdlib")) / "EXTERNALLY-MANAGED").is_file()
     if installer != "pip" or managed or find_spec("pip") is None:

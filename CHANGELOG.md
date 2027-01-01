@@ -2,8 +2,13 @@
 
 ## Unreleased
 
+### Added
+
+- **Install Parlens with one line, without Python.** The line in the README gets everything that is needed, asks which folders and apps you want to use, and leaves a Parlens that you already have alone.
+
 ### Fixed
 
+- Parlens installed with uv or pipx finds them for an update also when it was started from a menu on macOS or Linux, where the `PATH` is short.
 - After an update Parlens names the right command for new ready commands: `parlens connect claude-desktop` if Parlens is connected there. `parlens connect claude`, which it always named, would also have added Parlens to Claude Code.
 
 ### Changed

@@ -689,6 +689,20 @@ class TestUpdates(unittest.TestCase):
             start.side_effect = BridgeError("busy", code="update_busy")
             self.assertEqual(post(X_Parlens_Token="secret"), 409)
 
+    def test_uv_is_found_when_the_path_is_short(self) -> None:
+        # An app or a service started from a menu on macOS or Linux doesn't read .bashrc or .zshrc.
+        from parlens import updates
+
+        home = self.root / "home"
+        program = home / ".local" / "bin" / ("uv.exe" if os.name == "nt" else "uv")
+        program.parent.mkdir(parents=True)
+        with mock.patch("parlens.updates.find_program", return_value=None), mock.patch("parlens.updates.Path.home", return_value=home):
+            self.assertIsNone(updates._tool("uv"))
+            program.write_text("x", encoding="utf-8")
+            self.assertEqual(updates._tool("uv"), str(program))
+        with mock.patch("parlens.updates.find_program", return_value="/usr/bin/uv"):
+            self.assertEqual(updates._tool("uv"), "/usr/bin/uv")
+
     def test_a_restart_waits_for_agents_that_came_meanwhile(self) -> None:
         board = LiveBoard(self.logs / "live")
         steps: list[str] = []
@@ -6776,7 +6790,7 @@ class TestOneLineInstall(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.home = Path(self.tmp.name).resolve() / "home dir"
+        self.home = Path(self.tmp.name).resolve() / "\u00d6mer \u015f"  # a name as people have it
         self.stands = self.home / "stand-ins"
         self.bin = self.home / ".local" / "bin"
         self.stands.mkdir(parents=True)
@@ -6785,7 +6799,7 @@ class TestOneLineInstall(unittest.TestCase):
 
     def _program(self, folder: Path, name: str, sh: str, cmd: str) -> None:
         if os.name == "nt":
-            (folder / f"{name}.cmd").write_text(f"@echo off\r\n{cmd}\r\n", encoding="ascii")
+            (folder / f"{name}.cmd").write_text(f"@echo off\r\nchcp 65001 >nul\r\n{cmd}\r\n", encoding="utf-8", newline="")
         else:
             (folder / name).write_text(f"#!/bin/sh\n{sh}\n", encoding="utf-8")
             (folder / name).chmod(0o755)
@@ -6807,17 +6821,21 @@ if "%1 %2"=="tool install" exit /b {rc}""".replace("\n", "\r\n"))
         system = os.environ.get("SystemRoot", "")
         path = [str(self.stands), *([rf"{system}\System32", rf"{system}\System32\WindowsPowerShell\v1.0"] if os.name == "nt" else ["/usr/bin", "/bin"])]
         keep = {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "TEMP", "TMP", "COMSPEC", "PATHEXT", "PSMODULEPATH", "WINDIR")}
-        return {**keep, "HOME": str(self.home), "USERPROFILE": str(self.home), "LOCALAPPDATA": str(self.home), "APPDATA": str(self.home),
-                "PATH": os.pathsep.join(path), "UV_NO_MODIFY_PATH": "1", **more}
+        return {k: v for k, v in {
+            **keep, "HOME": str(self.home), "USERPROFILE": str(self.home), "LOCALAPPDATA": str(self.home), "APPDATA": str(self.home),
+            "PATH": os.pathsep.join(path), "UV_NO_MODIFY_PATH": "1", **more,
+        }.items() if v}
 
-    def _install(self, **env: str) -> tuple[int, str, list[str]]:
+    def _install(self, cwd: Path | None = None, **env: str) -> tuple[int, str, list[str]]:
         """(exit code, what it said, the programs it called), started as in the README."""
         if os.name == "nt":
             file = str(self.ROOT / "install.ps1").replace("'", "''")
-            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "ByPass", "-c", f"Get-Content -Raw -LiteralPath '{file}' | iex"]
-            done = subprocess.run(cmd, env=self._env(**env), stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
+            # As on most computers: an old code page, and a profile may have turned on the strict mode.
+            cmd = ["powershell", "-NoProfile", "-ExecutionPolicy", "ByPass", "-c",
+                   f"Set-StrictMode -Version Latest; [Console]::OutputEncoding = [Text.Encoding]::GetEncoding(437); Get-Content -Raw -LiteralPath '{file}' | iex"]
+            done = subprocess.run(cmd, env=self._env(**env), cwd=cwd, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=60)
         else:
-            done = subprocess.run(["sh"], env=self._env(**env), input=(self.ROOT / "install.sh").read_text(encoding="utf-8"),
+            done = subprocess.run(["sh"], env=self._env(**env), cwd=cwd, input=(self.ROOT / "install.sh").read_text(encoding="utf-8"),
                                   capture_output=True, text=True, timeout=60, start_new_session=True)  # no terminal
         calls = self.calls.read_text(encoding="utf-8", errors="replace").splitlines() if self.calls.exists() else []
         return done.returncode, done.stdout + done.stderr, [c.strip() for c in calls]
@@ -6834,15 +6852,50 @@ if "%1 %2"=="tool install" exit /b {rc}""".replace("\n", "\r\n"))
         self.assertIn("9.9.9", out)
         self.assertIn("parlens init", out)  # what comes next
 
+    def test_the_path_is_changed_by_uv_unless_it_is_there(self) -> None:
+        self._uv()
+        calls = self._install(PARLENS_YES="1", UV_NO_MODIFY_PATH="")[2]
+        self.assertEqual(len([c for c in calls if c.startswith("uv tool update-shell")]), 1, calls)
+        self.calls.unlink()
+        next(self.bin.glob("parlens*")).unlink()
+        path = os.pathsep.join([self._env()["PATH"], str(self.bin)])
+        self.assertFalse([c for c in self._install(PARLENS_YES="1", UV_NO_MODIFY_PATH="", PATH=path)[2] if "update-shell" in c])
+
+    def test_nothing_from_the_current_folder_runs(self) -> None:
+        # Whoever pastes the line may stand in a project of somebody else.
+        self._uv()
+        project = self.home / "project"
+        (project / "parlens").mkdir(parents=True)
+        bad = f"open({str(self.home / 'ran')!r}, 'w')\n"
+        (project / "parlens" / "__main__.py").write_text(bad, encoding="utf-8")
+        for name in ("py", "python", "uv"):
+            self._program(project, name, "exit 0", f'echo x> "{self.home / "ran"}"')
+        python = f'"{sys.executable}"'
+        for name in ("py",) if os.name == "nt" else ("python3",):
+            self._program(self.stands, name, f'exec {python} "$@"', f"{python} %*")
+        env = self._env()
+        rc, out, calls = self._install(cwd=project, PARLENS_YES="1", PYTHONPATH="")
+        self.assertFalse((self.home / "ran").exists(), out)
+
+    @unittest.skipIf(os.name == "nt", "sudo")
+    def test_not_with_sudo(self) -> None:
+        self._uv()
+        rc, out, calls = self._install(PARLENS_YES="1", SUDO_USER="somebody")  # the files would belong to root
+        self.assertEqual((rc != 0, calls), (True, []), out)
+
     def test_who_has_parlens_keeps_it(self) -> None:
         self._uv()
-        for folder in (self.stands, self.bin):  # on the PATH, or only in the folder of uv
+        places = [self.stands, self.bin]  # on the PATH, or only in the folder of uv
+        if os.name != "nt":
+            places.append(self.home / ".parlens-venv" / "bin")  # from the README
+            places[-1].mkdir(parents=True)
+        for folder in places:
             with self.subTest(folder.name):
                 self._program(folder, "parlens", "echo parlens 4.1.0", "echo parlens 4.1.0")
                 rc, out, calls = self._install(PARLENS_YES="1")
                 self.assertEqual((rc, calls), (0, []), out)
                 self.assertIn("4.1.0", out)
-                self.assertIn("parlens update", out)
+                self.assertRegex(out, r"parlens\S* update|update$|update\n")
                 next(folder.glob("parlens*")).unlink()
 
     def test_without_a_terminal_it_does_nothing_unasked(self) -> None:
@@ -6865,6 +6918,8 @@ if "%1 %2"=="tool install" exit /b {rc}""".replace("\n", "\r\n"))
 
         for answer, started in (("n", False), ("", True)):
             with self.subTest(answer=answer):
+                import select
+
                 self._uv()
                 self.calls.unlink(missing_ok=True)
                 pid, fd = pty.fork()
@@ -6872,7 +6927,7 @@ if "%1 %2"=="tool install" exit /b {rc}""".replace("\n", "\r\n"))
                     os.execve("/bin/sh", ["sh", "-c", f'cat "{self.ROOT / "install.sh"}" | sh'], self._env())
                 said = b""
                 with contextlib.suppress(OSError):  # the end, on Linux
-                    while part := os.read(fd, 4096):
+                    while select.select([fd], [], [], 30)[0] and (part := os.read(fd, 4096)):
                         said += part
                         if said.endswith(b"[Y/n]: "):
                             os.write(fd, answer.encode() + b"\n")
@@ -6916,7 +6971,7 @@ echo '{installer}' > "$out\"""", "")
                 self.assertEqual(set(re.findall(r"https?://([^/\s\"')]+)", text)), {"github.com", "raw.githubusercontent.com", "astral.sh", "docs.astral.sh"})
                 self.assertNotIn("http://", text)
                 code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
-                self.assertNotRegex(code, r"\bsudo\b(?! )|RunAs|Set-ExecutionPolicy")
+                self.assertNotRegex(code, r"\bsudo (?!\")|RunAs|Set-ExecutionPolicy")
                 self.assertLess(len(code.splitlines()), 110)  # short enough to be read
         self.assertNotIn(b"\r", (self.ROOT / "install.sh").read_bytes())
         self.assertNotRegex((self.ROOT / "install.ps1").read_text(encoding="ascii"), r"(?m)^\s*exit\b")  # it would close the user's terminal

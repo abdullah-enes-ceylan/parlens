@@ -231,6 +231,15 @@ Hepsi birlikte en fazla 150.000 bayt. Fazlaysa en eskiler kısalır. Ajana ayrı
 
 ## 9. Terminal komutları
 
+**Tek satırda kurulum nasıl çalışır?** README'deki satır `install.ps1` (Windows) ya da `install.sh` (Mac, Linux) betiğini çalıştırır:
+
+1. Ne yapacağını yazar ve sorar. Parlens zaten varsa (`pip`, `pipx`, `uv`) ikincisini kurmaz, nasıl güncelleneceğini söyler.
+2. `uv` yoksa onu kurar. `uv`, Python programlarını kuran bir araç.
+3. `uv tool install parlens` çalışır. Python'u da `uv` indirir, bilgisayardakine dokunmaz.
+4. `parlens init` klasörleri ve uygulamaları sorar.
+
+`PARLENS_YES=1` ile hiç sormaz ve 4. adımı atlar. `.github/workflows/install.yml` aynı satırı her hafta temiz Windows, Mac ve Linux bilgisayarlarda dener.
+
 | Komut | Ne yapar |
 |---|---|
 | `parlens init` | İlk kurulum: ayar dosyasını oluşturur, uygulamalara eklemeyi önerir |
