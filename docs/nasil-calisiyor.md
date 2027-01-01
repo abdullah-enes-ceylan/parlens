@@ -62,7 +62,7 @@ Diyelim Claude'a "Codex'e sor, bu fonksiyon doğru mu?" dedin:
 4. Ajanın programı arka planda, penceresiz başlar. İstek ona verilir.
 5. Ajan çalıştıkça satır satır haber verir. Sayfada gördüğün "şu an şunu yapıyor" yazısı buradan gelir.
 6. 20 dakika hiç ses çıkmazsa takıldı sayılır ve durdurulur. O ana kadar yazdığı kaybolmaz.
-7. Bitince cevap, süre, token ve değişen dosyalar kaydedilir ve Claude'a döner.
+7. Bitince cevap, süre, token ve değişen dosyalar kaydedilir ve Claude'a döner. Claude kendi yardımcı ajanlarını başlattıysa onların token'ları da sayılır.
 
 Cevabın başında `conversation_id` yazar. Aynı sohbete devam etmek için kullanılır.
 

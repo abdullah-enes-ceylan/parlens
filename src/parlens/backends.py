@@ -430,9 +430,10 @@ class ClaudeStream:
     Events (one JSON object per line, field `type`): system/init (session_id, model),
     assistant (message.model, message.content[]: thinking / tool_use / text), user
     (tool results), rate_limit_event (see quota.py), result (result, is_error, subtype,
-    session_id, modelUsage) and other system notices. Keeps the live step for the viewer and
-    the text written so far, so a turn stopped by the watchdog or the user still leaves its
-    partial reply.
+    session_id, usage, modelUsage) and other system notices. There is a result each time Claude
+    waits for helpers in the background; the last one has the answer. Keeps the live step for the
+    viewer and the text written so far, so a turn stopped by the watchdog or the user still leaves
+    its partial reply.
     """
 
     def __init__(self) -> None:
@@ -442,6 +443,8 @@ class ClaudeStream:
         self.steps = 0
         self.current = "starting claude"
         self.result: dict[str, Any] | None = None
+        self._own: list[dict[str, Any]] = []  # `usage` of each result: without the helpers
+        self._all: list[dict[str, Any]] = []  # by model, with the helpers
         self.quota: tuple[list[dict[str, Any]], float] | None = None  # what is left, and when Claude said so
 
     def feed(self, line: str) -> tuple[str | None, bool]:
@@ -482,6 +485,10 @@ class ClaudeStream:
         elif kind == "result":
             self.result = ev
             self.session_id = ev.get("session_id") or self.session_id
+            if isinstance(ev.get("usage"), dict):
+                self._own.append(ev["usage"])
+            if isinstance(models := ev.get("model_usage_since_last_result"), dict):
+                self._all += [u for u in models.values() if isinstance(u, dict)]
         return self.current, self.steps > steps
 
     @property
@@ -491,6 +498,20 @@ class ClaudeStream:
     @property
     def partial_text(self) -> str:
         return "\n\n".join(t.strip() for t in self.texts if t.strip())
+
+    def tokens(self) -> tuple[int | None, int | None]:
+        """(new, read from the cache) of this turn, with Claude's helpers.
+
+        Not from `modelUsage`: in a continued conversation it also has the earlier turns. An older
+        Claude only tells its own work, without the helpers.
+        """
+        new = token_sum(*(u.get(k) for u in self._all for k in ("inputTokens", "cacheCreationInputTokens", "outputTokens")))
+        if new is not None:
+            return new, token_sum(*(u.get("cacheReadInputTokens") for u in self._all))
+        return (
+            token_sum(*(u.get(k) for u in self._own for k in ("input_tokens", "cache_creation_input_tokens", "output_tokens"))),
+            token_sum(*(u.get("cache_read_input_tokens") for u in self._own)),
+        )
 
 
 def claude_session_missing(error_text: str) -> bool:
@@ -602,14 +623,14 @@ class ClaudeBackend(Backend):
         text = str(res.get("result") or "").strip()
         if not ok and not text and isinstance(res.get("errors"), list):
             text = "\n".join(str(e) for e in res["errors"])  # e.g. an unknown conversation
-        usage = res.get("usage") if isinstance(res.get("usage"), dict) else {}
+        tokens, cache_tokens = stream.tokens()
         model = stream.model or main_model_from_usage(res.get("modelUsage"))
         return AgentOutcome(
             status="SUCCESS" if ok else str(res.get("subtype") if res.get("subtype") != "success" else "ERROR"),
             text=text or stream.partial_text,
             session=stream.session_id,
-            tokens=token_sum(*(usage.get(k) for k in ("input_tokens", "cache_creation_input_tokens", "output_tokens"))),
-            cache_tokens=token_sum(usage.get("cache_read_input_tokens")),
+            tokens=tokens,
+            cache_tokens=cache_tokens,
             error="" if ok else text,
             model=model,
             note="\n".join(filter(None, (

@@ -3464,6 +3464,39 @@ class TestAgentBackends(unittest.TestCase):
         gone[-1]["errors"] = ["No conversation found with session ID: s9"]
         self.assertIn("No conversation found", self._claude(gone, rc=1).text)
 
+    def test_claude_counts_its_helpers(self) -> None:
+        # Shapes and numbers from claude 2.1.350. With helpers in the background there is a result
+        # event each time Claude waits; `usage` leaves the helpers out, `modelUsage` also counts
+        # the earlier turns of a continued conversation.
+        def result(own: tuple, since: dict | None, whole: dict | None = None) -> dict:
+            names = ("input_tokens", "cache_creation_input_tokens", "output_tokens", "cache_read_input_tokens")
+            ev = {**claude_events("done")[-1], "usage": dict(zip(names, own)), "modelUsage": whole or {}}
+            return ev if since is None else {**ev, "model_usage_since_last_result": since}
+
+        def used(*n: int) -> dict:
+            return dict(zip(("inputTokens", "cacheCreationInputTokens", "outputTokens", "cacheReadInputTokens"), n))
+
+        start = claude_events("done", model="claude-sonnet-5-5")[:-1]
+        before = {"claude-sonnet-5-5": used(22, 8373, 833, 112847), "claude-haiku-5-5": used(16, 26534, 651, 75270)}
+        first = result(
+            (6, 1217, 383, 35054),
+            {"claude-sonnet-5-5": used(10, 1770, 410, 53735), "claude-haiku-5-5": used(8, 0, 284, 50902)}, before,
+        )
+        second = result((4, 553, 27, 18681), {}, before)  # empty: the first one already had its share
+        third = result(
+            (4, 548, 14, 19234), {"claude-sonnet-5-5": used(4, 548, 14, 19234)},
+            {**before, "claude-sonnet-5-5": used(26, 8921, 847, 132081)},
+        )
+        end = self._claude([*start, first, second, third])
+        self.assertEqual((end.tokens, end.cache_tokens), (3048, 123871))
+        # An older Claude, or a form we don't know: at least every part of Claude's own work.
+        for since in (None, {}, "?", {"claude-sonnet-5-5": None}, {"claude-sonnet-5-5": {"inputTokens": "?"}}):
+            with self.subTest(since=since):
+                end = self._claude([*start, result((4, 3021, 349, 28103), since), result((2, 100, 20, 16000), since)])
+                self.assertEqual((end.tokens, end.cache_tokens), (3374 + 122, 28103 + 16000))
+        end = self._claude([*start, {**first, "usage": None, "model_usage_since_last_result": None}])
+        self.assertEqual((end.tokens, end.cache_tokens), (None, None))  # unknown, not zero
+
     def _codex_cmd(self, windows: bool = True, home: str = "nowhere", **req):
         from parlens.backends import AgentRequest, CodexBackend
 

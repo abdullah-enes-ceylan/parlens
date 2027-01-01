@@ -53,6 +53,8 @@ Son güncelleme: 4.0.0 (30 Aralık 2026)
 
 **Neden compact şimdilik sadece agy'de var?** `agy_compact` Parlens yalnızca agy ile çalışırken yazıldı. Sohbete her devam edişte bütün geçmiş yeniden okunuyordu, compact yerine özet koyuyor. 30 Aralık 2026'da küçük sohbetlerle denedik: Claude, Codex ve OpenCode da pencere açmadan compact yapabiliyor. Eklemedik, çünkü önce uzun bir sohbette gerçekten ne kazandırdığını ölçmek gerekiyor.
 
+**Neden Claude'un token sayısı `modelUsage`'dan alınmıyor?** Devam eden sohbette önceki turları da topluyor, yani fazla gösterir. `usage` ise yardımcı ajanları saymıyor. Bu yüzden her sonuçtaki `model_usage_since_last_result` toplanıyor. Eski bir Claude bunu yazmıyorsa `usage`'ların toplamı kullanılıyor.
+
 **Neden `agy conversations compact` kullanılmıyor?** Adı benziyor ama yalnızca diskteki dosyayı küçültüyor, token kazandırmıyor.
 
 ## 3. Güvenlik

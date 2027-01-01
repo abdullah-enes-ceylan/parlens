@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Fixed
+
+- Claude's token count now includes the helpers (subagents) that Claude starts. With helpers in the background it also left out most of Claude's own work, so it could be far too low. Counts that are already in the log stay as they are.
+
 ## 4.0.0
 
 ### Added
