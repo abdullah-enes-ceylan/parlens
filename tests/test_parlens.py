@@ -10,6 +10,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import signal
 import subprocess
 import sys
@@ -1113,7 +1114,7 @@ class TestParlensIsKilled(unittest.TestCase):
     PROGRAM = "import os, sys, time; open(sys.argv[1], 'w').write(str(os.getpid())); time.sleep(40)"
 
     def setUp(self) -> None:
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.root = Path(self.tmp.name).resolve()
         self.addCleanup(self.tmp.cleanup)
 
@@ -1121,7 +1122,20 @@ class TestParlensIsKilled(unittest.TestCase):
         file = self.root / name
         self.assertTrue(_wait_for(lambda: file.exists() and file.read_text(), 15), f"{name} did not start")
         pid = int(file.read_text())
-        self.addCleanup(self._end, pid)
+        if os.name == "nt":
+            import ctypes
+
+            # Windows gives the number of an ended process to another one, maybe of a test that runs at the
+            # same time. Not as long as somebody has a handle of it.
+            kernel = ctypes.WinDLL("kernel32")
+            kernel.OpenProcess.restype = ctypes.c_void_p
+            handle = ctypes.c_void_p(kernel.OpenProcess(0x10_0001, False, pid))  # to end it, and to wait for that
+            if handle.value:
+                self.addCleanup(kernel.CloseHandle, handle)
+                self.addCleanup(kernel.WaitForSingleObject, handle, 5000)
+                self.addCleanup(kernel.TerminateProcess, handle, 1)
+        else:
+            self.addCleanup(self._end, pid)
         return pid
 
     @staticmethod
@@ -2517,9 +2531,9 @@ class TestShortcut(unittest.TestCase):
         return [re.sub(r"\\(.)", r"\1", a).replace("%%", "%") for a in args]
 
     def _init(self, *answers: object, args: tuple[str, ...] = (), platform: str = "linux", **extra: str) -> tuple[int, str, list[str]]:
-        """`parlens init` with these answers after the folder, npm and port questions; also returns the questions."""
+        """`parlens init` with these answers after the question for folders; also returns the questions."""
         env = {"DISPLAY": ":0", "WAYLAND_DISPLAY": "", **extra}
-        with mock.patch("builtins.input", side_effect=[str(self.root), "", "", *answers]) as asked:
+        with mock.patch("builtins.input", side_effect=[str(self.root), *answers]) as asked:
             rc, out = self._main("init", *args, platform=platform, **env)
         return rc, out, [str(c.args[0]) for c in asked.call_args_list]
 
@@ -2531,7 +2545,7 @@ class TestShortcut(unittest.TestCase):
                 other.write_text("{}", encoding="utf-8")
                 rc, out, asked = self._init("", args=args, PARLENS_CONFIG=str(other))
                 self.assertEqual(rc, 0, out)
-                self.assertIn("application menu", asked[3])
+                self.assertIn("application menu", asked[1])
                 self.assertIn(f"PARLENS_CONFIG={cfg}", self._command())
                 self.assertTrue(cfg.is_file())
                 self.assertIn(str(self.entry), out)
@@ -2541,7 +2555,7 @@ class TestShortcut(unittest.TestCase):
         for answer in ("n", " No ", EOFError()):  # EOFError: a script that answers only the older questions
             with self.subTest(answer=answer):
                 rc, out, asked = self._init(answer)
-                self.assertEqual((rc, len(asked)), (0, 4), out)
+                self.assertEqual((rc, len(asked)), (0, 2), out)
                 self.assertTrue((self.root / "home" / ".parlens" / "config.json").is_file())
                 self.assertFalse(self.entry.exists())
 
@@ -2553,7 +2567,7 @@ class TestShortcut(unittest.TestCase):
         ):
             with self.subTest(what):
                 rc, out, asked = self._init(args=args, platform=platform, DISPLAY=display)
-                self.assertEqual((rc, len(asked)), (0, 0 if args else 3), out)
+                self.assertEqual((rc, len(asked)), (0, 0 if args else 1), out)
                 self.assertFalse(self.entry.exists())
 
     def test_the_menu_init_offers_on_each_system(self) -> None:
@@ -3286,7 +3300,7 @@ class TestConnect(unittest.TestCase):
             out = io.StringIO()
             with self.subTest(answer=answer), contextlib.redirect_stdout(out), \
                     mock.patch("parlens.shortcut.menu_to_offer", return_value=None), \
-                    mock.patch("builtins.input", side_effect=[str(self.home), "", "", answer]) as asked:
+                    mock.patch("builtins.input", side_effect=[str(self.home), answer]) as asked:
                 self.assertEqual(main(["init"]), 0)
             self.assertIn("Claude Code, Codex and Antigravity CLI", asked.call_args.args[0])
             self.assertEqual(self.files["claude"].exists(), added)
@@ -3295,6 +3309,138 @@ class TestConnect(unittest.TestCase):
             self.assertEqual("[mcp_servers.parlens]" in out.getvalue(), not added)
             self.assertIn('"mcpServers"', out.getvalue())  # for any other app
         self.assertIn("parlens", self._entries("codex"))
+
+
+class TestShortSetup(unittest.TestCase):
+    """`parlens init` asks for folders only; a port that is taken is no question for the user."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)  # a service that ends still has its log open
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.cfg = self.root / "config.json"
+
+    def _taken(self) -> int:
+        """A port that another program uses."""
+        other = socket.socket()
+        self.addCleanup(other.close)
+        if os.name == "nt":
+            other.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        other.bind(("127.0.0.1", 0))
+        other.listen()
+        return other.getsockname()[1]
+
+    def _init(self, *args: str, answers: tuple = ("",)) -> tuple[dict, str, int]:
+        """(the settings it saved, what it printed, how many questions it asked)"""
+        from parlens.cli import main
+
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), mock.patch("parlens.shortcut.menu_to_offer", return_value=None), \
+                mock.patch("parlens.connect.offer", return_value=False), mock.patch("builtins.input", side_effect=answers) as asked:
+            self.assertEqual(main(["init", "-o", str(self.cfg), *args]), 0)
+        return json.loads(self.cfg.read_text(encoding="utf-8")), out.getvalue(), asked.call_count
+
+    def test_it_asks_for_folders_only(self) -> None:
+        folder = self.root / "shop"
+        folder.mkdir()
+        free = _free_port()
+        with mock.patch("parlens.cli.DEFAULT_PORT", free):
+            saved, out, asked = self._init(answers=(str(folder),))
+        self.assertEqual(asked, 1)
+        self.assertEqual((saved["allowed_roots"], saved["viewer_port"], saved["enable_npm_tools"]), ([str(folder)], free, True))
+        self.assertNotIn("in use", out)
+
+    def test_a_port_that_is_taken_is_left_alone(self) -> None:
+        taken = self._taken()
+        for args, answers in ((), ("",)), (("--non-interactive",), ()):
+            with self.subTest(args), mock.patch("parlens.cli.DEFAULT_PORT", taken):
+                self.cfg.unlink(missing_ok=True)
+                saved, out, _ = self._init(*args, answers=answers)
+                self.assertNotEqual(saved["viewer_port"], taken)
+                self.assertIn(f"Port {taken} is in use by another program", out)
+                self.assertIn(str(saved["viewer_port"]), out)
+                with socket.socket() as probe:
+                    probe.bind(("127.0.0.1", saved["viewer_port"]))  # it is free
+        self.assertEqual(self._init("--port", str(taken))[0]["viewer_port"], taken)  # the user has said so
+
+    def test_parlens_itself_on_the_port_is_fine(self) -> None:
+        srv = start_viewer_in_background(ViewerStore(self.root / "logs"), host="127.0.0.1", port=0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        with mock.patch("parlens.cli.DEFAULT_PORT", srv.server_address[1]):
+            self.assertEqual(self._init()[0]["viewer_port"], srv.server_address[1])
+
+    def test_a_second_setup_keeps_what_was_chosen(self) -> None:
+        port = _free_port()
+        for no in (False, "false", 0):
+            self.cfg.write_text(json.dumps({"viewer_port": port, "enable_npm_tools": no}), encoding="utf-8")
+            saved = self._init()[0]
+            self.assertEqual((saved["viewer_port"], saved["enable_npm_tools"]), (port, False))
+        for broken in ('{"viewer_port": "x", "enable_npm_tools": 3}', "{", "[]", '{"viewer_port": 99999999}', '{"viewer_port": true}'):
+            self.cfg.write_text(broken, encoding="utf-8")
+            with mock.patch("parlens.cli.DEFAULT_PORT", port):
+                saved = self._init()[0]
+            self.assertEqual((saved["viewer_port"], saved["enable_npm_tools"]), (port, True), broken)
+
+    def _start(self, port: int, *actions: str, **env: str) -> tuple[int, str, dict]:
+        """`parlens service start` (or these, all at once) for real."""
+        import parlens
+
+        self.cfg.write_text(json.dumps({"allowed_roots": [], "log_dir": str(self.root / "logs"), "viewer_port": port, "check_updates": False, "mine": 1}), encoding="utf-8")
+        # Python runs this file first, also in the service: waiting 10 s in every test takes too long.
+        (self.root / "sitecustomize.py").write_text("import parlens.service\nparlens.service.FOREIGN_S = 2.0\n", encoding="utf-8")
+        path = os.pathsep.join(p for p in [str(self.root), str(Path(parlens.__file__).parents[1]), *sys.path] if p)
+        env = {**{k: v for k, v in os.environ.items() if not k.startswith(("PARLENS_", "AGY_"))}, "PARLENS_CONFIG": str(self.cfg), "PYTHONPATH": path, **env}
+        run = lambda *a: subprocess.run([sys.executable, "-m", "parlens", "service", *a], env=env, capture_output=True, text=True, timeout=60)  # noqa: E731
+        self.addCleanup(run, "stop")
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor() as pool:
+            done = list(pool.map(run, actions or ("start",)))
+        return max(d.returncode for d in done), "\n".join(d.stdout for d in done), json.loads(self.cfg.read_text(encoding="utf-8"))
+
+    def test_the_service_moves_when_its_port_was_taken_meanwhile(self) -> None:
+        taken = self._taken()
+        rc, out, saved = self._start(taken)
+        self.assertEqual(rc, 0, out)
+        self.assertNotEqual(saved["viewer_port"], taken)
+        self.assertEqual(saved["mine"], 1)
+        self.assertIn(f"Port {taken} is in use by another program", out)
+        with urllib.request.urlopen(f"http://127.0.0.1:{saved['viewer_port']}/api/health", timeout=5) as r:
+            self.assertTrue(json.load(r)["service"])
+
+    def test_two_starts_at_once_move_to_one_port(self) -> None:
+        rc, out, saved = self._start(self._taken(), "start", "start")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(set(re.findall(r"running at http://127.0.0.1:(\d+)", out)), {str(saved["viewer_port"])})
+        log = (self.root / "logs" / "service.log").read_text(encoding="utf-8")
+        self.assertEqual(len(re.findall(r"Parlens service \S+ running at", log)), 1, log)
+
+    def test_a_restart_never_moves(self) -> None:
+        # Whoever holds the port then is the service from before, which needs a little longer to end.
+        taken = self._taken()
+        rc, out, saved = self._start(taken, "restart")
+        self.assertEqual((rc, saved["viewer_port"]), (1, taken), out)
+
+    def test_who_runs_already_follows(self) -> None:
+        from parlens.service import ServiceClient
+
+        self.cfg.write_text(json.dumps({"viewer_port": 8801, "log_dir": str(self.root / "logs")}), encoding="utf-8")
+        cfg = load_config(self.cfg)
+        client, fixed = ServiceClient(cfg), ServiceClient(cfg, port=8802)
+        self.assertTrue(client.base.endswith(":8801"))
+        from parlens.config import save_viewer_port
+
+        save_viewer_port(self.cfg, 8811)
+        self.assertEqual((client.base[-5:], fixed.base[-5:]), (":8811", ":8802"))
+        self.cfg.write_text("{", encoding="utf-8")  # broken for a moment
+        self.assertTrue(client.base.endswith(":8811"))
+
+    def test_the_service_stays_where_the_environment_says(self) -> None:
+        taken = self._taken()
+        rc, out, saved = self._start(taken, PARLENS_VIEWER_PORT=str(taken))
+        self.assertEqual((rc, saved["viewer_port"]), (1, taken), out)  # a new port in the file would change nothing
+        self.assertIn("in use by another program", out)
 
 
 class TestStartNotice(unittest.TestCase):
@@ -6665,19 +6811,6 @@ class TestConfigSafety(unittest.TestCase):
                 rc, out = self._cli("init", "--non-interactive", "--roots", str(self.proj), "--port", str(ok))
                 self.assertEqual(rc, 0, out)
                 self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["viewer_port"], ok)
-
-        for bad in ("0", "-5", "65536", "abc"):
-            with self.subTest(prompt_port=bad), mock.patch("builtins.input", side_effect=[str(self.proj), "", bad]):
-                rc, out = self._cli("init")
-            self.assertEqual(rc, 0, out)
-            self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["viewer_port"], 8765)
-            self.assertIn("1-65535", out)
-
-        with mock.patch("builtins.input", side_effect=[str(self.proj), "", "9123"]):
-            rc, out = self._cli("init")
-        self.assertEqual(rc, 0, out)
-        self.assertEqual(json.loads(self.home_cfg.read_text(encoding="utf-8"))["viewer_port"], 9123)
-        self.assertNotIn("Invalid port", out)
 
     def test_config_text_and_numbers_of_the_wrong_kind(self) -> None:
         from parlens.config import ConfigError

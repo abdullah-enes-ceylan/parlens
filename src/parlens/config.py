@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import Any
 
 from .agents import AGENTS
+from .filelock import file_lock
 from .live import _replace_with_retry
 
 log = logging.getLogger("parlens.config")
@@ -213,6 +214,15 @@ def add_allowed_root(path: Path | None, folder: Path) -> None:
             write_config_file(path, {**data, "allowed_roots": [*roots, str(folder)]})
 
 
+def save_viewer_port(path: Path, port: int) -> None:
+    with _config_write_lock, file_lock(path.with_name(f"{path.name}.lock")):  # `parlens allow` may run right now
+        write_config_file(path, {**read_config_file(path), "viewer_port": port})
+
+
+def is_port(value: Any) -> bool:
+    return type(value) is int and 1 <= value <= 65_535
+
+
 def _default_roots() -> list[Path]:
     """Without configured roots: only the folder Parlens was started in, and not even that
     when it is the home folder or above it (SSH keys, browser data, every project)."""
@@ -322,7 +332,7 @@ class BridgeConfig:
     _roots_missing: bool = field(default=False, repr=False, compare=False)  # one of them didn't exist then
 
     def refresh_allowed_roots(self) -> list[Path]:
-        """allowed_roots, re-read when the config file changed, so `parlens allow` (or an edit)
+        """allowed_roots (and viewer_port), re-read when the config file changed, so `parlens allow` (or an edit)
         applies to running bridges, and while a folder in it is missing (a drive that is not
         connected). A file broken meanwhile keeps the last good list."""
         if not self.follow_config_roots:
@@ -339,6 +349,8 @@ class BridgeConfig:
                 wanted = [str(r) for r in raw.get("allowed_roots") or [] if str(r).strip()]
                 self._roots_missing = not all(Path(r).expanduser().is_dir() for r in wanted)
                 self.allowed_roots = roots + [r for r in self._start_roots if r not in roots]
+                if is_port(raw.get("viewer_port")) and not env("VIEWER_PORT"):
+                    self.viewer_port = raw["viewer_port"]  # the service may have moved, see service.py
                 self.config_file, self._roots_stamp = path, stamp
         except (ConfigError, OSError) as e:
             log.warning("keeping the current allowed folders: %s", e)

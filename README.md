@@ -457,7 +457,7 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
 
 `viewer_host`: leave it at `127.0.0.1`. The viewer has no login, so at another address anyone in your network can read your conversations and start agents; Parlens warns about it. To use it from another computer, use a tunnel: `ssh -L 8765:127.0.0.1:8765 <this computer>`.
 
-`viewer_port`: change it if another program uses 8765. `viewer_enabled: false`: your app opens no fallback viewer while the Parlens service is down. `enable_npm_tools: false`: the `npm_*` tools are not offered.
+`viewer_port`: where the viewer is. If another program uses 8765, Parlens takes the next free port by itself, at `parlens init` and also later when the service starts, and saves it here. Apps that are open follow. `viewer_enabled: false`: your app opens no fallback viewer while the Parlens service is down. `enable_npm_tools: false`: the `npm_*` tools are not offered.
 
 `fallback_models`, `quota_cooldown_s`: when a model of Antigravity has used up its quota, Parlens tries these models in their order, and leaves the used-up one alone for that many seconds.
 

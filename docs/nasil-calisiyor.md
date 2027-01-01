@@ -236,7 +236,7 @@ Hepsi birlikte en fazla 150.000 bayt. Fazlaysa en eskiler kısalır. Ajana ayrı
 1. Ne yapacağını yazar ve sorar. Parlens zaten varsa (`pip`, `pipx`, `uv`) ikincisini kurmaz, nasıl güncelleneceğini söyler.
 2. `uv` yoksa onu kurar. `uv`, Python programlarını kuran bir araç.
 3. `uv tool install parlens` çalışır. Python'u da `uv` indirir, bilgisayardakine dokunmaz.
-4. `parlens init` klasörleri ve uygulamaları sorar.
+4. `parlens init` klasörleri ve uygulamaları sorar. Port sorulmaz: 8765 doluysa sıradaki boş port seçilir. Port sonradan dolarsa servis açılırken kendisi taşınır ve yenisini `config.json`'a yazar, açık uygulamalar da oradan öğrenir. Yeniden başlatınca taşınmaz, çünkü o sırada portu tutan eski servistir.
 
 `PARLENS_YES=1` ile hiç sormaz ve 4. adımı atlar. `.github/workflows/install.yml` aynı satırı her hafta temiz Windows, Mac ve Linux bilgisayarlarda dener.
 

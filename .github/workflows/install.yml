@@ -55,15 +55,14 @@ jobs:
         run: |
           mkdir -p "$HOME/project"
           line="curl -LsSf $FROM/install.sh | sh"
-          answers() { sleep 2; printf 'y\n'; sleep 60; for a in "$HOME/project" n 8790 n n n; do printf '%s\n' "$a"; sleep 2; done; sleep 5; }
+          answers() { sleep 2; printf 'y\n'; sleep 60; for a in "$HOME/project" n "" n n n; do printf '%s\n' "$a"; sleep 2; done; sleep 5; }
           if [ "$RUNNER_OS" = macOS ]; then answers | script -q /dev/null sh -c "$line"; else answers | script -qec "$line" /dev/null; fi
           grep "$HOME/project" "$HOME/.parlens/config.json"
-          grep 8790 "$HOME/.parlens/config.json"
       - name: A new terminal finds it
         run: |
           if [ "$RUNNER_OS" = macOS ]; then zsh -lic 'parlens --version'; else bash -ic 'parlens --version'; fi
           "$HOME/.local/bin/parlens" service start
-          curl -fsS http://127.0.0.1:8790/api/health
+          curl -fsS http://127.0.0.1:8765/api/health
           "$HOME/.local/bin/parlens" service stop
 
   windows:

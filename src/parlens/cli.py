@@ -26,6 +26,7 @@ from .config import (
     env,
     find_config_file,
     find_program,
+    is_port,
     load_config,
     only_this_computer,
     others_can_open,
@@ -34,6 +35,8 @@ from .config import (
 )
 from .filelock import file_lock
 from .terminal import own_command
+
+DEFAULT_PORT = BridgeConfig.viewer_port
 
 
 def _note_if_home(folder: Path) -> None:
@@ -168,8 +171,20 @@ def _wants_shortcut() -> bool:
         return False
 
 
+def _port_for(wanted: Any) -> int:
+    """For the viewer: the port from before or the usual one, or the next free one if another program has it."""
+    from .service import ServiceClient, free_port
+
+    port = wanted if is_port(wanted) else DEFAULT_PORT
+    free = free_port("127.0.0.1", port)
+    if free in (port, None) or ServiceClient(BridgeConfig(), host="127.0.0.1", port=port).health() is not None:  # Parlens itself
+        return port
+    print(f"Port {port} is in use by another program, so Parlens uses {free}.")
+    return free
+
+
 def _cmd_init(args: argparse.Namespace) -> int:
-    if not 1 <= args.port <= 65535:
+    if args.port is not None and not 1 <= args.port <= 65535:
         raise ConfigError(f"--port must be between 1 and 65535, not {args.port}.")
     target = Path(args.output).expanduser() if args.output else (default_config_home() / "config.json")
     is_default = target.resolve() == (default_config_home() / "config.json").resolve()
@@ -179,28 +194,23 @@ def _cmd_init(args: argparse.Namespace) -> int:
     print("-" * 40)
 
     existing_defaults = _proposed_roots()
+    try:
+        before = read_config_file(target) if target.is_file() else {}
+    except ConfigError:
+        before = {}
 
     if args.non_interactive:
         roots = [r.strip() for r in args.roots if r.strip()] if args.roots is not None else existing_defaults
-        enable_npm = not args.no_npm
-        port = args.port
         add_shortcut = False
     else:
-        prompt = (
-            f"Allowed root folders (comma-separated) [{', '.join(existing_defaults)}]: "
-            if existing_defaults
-            else "Allowed root folders (comma-separated): "
-        )
+        print("In which folders may the agents work? Write one or more, with commas between them, or press Enter for")
+        print("the folders below." if existing_defaults else "none: Parlens asks you as soon as an agent wants to work in one.")
+        prompt = f"Folders [{', '.join(existing_defaults)}]: " if existing_defaults else "Folders: "
         raw_roots = input(prompt).strip()
         roots = [r.strip() for r in raw_roots.split(",") if r.strip()] if raw_roots else existing_defaults
-        npm_ans = input("Enable optional npm tools (install/build/test/dev/preview)? [Y/n]: ").strip().lower()
-        enable_npm = npm_ans not in {"n", "no"}
-        port_raw = input(f"Live viewer port [{args.port}]: ").strip()
-        port = int(port_raw) if port_raw.isdecimal() else args.port
-        if port_raw and (not port_raw.isdecimal() or not 1 <= port <= 65535):
-            print(f"Invalid port {port_raw!r} (must be 1-65535); using {args.port}.")
-            port = args.port
         add_shortcut = _wants_shortcut()
+    port = args.port if args.port is not None else _port_for(before.get("viewer_port"))
+    enable_npm = not args.no_npm and str(before.get("enable_npm_tools")).lower() not in ("false", "0", "no", "off")
 
     # Absolute: a relative folder would mean another place wherever Parlens is started.
     resolved_roots: list[str] = []
@@ -560,7 +570,7 @@ def main(argv: list[str] | None = None) -> int:
     p_init = sub.add_parser("init", help="Create config.json and print MCP client setup snippets.")
     p_init.add_argument("-o", "--output", default=None, help="Target path for config.json.")
     p_init.add_argument("--roots", nargs="*", help="Allowed root directories (for --non-interactive).")
-    p_init.add_argument("--port", type=int, default=8765, help="Viewer port.")
+    p_init.add_argument("--port", type=int, default=None, help=f"Viewer port (default: {DEFAULT_PORT}, or the next free one).")
     p_init.add_argument("--no-npm", action="store_true", help="Disable optional npm tools.")
     p_init.add_argument("--non-interactive", action="store_true", help="Write config without prompting.")
 

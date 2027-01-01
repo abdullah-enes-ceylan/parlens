@@ -13,6 +13,8 @@
 
 ### Changed
 
+- `parlens init` asks less: only for folders, the menu entry and your apps. The npm tools are on (`--no-npm` turns them off), and the viewer uses port 8765 (`--port` for another one). Running it again keeps both as they were.
+- If another program uses the port, Parlens takes the next free one: at `parlens init`, and also later, when the service starts. Apps that are open find it there. Until now it only told you to change `config.json`.
 - Cursor is called Grok Build now, and so it is in Parlens. `parlens connect grok-build` adds Parlens to it; `cursor` still works. Its terminal tool is shown with its name and logo, no longer as `grok-shell-parlens`.
 - The button for a new version appears sooner: Parlens now asks PyPI whenever you open the viewer (at most once in ten minutes), and every four hours while it stays open. Until now it asked once a day. `"check_updates": false` still turns it off.
 - While Parlens updates itself, the page shows which step it is at. Afterwards it names all kinds of apps to restart, not only Claude, and says so if there are new ready commands to fetch.

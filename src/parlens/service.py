@@ -25,6 +25,7 @@ import logging.handlers
 import os
 import secrets
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -37,7 +38,7 @@ from pathlib import Path
 from typing import Any
 
 from .backends import BridgeError
-from .config import IS_WINDOWS, OPEN_VIEWER_TEXT, BridgeConfig, load_config, only_this_computer
+from .config import IS_WINDOWS, OPEN_VIEWER_TEXT, BridgeConfig, ConfigError, env as setting, is_port, load_config, only_this_computer, read_config_file, save_viewer_port
 from .filelock import file_lock
 from .live import _read_with_retry, _replace_with_retry
 from .processes import NESTED_ENV
@@ -50,6 +51,8 @@ SERVICE_LOG = "service.log"
 # finds it in the log and prints the matching explanation (FAILURE_HELP).
 OLD_BRIDGE = "Port {port} is held by a Parlens MCP server from an older version, which cannot hand it over."
 PORT_TAKEN = "Port {port} is in use by another program."
+FOREIGN_S = 10.0  # so long a Parlens that is just ending, with its agents, may keep silent
+KEEP_PORT_ENV = "PARLENS_KEEP_PORT"  # after a restart: who holds the port is the service from before
 FAILURE_HELP = {
     "is held by a Parlens MCP server from an older version": (
         "The app that runs your Parlens MCP server (for example Claude Desktop) still runs\n"
@@ -66,6 +69,42 @@ SERVICE_DOWN = (
     "The Parlens service is not running, and rooms run only there. "
     "Start it with `parlens service start --open` or the Parlens shortcut."
 )
+
+
+class PortTaken(BridgeError):
+    """By a program that isn't Parlens."""
+
+
+def free_port(host: str, port: int) -> int | None:
+    """This port, or the next one that no program uses. None if there is none, as with a wrong `viewer_host`."""
+    for candidate in (*range(port, min(port + 50, 65_536)), 0):  # 0: any
+        with socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET) as probe:
+            # The same as for the server itself, see viewer_http.py.
+            probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE if IS_WINDOWS else socket.SO_REUSEADDR, 1)
+            try:
+                probe.bind((host, candidate))
+            except OSError:
+                continue
+            return probe.getsockname()[1]
+    return None
+
+
+def _other_port(cfg: BridgeConfig) -> int | None:
+    """Where the service goes instead, saved in the config: the next one goes there at once, and the
+    bridges that run follow (see ServiceClient). None if it has to stay."""
+    if cfg.config_file is None or setting("VIEWER_PORT") or os.environ.get(KEEP_PORT_ENV):
+        return None
+    try:
+        saved = read_config_file(cfg.config_file).get("viewer_port")
+        if is_port(saved) and saved != cfg.viewer_port:  # a second service has started at the same time, and was faster
+            return saved
+        port = free_port(cfg.viewer_host, cfg.viewer_port)
+        if port is not None and port != cfg.viewer_port:
+            save_viewer_port(cfg.config_file, port)
+        return port
+    except (OSError, ConfigError) as e:
+        log.warning("the service can't move to another port: %s", e)
+        return None
 
 
 # --- Token ------------------------------------------------------------------------------
@@ -161,11 +200,16 @@ class ServiceClient:
         eff_host = raw_host if raw_host not in ("0.0.0.0", "::", "") else "127.0.0.1"
         if ":" in eff_host and not eff_host.startswith("["):
             eff_host = f"[{eff_host}]"
-        eff_port = cfg.viewer_port if port is None else port
-        self.base = f"http://{eff_host}:{eff_port}"
+        self._cfg, self._host, self._port = cfg, eff_host, port
         self.log_dir = cfg.log_dir
         self.timeout = timeout
         self._opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+
+    @property
+    def base(self) -> str:
+        if self._port is None:
+            self._cfg.refresh_allowed_roots()  # with the port: the service may have moved
+        return f"http://{self._host}:{self._port or self._cfg.viewer_port}"
 
     def _request(self, method: str, path: str, body: Any = None, timeout: float | None = None) -> tuple[int, Any]:
         headers = {"Accept": "application/json"}
@@ -250,6 +294,7 @@ def _bind(cfg: BridgeConfig, host: str, port: int, factory: Any, attempts: int =
     """
     client = ServiceClient(cfg, host=host, port=port)
     refused = False
+    parlens_at = time.monotonic()  # when something on the port last answered like Parlens
     for _ in range(attempts):
         try:
             return factory()
@@ -258,7 +303,10 @@ def _bind(cfg: BridgeConfig, host: str, port: int, factory: Any, attempts: int =
         h = client.health(timeout=1.0)
         if h and h.get("service"):
             return None
+        if h is None and time.monotonic() - parlens_at > FOREIGN_S:
+            break  # another program, or Windows keeps the port for itself
         if h is not None:
+            parlens_at = time.monotonic()
             try:
                 status, _ = client._request("POST", "/api/yield", {}, timeout=2.0)
                 if status == 200:
@@ -270,7 +318,7 @@ def _bind(cfg: BridgeConfig, host: str, port: int, factory: Any, attempts: int =
         time.sleep(0.25)
     if refused:
         raise BridgeError(OLD_BRIDGE.format(port=port))
-    raise BridgeError(PORT_TAKEN.format(port=port))
+    raise PortTaken(PORT_TAKEN.format(port=port))
 
 
 def run_service(
@@ -290,7 +338,6 @@ def run_service(
     _setup_logging(cfg.log_dir, console)
     eff_host = host or cfg.viewer_host
     eff_port = port or cfg.viewer_port
-    url = f"http://{eff_host}:{eff_port}"
     token = load_or_create_token(cfg.log_dir)
     store = ViewerStore(cfg.log_dir, write_md=cfg.chat_md)
     runner = AgyRunner(cfg, on_event=store.append_event, max_jobs=MAX_TURNS)
@@ -303,7 +350,15 @@ def run_service(
         )
 
     try:
-        server = _bind(cfg, eff_host, eff_port, factory)
+        try:
+            server = _bind(cfg, eff_host, eff_port, factory)
+        except PortTaken as e:
+            with file_lock(Path(cfg.log_dir) / "service-start.lock"):  # two at once must not take two ports
+                if port or not (other := _other_port(cfg)):
+                    raise
+                log.warning("%s The service uses port %s from now on.", e, other)
+                eff_port = other
+                server = _bind(cfg, eff_host, eff_port, factory)
     except BridgeError as e:
         log.error("%s", e)
         if not console:  # for the notice on the desktop (--notify)
@@ -311,6 +366,7 @@ def run_service(
         room_mgr.cleanup_all()
         runner.cleanup_all()
         return 2
+    url = f"http://{eff_host}:{eff_port}"
     if server is None:
         log.info("the Parlens service already runs at %s", url)
         room_mgr.cleanup_all()
@@ -397,8 +453,9 @@ def detached() -> dict[str, Any]:
     )}
 
 
-def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float = 20.0) -> int:
-    """Start `parlens service run` hidden in the background and wait until it answers."""
+def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float = 30.0, again: bool = False) -> int:
+    """Start `parlens service run` hidden in the background and wait until it answers. It can move to
+    another port, but not `again`, after it was stopped."""
     client = ServiceClient(cfg)
     url = client.base
     if client.service_running():
@@ -409,6 +466,8 @@ def start_service(cfg: BridgeConfig, open_browser: bool = False, wait_s: float =
     env = dict(os.environ)
     if cfg.config_file:
         env["PARLENS_CONFIG"] = str(cfg.config_file)
+    if again:
+        env[KEEP_PORT_ENV] = "1"
     env.pop(NESTED_ENV, None)  # the service outlives an agent that may have started it
     log_file = Path(cfg.log_dir) / SERVICE_LOG
     log_start = log_file.stat().st_size if log_file.is_file() else 0
@@ -426,16 +485,18 @@ def _wait_until_up(
     proc: subprocess.Popen[Any], client: ServiceClient, open_browser: bool, wait_s: float,
     log_file: Path, log_start: int, early: Any,
 ) -> int:
-    url = client.base
+    first = client.base
     deadline = time.monotonic() + wait_s
     while time.monotonic() < deadline:
         h = client.health(timeout=1.0)
         if h and h.get("service"):
+            if (url := client.base) != first:
+                print(f"{PORT_TAKEN.format(port=first.rsplit(':', 1)[1])} Parlens uses another one from now on.")
             print(f"The Parlens service is running at {url}")
             if open_browser:
                 open_in_browser(url)
             return 0
-        if proc.poll() is not None:
+        if proc.poll():  # not 0: then another one, started at the same time, is there or comes at once
             # It exited without serving: say why instead of waiting out the timeout.
             early.seek(0)
             printed = early.read().decode("utf-8", errors="replace").strip()
@@ -522,7 +583,7 @@ def service_command(action: str, open_browser: bool = False, quiet: bool = False
         return stop_service(cfg)
     if action == "restart":
         rc = stop_service(cfg)
-        return rc or start_service(cfg, open_browser=open_browser)
+        return rc or start_service(cfg, open_browser=open_browser, again=True)
     if action == "status":
         return service_status(cfg)
     raise SystemExit(f"Unknown service action: {action}")
