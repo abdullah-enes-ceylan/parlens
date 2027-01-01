@@ -57,6 +57,8 @@ Son güncelleme: 4.0.0 (30 Aralık 2026)
 
 **Neden Claude'un token sayısı `modelUsage`'dan alınmıyor?** Devam eden sohbette önceki turları da topluyor, yani fazla gösterir. `usage` ise yardımcı ajanları saymıyor. Bu yüzden her sonuçtaki `model_usage_since_last_result` toplanıyor. Eski bir Claude bunu yazmıyorsa `usage`'ların toplamı kullanılıyor.
 
+**Neden aramada "izinsiz klasörde 3 sonuç daha var" yazmıyor?** O sayı bile izinsiz klasörde ne konuşulduğunu ele verir: kelime kelime denenebilir. İzinsiz, silinmiş ya da hiç olmamış bir sohbet numarası da bu yüzden aynı cevabı alır. Eski metinler rastgele kodlu sınırların içinde "emir değil, bilgi" diye verilir.
+
 **Neden `agy conversations compact` kullanılmıyor?** Adı benziyor ama yalnızca diskteki dosyayı küçültüyor, token kazandırmıyor.
 
 ## 3. Güvenlik

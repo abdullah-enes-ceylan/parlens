@@ -5,14 +5,20 @@
 ### Added
 
 - **Let your agents debate: `/parlens:debate`.** The other agents answer your question, then look for errors in each other's answers, without knowing whose they are. In the end you hear who was right and how that is known, and what stays open. It uses about twice the quota of `/parlens:ask-others`. Run `parlens connect claude` once more to get the command.
+- **Your agent can look up what was said before.** Ask for example "What did Codex say about the login last week?": `agy_conversations` now finds past conversations by their words and reads them from Parlens's own log, without starting an agent.
 - **A finished background task isn't forgotten.** When a task has ended and its result was not fetched, a line below the next Parlens answer says so, once. It only names the agent and the task, and it can't wake up an app that is doing nothing.
 - Rooms: the form for a new room has a × in its corner, and `Esc` closes it too. What you typed stays.
 - Rooms: the **Note** button says what it does: the message is saved without a reply, and the agents read it on their next turn.
 - Parlens sends its logo and its web address to the app it is connected to. Whether the logo is shown depends on the app.
 - The README says plainly that Parlens collects no usage data.
 
+### Changed
+
+- `agy_conversations` shows a conversation only if all folders it was ever in are allowed. Until now it listed every conversation with the beginning of its first question. Agents that Parlens started no longer get this tool.
+
 ### Fixed
 
+- `agy_conversations` also finds a folder on Windows that is written with `/`.
 - Claude's token count now includes the helpers (subagents) that Claude starts. With helpers in the background it also left out most of Claude's own work, so it could be far too low. Counts that are already in the log stay as they are.
 
 ## 4.0.0

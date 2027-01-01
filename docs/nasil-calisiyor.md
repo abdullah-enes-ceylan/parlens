@@ -103,12 +103,20 @@ Bunları sen değil, konuştuğun ajan çağırır. Sen normal cümleyle istersi
 | `deep_search` | Projede ve git geçmişinde arar | "Bu ayar ne zaman eklenmiş, bul" |
 | `adversarial_review` | Değişikliği, kodu ya da planı inceletir | "Codex değişikliklerimi incelesin" |
 | `agy_compact` | Uzun agy sohbetini özete çevirir | "Bu agy sohbetini compact yap" |
-| `agy_conversations` | Son sohbetleri listeler | "agy ile dünkü sohbete devam et" |
+| `agy_conversations` | Eski sohbetleri listeler, içlerinde arar, kayıttan okur | "agy ile dünkü sohbete devam et", "Codex geçen hafta giriş için ne demişti?" |
 | `agy_models`, `agy_stats` | Modeller, kullanım sayıları | "Bu hafta kaç token gitti?" |
 | `room_list`, `room_read`, `room_post` | Odalara dışarıdan bakar ve yazar | "Odaya şunu yaz" |
 | `npm_run`, `npm_log`, `npm_stop`, `npm_status` | İzinli npm görevleri | "dev sunucusunu başlat" |
 
 Adında `agy` geçse de `ask_agy_result`, `ask_agy_list` ve `ask_agy_cancel` bütün ajanların işleri için geçerli.
+
+**Geçmişte arama nasıl çalışır?**
+
+1. Ajan kelimeleri verir. Hepsi aynı sorunun ve cevabının içinde geçmeli. Büyük küçük harf, `İ`/`i` ve `\`/`/` fark etmez.
+2. Parlens kayıtta yeniden eskiye arar, her sohbetten kısa bir parça gösterir.
+3. Ajan isterse o sohbeti kayıttan okur: önce son turlar gelir, öncesini `from_turn` ile ister.
+
+Hiçbir ajan çalışmaz, yani onların kotası harcanmaz. Bir sohbetin geçtiği **bütün** klasörler izinli değilse o sohbet hiç görünmez. Oda sohbetleri de görünmez. Klasör verilmezse izinli bütün projelerde arar. **Kodda:** `past.py`.
 
 **İş bitti ama sonucu soran olmadıysa:** Bir sonraki Parlens cevabının altına tek satırlık bir not düşer: hangi ajan, hangi iş numarası. Her iş için bir kez söylenir, cevabın kendisi yazılmaz. Boşta bekleyen uygulamayı uyandırmaz. **Kodda:** `open_tasks.py`.
 

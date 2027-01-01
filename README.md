@@ -289,7 +289,7 @@ Features included in the viewer:
 | `adversarial_review` | Request an independent second-opinion review of your git changes (`changes`), of code, or of a plan. See [Reviewing your changes](#reviewing-your-changes). |
 | `deep_search` | Delegate repository-wide search and git history archaeology. Like the two above it, it takes an optional `agent` (default `agy`). |
 | `agy_compact` | Compact a long Antigravity conversation before continuing it (saves input tokens). |
-| `agy_conversations` | List recent sessions so your agent can resume one with `conversation_id`. |
+| `agy_conversations` | Past conversations with any agent: lists the recent ones, so your agent can resume one with `conversation_id`, finds one by its words (`query`), and reads it from the log without starting an agent. Only conversations whose folders are all allowed, and none from rooms. |
 | `agy_stats` | Aggregated token, cache hit, latency, and per-model usage stats. |
 | `room_list` | List the shared Group Rooms. |
 | `room_read` | Read messages from a shared Group Room (supports `since_seq`). |

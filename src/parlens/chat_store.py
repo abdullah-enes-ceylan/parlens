@@ -96,7 +96,7 @@ class _ConvIndex:
         return {
             "key": key, "conversation_id": None, "folder": "", "first_ts": "", "last_ts": "",
             "first_seq": 0, "last_seq": 0, "count": 0, "preview": "", "errors": 0, "cancelled": 0,
-            "fallbacks": 0, "tokens": 0, "cache_tokens": 0, "room": False, "agent": "agy", "spans": [],
+            "fallbacks": 0, "tokens": 0, "cache_tokens": 0, "room": False, "agent": "agy", "spans": [], "folders": set(),
         }
 
     def _merge(self, src_key: str, dst_key: str) -> None:
@@ -118,6 +118,7 @@ class _ConvIndex:
             dst[k] += src[k]
         dst["room"] = bool(src.get("room") or dst.get("room"))
         dst["spans"] = sorted(src["spans"] + dst["spans"])
+        dst["folders"] |= src["folders"]
 
     def ingest(self, ev: dict[str, Any], seq: int, start: int, length: int) -> None:
         conv = ev.get("conversation_id")
@@ -142,6 +143,7 @@ class _ConvIndex:
             self.sessions.add(str(conv))
         if folder and not g["folder"]:
             g["folder"] = folder
+        g["folders"].add(folder)  # also an empty one: then nobody knows where it was
         if folder:
             self.folders.add(folder)
         if _is_room_item(ev):
@@ -191,7 +193,7 @@ class _ConvIndex:
 
     @staticmethod
     def summary(g: dict[str, Any]) -> dict[str, Any]:
-        return {k: v for k, v in g.items() if k != "spans"}
+        return {k: v for k, v in g.items() if k not in ("spans", "folders")}
 
     def stats(self) -> dict[str, Any]:
         denom = self.total_tokens + self.cache_tokens
@@ -524,6 +526,9 @@ class ViewerStore:
                 g = self._index.groups.get(resolved) if resolved else None
             spans = list(g["spans"]) if g else []
             final_key = g["key"] if g else key
+        return [{**ev, "_conv": final_key} for ev in self.events_at(spans)]
+
+    def events_at(self, spans: list[tuple[int, int, int]]) -> list[dict[str, Any]]:
         events: list[dict[str, Any]] = []
         if not spans:
             return events
@@ -539,7 +544,6 @@ class ViewerStore:
                 continue
             if isinstance(obj, dict):
                 obj["_seq"] = seq
-                obj["_conv"] = final_key
                 events.append(obj)
         return events
 
@@ -676,27 +680,16 @@ class ViewerStore:
                 continue
         return events, new_offset, seq
 
-    def list_conversations(self, folder_filter: str | None = None, limit: int = 20) -> list[dict[str, Any]]:
-        """Recent conversations that have a conversation_id (for the agy_conversations tool)."""
-        ff = (folder_filter or "").lower()
+    def past_conversations(self) -> list[dict[str, Any]]:
+        """All that have a conversation_id, newest first, whatever folder they are from (see past.py)."""
         with self._index_lock:
             self._refresh_index_locked()
             # Not those of a room: whoever goes on in one would mix into the room.
-            groups = [g for g in self._index.groups.values() if g["conversation_id"] and not g["room"]]
-        if ff:
-            groups = [g for g in groups if ff in g["folder"].lower()]
-        groups.sort(key=lambda g: g["last_seq"], reverse=True)
-        return [
-            {
-                "conversation_id": g["conversation_id"],
-                "agent": g["agent"],
-                "folder": g["folder"],
-                "count": g["count"],
-                "last_ts": g["last_ts"],
-                "preview": g["preview"][:90],
-            }
-            for g in groups[: max(1, int(limit))]
-        ]
+            found = [
+                {**g, "spans": list(g["spans"]), "folders": set(g["folders"])}
+                for g in self._index.groups.values() if g["conversation_id"] and not g["room"]
+            ]
+        return sorted(found, key=lambda g: g["last_seq"], reverse=True)
 
     def compute_stats(self) -> dict[str, Any]:
         """Aggregated stats, maintained incrementally (no full-file re-read)."""

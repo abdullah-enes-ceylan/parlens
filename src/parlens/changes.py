@@ -120,7 +120,8 @@ def changes_text(files: Any) -> str:
     """One line for agents, e.g. "[files changed meanwhile: +new.py ~old.py]"; "" for none."""
     if not isinstance(files, dict):
         return ""
-    names = [sign + "".join(c if c.isprintable() else "?" for c in str(n)) for kind, sign in SIGNS for n in files.get(kind) or []]
-    if files.get("more"):
+    names = [sign + "".join(c if c.isprintable() else "?" for c in str(n)) 
+             for kind, sign in SIGNS if isinstance(files.get(kind), list) for n in files[kind]]
+    if isinstance(files.get("more"), int) and files["more"]:
         names.append(f"and {files['more']} more")
     return f"[files changed meanwhile (+ new, ~ changed, - deleted): {', '.join(names)}]" if names else ""

@@ -27,6 +27,7 @@ from .config import BridgeConfig, ConfigError, load_config
 from .folder_question import FolderAccess  # needed at runtime: the MCP package looks it up here
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmCall, NpmManager
 from .open_tasks import OpenTasks
+from .past import PastConversations
 from .processes import NESTED_TEXT
 from .prompts import add_commands
 from .runner import AgyRunner
@@ -97,6 +98,7 @@ def create_server(
             "independent second opinions (with `changes` it collects the git changes to review itself)."
             f"{several} Every task needs a folder inside allowed_roots; how far an agent can reach "
             "from there depends on the agent and its mode, and in `auto` mode agy and Claude are not limited to it."
+            f"{'' if runner.nested() else ' agy_conversations finds and reads what was said in past conversations with any of them.'}"
         ),
     )
 
@@ -108,18 +110,34 @@ def create_server(
 
     # --- Session history & analytics tools ----------------------------------
 
-    @kit.tool("List recent conversations", LOOKS)
-    def agy_conversations(folder: str | None = None, limit: int = 15) -> str:
-        """List recent conversations, each with its agent, so you can resume one with conversation_id."""
-        eff_limit = max(1, min(int(limit), 50))
-        convs = store.list_conversations(folder_filter=folder, limit=eff_limit)
-        if not convs:
-            return "No recorded conversations found."
-        lines = [
-            f"{c['conversation_id']} | {c['agent']} | {c['folder']} | {c['count']} msgs | {c['last_ts']} | {c['preview']}"
-            for c in convs
-        ]
-        return "\n".join(lines)
+    past = PastConversations(store, runner)
+
+    # Not inside an agent we started: it has its task, and no business in other projects' conversations.
+    if not runner.nested():
+
+        @kit.tool("List, search or read past conversations", LOOKS)
+        async def agy_conversations(
+            folder: str | None = None, limit: int = 15, query: str | None = None,
+            conversation_id: str | None = None, from_turn: int | None = None,
+        ) -> str:
+            """List, search or read past conversations with any agent, from Parlens's own log. Starts no agent.
+
+            Without query and conversation_id it lists the newest ones, each with the id to resume it.
+
+            Args:
+                folder: Only from this project. Give the one you work in, unless the user means all of them.
+                query: Words that must all occur in one question and its answer. Finds the conversation and the turn.
+                conversation_id: Read this one: its last turns.
+                from_turn: Read from this turn on instead.
+                limit: At most this many conversations or turns.
+            """
+            if runner.nested():  # noticed only after the start
+                raise ToolError(NESTED_TEXT)
+            if conversation_id:
+                return await kit.in_thread(past.read, conversation_id, from_turn, limit)
+            if query and query.strip():
+                return await kit.in_thread(past.search, query, folder, limit)
+            return await kit.in_thread(past.list, folder, limit)
 
     @kit.tool("Show usage statistics", LOOKS)
     def agy_stats() -> str:
