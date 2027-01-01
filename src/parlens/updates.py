@@ -1,6 +1,6 @@
 """Whether a newer Parlens is out, and `parlens update`.
 
-PyPI is asked at most once a day, only while somebody has the viewer open, and never with
+PyPI is asked when somebody opens the viewer, and every few hours while it stays open, but never with
 `check_updates: false`. The question names this package and nothing else. Nothing is installed
 unless the user asks for it.
 
@@ -47,7 +47,8 @@ log = logging.getLogger("parlens.updates")
 # The list that pip reads as well: what is found here, pip finds too.
 INDEX_URL = "https://pypi.org/simple/parlens/"
 MAX_BYTES = 5_000_000
-EVERY_S = 86_400.0
+EVERY_S = 14_400.0  # while the page stays open
+OPENED_S = 600.0  # when it is opened: reloading it again and again asks only once
 RETRY_S = 3_600.0  # after it failed
 INSTALL_S = 900
 WAIT_FOR_AGENTS_S = 1_800
@@ -232,7 +233,8 @@ class UpdateBoard:
                 self._newer, self._wait_s, self._asking = newer, wait_s, False
 
     def _run(self) -> dict[str, str] | None:
-        """How the update goes that was started from the page: `working`, `waiting` for agents, `done` or `failed`."""
+        """How the update goes that was started from the page: `working`, `waiting` for agents, `done` or `failed`.
+        `step` says what it works on: `install` or `restart`."""
         try:
             data = json.loads(_read_with_retry(self._log_dir / RUN_FILE))
             state, at = data["state"], float(data["at"])
@@ -240,7 +242,7 @@ class UpdateBoard:
             return None
         if state in ("working", "waiting") and not 0 <= time.time() - at < INSTALL_S + WAIT_FOR_AGENTS_S:
             return None  # it ended without a word
-        return {"state": str(state), "text": str(data.get("text") or "")}
+        return {"state": str(state), "text": str(data.get("text") or ""), "step": str(data.get("step") or "")}
 
     def start(self, config_file: Path | None) -> None:
         """Start `parlens update` for the page. In a process of its own, because it restarts the service."""
@@ -256,7 +258,7 @@ class UpdateBoard:
                 raise BridgeError("Parlens is already being updated.", code="update_running")
             if _agents_work(self._log_dir):
                 raise BridgeError("Agents are working right now. Try again when they are done.", code="update_busy")
-            _write(self._log_dir / RUN_FILE, {"state": "working", "at": time.time()})
+            _write(self._log_dir / RUN_FILE, {"state": "working", "at": time.time(), "step": "install"})
             env = {**os.environ, **({"PARLENS_CONFIG": str(config_file)} if config_file else {})}
             env.pop(NESTED_ENV, None)
             try:
@@ -268,14 +270,21 @@ class UpdateBoard:
                 _write(self._log_dir / RUN_FILE, {"state": "failed", "at": time.time(), "text": str(e)})
                 raise BridgeError(f"The update could not be started: {e}") from None
 
-    def snapshot(self, now: float | None = None) -> dict[str, Any]:
-        """What is known now. Doesn't wait for PyPI: `asking` says that it is being asked."""
-        nothing = {"current": __version__, "newer": None, "can": False, "command": None, "asking": False, "run": self._run()}
+    def snapshot(self, now: float | None = None, opened: bool = False) -> dict[str, Any]:
+        """What is known now. Doesn't wait for PyPI: `asking` says that it is being asked.
+        `opened`: the page was opened or loaded anew just now."""
+        run = self._run()
+        new_commands = run is not None and run["state"] == "done" and commands_state() == "old"
+        nothing = {
+            "current": __version__, "newer": None, "can": False, "command": None, "asking": False, "run": run,
+            "connect": own_command("connect", "claude") if new_commands else None,
+        }
         if not self._enabled or installation(__version__).own:
             return nothing
         now = time.time() if now is None else now
         with self._lock:
-            ask = not self._asking and (self._asked_at is None or not 0 <= now - self._asked_at < self._wait_s)
+            wait_s = min(self._wait_s, OPENED_S) if opened else self._wait_s
+            ask = not self._asking and (self._asked_at is None or not 0 <= now - self._asked_at < wait_s)
             if ask:
                 self._asking, self._asked_at = True, now
         if ask:
@@ -322,10 +331,10 @@ def update_command(now: bool = False, for_page: bool = False) -> int:
     nothing is stopped. `for_page`: nobody sees what is printed, the page reads it from RUN_FILE."""
     cfg = load_config()
     if not for_page:
-        return _update(cfg, now, lambda state: None)
+        return _update(cfg, now, lambda state, step="": None)
 
-    def tell(state: str, text: str = "") -> None:
-        _write(cfg.log_dir / RUN_FILE, {"state": state, "at": time.time(), "text": text})
+    def tell(state: str, step: str = "", text: str = "") -> None:
+        _write(cfg.log_dir / RUN_FILE, {"state": state, "at": time.time(), "text": text, "step": step})
 
     out = io.StringIO()
     try:
@@ -335,11 +344,11 @@ def update_command(now: bool = False, for_page: bool = False) -> int:
         log.exception("the update failed")
         rc = 1
         out.write(f"{type(e).__name__}: {e}")
-    tell("failed" if rc else "done", out.getvalue().strip())
+    tell("failed" if rc else "done", text=out.getvalue().strip())
     return rc
 
 
-def _update(cfg: BridgeConfig, now: bool, tell: Callable[[str], None]) -> int:
+def _update(cfg: BridgeConfig, now: bool, tell: Callable[..., None]) -> int:
     from .service import ServiceClient
 
     if installation(__version__).own:
@@ -375,6 +384,7 @@ def _update(cfg: BridgeConfig, now: bool, tell: Callable[[str], None]) -> int:
         return 1
 
     print(f"Updating Parlens {__version__} to {version} ...", flush=True)
+    tell("working", "install")
     python = _console_python()
     with file_lock(cfg.log_dir / "update.lock") as alone:
         if not alone:
@@ -403,13 +413,14 @@ def _update(cfg: BridgeConfig, now: bool, tell: Callable[[str], None]) -> int:
                 return 1
             tell("waiting")
             time.sleep(2)
+        tell("working", "restart")
         # The new version does it, not this process, which is still the old one.
         env = {**os.environ, **({"PARLENS_CONFIG": str(cfg.config_file)} if cfg.config_file else {})}
         done = _run([python, "-m", "parlens", "service", "restart"], cfg.log_dir, env=env)
         print((done.stdout + done.stderr).strip())
         rc = done.returncode
-    print("\nRestart the apps that use Parlens: until then they keep the old version. On Claude Desktop, quit it from the")
-    print("system tray; closing the window is not enough.")
+    print("\nRestart the apps that use Parlens (Claude, Codex, Antigravity and so on): until then they keep the old version.")
+    print("Closing the window may not be enough: if an app has an icon in the system tray or the menu bar, quit it there.")
     if commands_state() != "none":
         print(f"For the newest ready commands in Claude: {own_command('connect', 'claude')}")
     return rc

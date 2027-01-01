@@ -400,7 +400,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             self._send_json(self.server.quota.snapshot() if self.server.quota else {"refreshing": False, "agents": []})
             return
         if path == "/api/update":
-            self._send_json(self.server.updates.snapshot() if self.server.updates else {"newer": None, "asking": False, "run": None})
+            opened = urllib.parse.parse_qs(parsed.query).get("opened") == ["1"]
+            self._send_json(self.server.updates.snapshot(opened=opened) if self.server.updates else {"newer": None, "asking": False, "run": None})
             return
         if path == "/api/jobs":
             self._send_json([j for j in self.server.merged_jobs() if not _is_room_item(j)])

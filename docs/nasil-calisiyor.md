@@ -327,12 +327,14 @@ Sayfadaki "kalan kota" bilgisi kota harcamadan alınır:
 
 ## 14. Güncelleme
 
-1. Sayfa açıkken günde en fazla bir kez PyPI'ya "en yeni sürüm ne?" diye sorulur. Sen ya da projen hakkında bir şey gönderilmez. Parlens bunun dışında internete bir şey yollamaz, kullanım verisi toplamaz. Ajana verdiğin iş ise her zamanki gibi o ajanın şirketine gider.
+1. Sayfayı açınca ya da yenileyince PyPI'ya "en yeni sürüm ne?" diye sorulur, 10 dakikada en fazla bir kez. Sayfa açık kalırsa dört saatte bir yine sorulur. Sen ya da projen hakkında bir şey gönderilmez. Parlens bunun dışında internete bir şey yollamaz, kullanım verisi toplamaz. Ajana verdiğin iş ise her zamanki gibi o ajanın şirketine gider.
 2. Yeni sürüm varsa **Yeni sürüm mevcut** düğmesi çıkar.
 3. Basıp onaylarsan: ajanlar çalışmıyorsa yeni sürüm kurulur, kontrol edilir, servis yeniden başlar, sayfa kendini yeniler.
 4. Kurulum bozulursa eski sürüm geri kurulur.
 
-Uygulamalar (Claude, Codex ...) yeniden başlatılana kadar eski sürümü kullanır. Claude Desktop'ı sistem tepsisinden kapatmak gerekir.
+Uygulamalar (Claude, Codex, Antigravity vb.) yeniden başlatılana kadar eski sürümü kullanır. Sistem tepsisinde ya da menü çubuğunda simgesi olanı oradan kapatmak gerekir, Claude Desktop böyledir.
+
+Güncellenirken sayfa hangi adımda olduğunu gösterir: kuruluyor, yeniden başlıyor, hazır. Yüzde yazmıyor, çünkü kurulum programı gerçek bir yüzde vermiyor.
 
 **Kodda:** `updates.py`, sayfa kısmı `web/update.js`.
 

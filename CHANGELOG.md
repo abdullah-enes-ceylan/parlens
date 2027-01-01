@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+### Changed
+
+- The button for a new version appears sooner: Parlens now asks PyPI whenever you open the viewer (at most once in ten minutes), and every four hours while it stays open. Until now it asked once a day. `"check_updates": false` still turns it off.
+- While Parlens updates itself, the page shows which step it is at. Afterwards it names all kinds of apps to restart, not only Claude, and says so if there are new ready commands to fetch.
+
 ## 4.1.0
 
 ### Added

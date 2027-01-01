@@ -338,12 +338,54 @@ class TestUpdates(unittest.TestCase):
         board = UpdateBoard(self.logs, enabled)
         return board
 
-    def _settled(self, board, now: float) -> dict:
-        board.snapshot(now)
+    def _settled(self, board, now: float, opened: bool = False) -> dict:
+        board.snapshot(now, opened=opened)
         self.assertTrue(_wait_for(lambda: not board._asking))
         return board.snapshot(now)
 
-    def test_pypi_is_asked_once_a_day(self) -> None:
+    def test_pypi_is_asked_when_the_page_is_opened(self) -> None:
+        now = time.time()
+        with mock.patch("parlens.updates.ask_pypi", return_value=_listing(parlens.__version__)) as ask, \
+             mock.patch("parlens.updates.installation", return_value=mock.Mock(show="parlens update", own=False)):
+            board = self._board()
+            self.assertIsNone(self._settled(board, now, opened=True)["newer"])
+            ask.return_value = _listing("99.0.0")  # it comes out right after the question
+            self.assertIsNone(self._settled(board, now + 300, opened=True)["newer"])  # reloading again and again asks nobody
+            self.assertIsNone(self._settled(board, now + 700)["newer"])  # nor does a page that just stays open
+            self.assertEqual(ask.call_count, 1)
+            self.assertEqual(self._settled(board, now + 700, opened=True)["newer"], "99.0.0")
+            self.assertEqual(ask.call_count, 2)
+            ask.side_effect = OSError("offline")
+            self._settled(board, now + 1400, opened=True)
+            self._settled(board, now + 2100, opened=True)  # after a failure, too
+            self.assertEqual(ask.call_count, 4)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_the_page_says_once_that_it_was_opened(self) -> None:
+        from parlens.web_page import HTML_PAGE
+
+        start = HTML_PAGE.index("let updateTimer = null;")
+        js = """
+            let updateStep = '', updateSaid, updateSilentSince = 0, up = false; const UPDATE_SILENT_S = 90, asked = [], sessionStorage = { getItem: () => null };
+            const document = { hidden: true, addEventListener() {} }, renderUpdate = () => {}, updateRuns = () => false, setTimeout = () => 0, clearTimeout = () => {};
+            const fetch = async url => { asked.push(url); if (!up) throw new Error('no service yet'); return { ok: true, json: async () => ({}) }; };
+        """ + HTML_PAGE[start:HTML_PAGE.index("document.addEventListener", start)] + """
+            (async () => { await pollUpdate(); document.hidden = false; await pollUpdate(); up = true; await pollUpdate(); await pollUpdate(); console.log(JSON.stringify(asked)); })();
+        """
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        self.assertEqual(json.loads(out), ["/api/update?opened=1", "/api/update?opened=1", "/api/update"])
+
+    def test_the_server_hears_that_the_page_was_opened(self) -> None:
+        srv = start_viewer_in_background(ViewerStore(self.logs), host="127.0.0.1", port=0)
+        self.addCleanup(srv.server_close)
+        self.addCleanup(srv.shutdown)
+        srv.updates = mock.Mock(snapshot=mock.Mock(return_value={"newer": None}))
+        for query, opened in (("?opened=1", True), ("", False), ("?opened=", False), ("?opened=no", False)):
+            with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/api/update{query}", timeout=5) as r:
+                self.assertEqual(r.status, 200)
+            self.assertEqual(srv.updates.snapshot.call_args.kwargs, {"opened": opened}, query)
+
+    def test_pypi_is_asked_every_few_hours(self) -> None:
         now = time.time()
         with mock.patch("parlens.updates.ask_pypi", return_value=_listing("99.0.0")) as ask, \
              mock.patch("parlens.updates.installation", return_value=mock.Mock(show="parlens update", own=False)):
@@ -572,6 +614,50 @@ class TestUpdates(unittest.TestCase):
                 self.assertEqual((run["state"], code), (state, 0 if state == "done" else 1))
                 self.assertIn(said, run["text"])
                 self.assertEqual(out, "")
+
+    def test_the_page_hears_which_step_it_is(self) -> None:
+        from parlens import updates
+
+        seen = []
+        real = updates._write
+
+        def write(path, data):
+            if path.name == updates.RUN_FILE:
+                seen.append((data["state"], data.get("step")))
+            real(path, data)
+
+        with mock.patch("parlens.updates._write", side_effect=write):
+            self._update("--for-page")
+        self.assertEqual(seen, [("working", "install"), ("working", "restart"), ("done", "")])
+        (self.logs / "update-run.json").write_text(json.dumps({"state": "working", "at": time.time(), "step": "restart"}), encoding="utf-8")
+        self.assertEqual(self._board().snapshot()["run"]["step"], "restart")
+
+    def test_the_page_hears_of_new_ready_commands(self) -> None:
+        for state, commands, told in (("done", "old", True), ("done", "current", False), ("done", "none", False), ("working", "old", False)):
+            (self.logs / "update-run.json").write_text(json.dumps({"state": state, "at": time.time()}), encoding="utf-8")
+            with mock.patch("parlens.updates.commands_state", return_value=commands), mock.patch("parlens.updates.ask_pypi", side_effect=OSError("offline")):
+                said = self._board().snapshot()["connect"]
+            self.assertEqual(bool(said), told, (state, commands))
+            if said:
+                self.assertIn("connect claude", said)
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_the_page_follows_the_steps(self) -> None:
+        from parlens.web_page import HTML_PAGE
+
+        start = HTML_PAGE.index("let updateTimer = null;")
+        js = """
+            let updateStep = 'working', updateSaid, updateText = '', updateSilentSince = 0, answer; const UPDATE_SILENT_S = 90, sessionStorage = { getItem: () => null, setItem() {} };
+            const document = { hidden: false, addEventListener() {} }, renderUpdate = () => {}, openUpdate = () => {}, setTimeout = () => 0, clearTimeout = () => {};
+            const location = { reload() { updateStep = 'reloaded'; } };
+            const fetch = async () => { if (!answer) throw new Error('away'); return { ok: true, json: async () => ({ run: answer }) }; };
+        """ + re.search(r"const updateRuns = .*;", HTML_PAGE)[0] + HTML_PAGE[start:HTML_PAGE.index("document.addEventListener", start)] + """
+            (async () => { const seen = []; for (answer of [{ state: 'working', step: 'install' }, { state: 'waiting' }, { state: 'working', step: 'restart' }, null, { state: 'working' }, null, { state: 'done' }]) {
+              await pollUpdate(); seen.push(updateStep); } console.log(JSON.stringify(seen)); })();
+        """
+        out = subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        # While the service is away, it restarts. `working` without a step is from 4.1.0.
+        self.assertEqual(json.loads(out), ["working", "waiting", "restarting", "restarting", "working", "restarting", "reloaded"])
 
     def test_only_the_page_itself_starts_an_update(self) -> None:
         runner = AgyRunner(BridgeConfig(log_dir=self.logs, allowed_roots=[self.root]))
@@ -7502,9 +7588,19 @@ class TestViewerPage(unittest.TestCase):
                 part("const NEWS_URL", "// --- (end of update)"), """
                 const said = { current: '3.5.2', newer: '4.0.0', can: true, command: 'parlens update' };
                 console.log(JSON.stringify([updateView(said, ''), updateView({ ...said, can: false }, ''), updateView({ ...said, can: false, command: null }, ''),
-                  updateView(said, 'failed', '<b>disk full'), updateView(said, 'working'), updateView({ current: '4.0.0', newer: null }, 'done'), updateView(null, 'silent')]));"""])
+                  updateView(said, 'failed', '<b>disk full'), updateView(said, 'working'), updateView({ current: '4.0.0', newer: null }, 'done'), updateView(null, 'silent'),
+                  ...['waiting', 'restarting'].map(s => updateView(said, s)), updateView({ current: '4.0.0', connect: 'parlens connect <claude' }, 'done')]));"""])
             out[lang] = json.loads(subprocess.run(["node", "-e", js], capture_output=True, text=True, encoding="utf-8", check=True).stdout)
-            question, by_hand, other, failed, working, done, silent = out[lang]
+            question, by_hand, other, failed, working, done, silent, waiting, restarting, commands = out[lang]
+            # How far it is, as steps that are really known; the installation gives no percentage.
+            steps = [re.findall(r'<li class="(\w*)"( aria-current="step")?>([^<]+)', view["html"]) for view in (working, waiting, restarting)]
+            self.assertEqual([[s[0] for s in view] for view in steps], [["now", "", ""], ["ok", "now", ""], ["ok", "now", ""]])
+            self.assertTrue(all(bool(s[1]) == (s[0] == "now") for view in steps for s in view))
+            self.assertNotEqual(steps[1][1][2], steps[2][1][2])  # waiting for agents, or restarting
+            for app in ("Claude", "Codex", "Antigravity"):  # not only for those who use Claude
+                self.assertIn(app, done["html"])
+            self.assertNotIn("<pre>", done["html"])
+            self.assertIn("<pre>parlens connect &lt;claude</pre>", commands["html"])
             self.assertTrue(question["yes"] and failed["yes"])
             self.assertFalse(any(view.get("yes") for view in (by_hand, other, working, done, silent)))
             self.assertIn("<pre>parlens update</pre>", by_hand["html"])

@@ -175,7 +175,9 @@ Son güncelleme: 4.1.0 (1 Ocak 2027)
 
 **Neden araçların "sadece okur" etiketi var?** Etiket olmayınca Claude plan modunda, Codex ve agy ise kendiliğinden çalışırken aracı reddediyordu. Dosya değiştirebilen hiçbir araca bu etiketi koymuyoruz.
 
-**Neden kendiliğinden güncellenmiyor?** Çalışan ajanı yarıda bırakmasın ve senden habersiz bir şey değişmesin. Günde en fazla bir kez, sadece sayfa açıkken PyPI'ya bakıyor.
+**Neden kendiliğinden güncellenmiyor?** Çalışan ajanı yarıda bırakmasın ve senden habersiz bir şey değişmesin. Sadece sayfa açıkken PyPI'ya bakıyor.
+
+**Neden her açılışta soruyor?** 4.1.0'a kadar günde bir kez soruyordu. Tam yeni sürüm çıkmadan önce sorarsa düğme bir gün boyunca görünmüyordu (4.1.0 yayınlanırken başımıza geldi). Soru küçük ve hakkında hiçbir şey söylemiyor, o yüzden her açılışa alındı. 10 dakikalık ara, sayfa art arda yenilenince boşuna sorulmasın diye.
 
 **Neden Windows'ta `parlens update` yerine `py -m parlens update`?** Windows çalışan `parlens.exe` dosyasını kilitliyor. Denediğimizde kurulum yarıda kaldı ve Parlens tamamen bozuldu. Şimdi önce kilide bakıyoruz, bozulursa eski sürümü geri kuruyoruz.
 

@@ -2,12 +2,18 @@
 const NEWS_URL = "https://github.com/abdullah-enes-ceylan/parlens/releases/tag/v";
 const UPDATE_SILENT_S = 90;  // the service needs a few seconds to come back
 
-// What the dialog shows. `step`: "" (the question), working, waiting, done, refused, failed or silent.
+// What the dialog shows. `step`: "" (the question), one of these, done, refused, failed or silent.
+const UPDATE_STEPS = ["working", "waiting", "restarting"];  // installs, waits for agents, the service restarts
 function updateView(said, step, text) {
   const v = said?.newer || "", c = said?.current || "";
   const box = s => s ? `<pre>${escHtml(s)}</pre>` : "";
-  if (step === "working" || step === "waiting") return { title: t("updateWorking"), html: `<p>${escHtml(t(step === "waiting" ? "updateWaiting" : "updateWorkingText"))}</p>` };
-  if (step === "done") return { title: fill("updateDone", { c }), html: `<p>${escHtml(t("updateApps"))}</p>` };
+  if (UPDATE_STEPS.includes(step)) {
+    const at = step === "working" ? 0 : 1;
+    const names = ["updateStepInstall", step === "waiting" ? "updateStepWait" : "updateStepRestart", "updateStepReady"];
+    const list = names.map((name, i) => `<li class="${i < at ? "ok" : i === at ? "now" : ""}"${i === at ? ' aria-current="step"' : ""}>${escHtml(t(name))}</li>`);
+    return { title: t("updateWorking"), html: `<ol class="update-steps">${list.join("")}</ol><p>${escHtml(t("updateWorkingText"))}</p>` };
+  }
+  if (step === "done") return { title: fill("updateDone", { c }), html: `<p>${escHtml(t("updateApps"))}</p>${said?.connect ? `<p>${escHtml(t("updateCommands"))}</p>${box(said.connect)}` : ""}` };
   if (step === "refused") return { title: t("updateNotNow"), html: `<p>${escHtml(text)}</p>`, news: v, yes: said?.can ? t("updateAgain") : "" };
   if (step === "failed") return { title: t("updateFailed"), html: `<p>${escHtml(fill("updateKept", { c }))}</p>${box(text)}`, news: v, yes: said?.can ? t("updateAgain") : "" };
   if (step === "silent") return { title: t("updateSilent"), html: `<p>${escHtml(t("updateSilentText"))}</p>${box("parlens service start --open")}` };
@@ -19,7 +25,7 @@ let updateSaid = null;
 let updateStep = sessionStorage.getItem("parlens_updated") ? "done" : "";  // kept over the reload after an update
 let updateText = "";
 let updateSilentSince = 0;
-const updateRuns = () => updateStep === "working" || updateStep === "waiting";
+const updateRuns = () => ["working", "waiting", "restarting"].includes(updateStep);
 
 function renderUpdate() {
   els.updateBtn.hidden = !updateSaid?.newer && !updateRuns();
@@ -61,21 +67,23 @@ els.updateYes.onclick = async () => {
   if (!error) pollUpdate();
 };
 
-// The server asks PyPI at most once a day, and only because of this.
+// The server asks PyPI only because of this: when the page was opened, and every few hours while it stays open.
 let updateTimer = null;
+let updateOpened = true;
 async function pollUpdate() {
   let next = 3600000;
   if (updateRuns() || !document.hidden) {
     let said = null;
     try {
-      const r = await fetch("/api/update");
+      const r = await fetch(updateOpened ? "/api/update?opened=1" : "/api/update");
+      updateOpened = false;
       if (r.ok) said = await r.json();
     } catch (_) {}
     if (said) {
       updateSaid = said;
       updateSilentSince = 0;
       const run = said.run?.state;
-      if (run === "working" || run === "waiting") updateStep = run;  // also one started in another tab
+      if (run === "working" || run === "waiting") updateStep = said.run.step === "restart" ? "restarting" : run;  // also one started in another tab
       else if (updateRuns()) {
         if (run === "done") {  // this page is still the one of the old version
           sessionStorage.setItem("parlens_updated", "1");
@@ -90,6 +98,8 @@ async function pollUpdate() {
       renderUpdate();
     } else if (updateRuns()) {
       updateSilentSince ||= Date.now();
+      updateStep = "restarting";  // the service is away only for that
+      renderUpdate();
       if (Date.now() - updateSilentSince > UPDATE_SILENT_S * 1000) { updateStep = "silent"; renderUpdate(); openUpdate(); }
     }
     if (updateRuns()) next = 1500;

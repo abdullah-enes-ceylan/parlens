@@ -537,6 +537,13 @@
   .ask.themes.quota-dialog { width: min(440px, calc(100vw - 32px)); }
   .ask.themes.update-dialog { width: min(440px, calc(100vw - 32px)); }
   .update-dialog p { margin: 0 0 18px; }
+  .update-steps { display: grid; gap: 12px; margin: 0 0 18px; padding: 0; list-style: none; color: var(--muted); }
+  .update-steps li { display: flex; gap: 10px; }
+  .update-steps li::before { content: ""; flex-shrink: 0; width: 12px; height: 12px; margin-top: 0.3em; border: 2px solid var(--border-strong); border-radius: 50%; }
+  .update-steps .ok, .update-steps .now { color: var(--text); }
+  .update-steps .ok::before { border-color: var(--ok-text); background: var(--ok-text); }
+  .update-steps .now { font-weight: 600; }
+  .update-steps .now::before { border-color: var(--focus); animation: pulse 1.4s infinite; }
   .update-dialog pre { margin: -6px 0 18px; padding: 10px 12px; max-height: 30vh; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; border-radius: var(--radius); background: var(--input); font-family: var(--font-mono); font-size: 13px; }
   .update-dialog .ask-buttons { flex-wrap: wrap; }
   .update-dialog a.btn { margin-right: auto; text-decoration: none; }

@@ -25,7 +25,7 @@ Parlens connects the AI agents on your computer. Claude, Codex, Google Antigravi
 
 Parlens runs on Windows, macOS and Linux. It runs on your own computer and uses the agent programs you are already signed in to.
 
-**No telemetry.** Parlens sends no usage data to anyone. It only asks PyPI, at most once a day, which version is the newest, and you can turn that off (`check_updates`). What you give an agent goes to the company behind that agent, as always.
+**No telemetry.** Parlens sends no usage data to anyone. It only asks PyPI which version is the newest, when you open the viewer and every few hours while it stays open, and you can turn that off (`check_updates`). What you give an agent goes to the company behind that agent, as always.
 
 ![A group room: three agents answered a question, and Codex is writing the test it was asked for](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/room.png)
 
@@ -465,7 +465,7 @@ Changed files: after such a run, the answer lists the files that were added, cha
 
 `watchdog_idle_s` / `default_timeout_s`: there is no total time limit by default (`default_timeout_s: 0`). agy runs with streaming output, and every event it emits (a step started, a file read, text written) is a life signal; only when agy stays silent for `watchdog_idle_s` seconds (default 1200 = 20 minutes, so long thinking is not cut off) is it considered stuck and stopped, keeping any partial response. Set `default_timeout_s` (or pass `timeout_s`) only if you also want a hard cap. The live viewer shows each running call's current step and time since its last signal. Group Room turns of the `claude` CLI work the same way (`--output-format stream-json`, no fixed time limit, stopped only after `watchdog_idle_s` of silence or by Stop); a stopped turn keeps the reply written so far, marked as partial, and the room view shows each agent's current step.
 
-`check_updates`: `true` by default. While the viewer is open, Parlens asks PyPI at most once a day which version is the newest. The question names the package and nothing about you or your projects. With `false` it never asks; `parlens update` still works.
+`check_updates`: `true` by default. When you open the viewer, and every four hours while it stays open, Parlens asks PyPI which version is the newest (at most once in ten minutes). The question names the package and nothing about you or your projects. With `false` it never asks; `parlens update` still works.
 
 `chat_md`: `false` by default. Calls are logged to `chat.jsonl` in `log_dir`, which is what the viewer shows. Set it to `true` to also write them to `chat.md`, a copy to read in a text editor; it takes about as much space again. The viewer's Export button gives you the listed conversations as Markdown either way.
 
@@ -529,7 +529,7 @@ Both exist since 4.0.0. From an older version, or if Parlens says that it can't 
 Then:
 
 1. If you use the Parlens service, restart it: `parlens service restart` (an update by Parlens itself has done that).
-2. Restart your MCP client — the app keeps running the old version until you do. On Claude Desktop, quit it from the system tray; closing the window is not enough.
+2. Restart your MCP client — the app keeps running the old version until you do. Closing the window may not be enough: if the app has an icon in the system tray or the menu bar (Claude Desktop, for example), quit it there.
 3. If you use Claude, run `parlens connect claude` (or `claude-desktop`) once more: it renews the [ready commands](#ready-commands).
 
 `parlens doctor` shows whether the running service has the same version as the installed package. Your config, logs and rooms are kept.
