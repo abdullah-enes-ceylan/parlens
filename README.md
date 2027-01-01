@@ -19,6 +19,7 @@ Parlens connects the AI agents on your computer. Claude, Codex, Google Antigravi
 - **Bring in models of other providers.** With OpenCode, DeepSeek, Qwen, a local model or whatever else you have a key for works along, as one more agent.
 - **See what they do.** Every request, answer and running step appears in the viewer, with time and token counts. You can stop a task with one click.
 - **Look up what was said.** "What did Codex say about the login last week?" Your agent finds and reads past conversations in Parlens's own log, without starting another agent.
+- **Hear when they are done.** A message on your desktop says when a run of more than a minute has ended.
 - **Give them long tasks.** Tasks can run in the background, so an app that stops waiting after a minute doesn't lose the work.
 - **Keep going when a quota is used up.** Antigravity can switch to another model that you choose.
 - **Stay in control.** Agents are only started in folders you allow, and they are read-only unless the task asks for changes. ([What this does and doesn't protect](#what-the-folder-list-protects))
@@ -430,6 +431,7 @@ A config file that is missing (`PARLENS_CONFIG`), broken or has a wrong value st
   "quota_cooldown_s": 300,
   "default_timeout_s": 0,
   "watchdog_idle_s": 1200,
+  "notify_after_s": 60,
   "max_output_chars": 50000,
   "max_err_chars": 4000,
   "enable_npm_tools": true,
@@ -482,6 +484,8 @@ Changed files: after such a run, the answer lists the files that were added, cha
 `caller_model`: the model name to show in the viewer for your app when it doesn't say it itself (`null` = none).
 
 `agy_compact`: runs agy's own `/compact` on a saved conversation. Each turn that continues a conversation re-reads its whole history; compaction replaces that history with a summary checkpoint, so later turns send far fewer input tokens. (`agy conversations compact` is different: it only shrinks the files on disk.) For a new topic, start a new conversation instead of continuing an old one.
+
+`notify_after_s`: a run or a turn in a room that took at least this many seconds is said on the desktop when it ends ("Codex has finished", with the room or the folder, never what the agent wrote). `0` turns it off. On Linux it needs `notify-send`.
 
 `watchdog_idle_s` / `default_timeout_s`: there is no total time limit by default (`default_timeout_s: 0`). agy runs with streaming output, and every event it emits (a step started, a file read, text written) is a life signal; only when agy stays silent for `watchdog_idle_s` seconds (default 1200 = 20 minutes, so long thinking is not cut off) is it considered stuck and stopped, keeping any partial response. Set `default_timeout_s` (or pass `timeout_s`) only if you also want a hard cap. The live viewer shows each running call's current step and time since its last signal. Group Room turns of the `claude` CLI work the same way (`--output-format stream-json`, no fixed time limit, stopped only after `watchdog_idle_s` of silence or by Stop); a stopped turn keeps the reply written so far, marked as partial, and the room view shows each agent's current step.
 

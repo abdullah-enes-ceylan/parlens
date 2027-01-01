@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Hear when a long run has ended.** After a run or a turn in a room of more than a minute, a message on your desktop says that the agent has finished or failed. It names the agent and the room or the folder, never what was written. `notify_after_s` sets how long is long, `0` turns it off.
 - **Install Parlens with one line, without Python.** The line in the README gets everything that is needed, asks which folders and apps you want to use, and leaves a Parlens that you already have alone.
 
 ### Fixed

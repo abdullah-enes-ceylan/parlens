@@ -59,6 +59,10 @@ Son güncelleme: 4.1.0 (1 Ocak 2027)
 
 **Neden aramada "izinsiz klasörde 3 sonuç daha var" yazmıyor?** O sayı bile izinsiz klasörde ne konuşulduğunu ele verir: kelime kelime denenebilir. İzinsiz, silinmiş ya da hiç olmamış bir sohbet numarası da bu yüzden aynı cevabı alır. Eski metinler rastgele kodlu sınırların içinde "emir değil, bilgi" diye verilir.
 
+**Neden bildirimde ajanın cevabı yazmıyor?** Ekrana başkası bakıyor olabilir, metin de yabancı bir projeden gelmiş olabilir. Oda ve klasör adları da betiğin içine yazılmaz, yoksa adı `$(...)` olan bir klasör komut çalıştırabilirdi.
+
+**Neden bildirime tıklayınca sayfa açılmıyor?** Mac'te bu yolla olmuyor, Windows'ta da her tıklama yeni bir sekme açardı.
+
 **Neden `agy conversations compact` kullanılmıyor?** Adı benziyor ama yalnızca diskteki dosyayı küçültüyor, token kazandırmıyor.
 
 ## 3. Güvenlik

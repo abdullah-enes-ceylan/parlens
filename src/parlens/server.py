@@ -25,6 +25,7 @@ from .backends import AGENT_NAMES
 from .chat_store import ViewerStore
 from .config import BridgeConfig, ConfigError, load_config
 from .folder_question import FolderAccess  # needed at runtime: the MCP package looks it up here
+from .notify import done_notice
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmCall, NpmManager
 from .open_tasks import OpenTasks
 from .past import PastConversations
@@ -233,6 +234,8 @@ def run_mcp_server(config: BridgeConfig | None = None) -> None:
             except (OSError, ValueError):
                 pass
 
+    if not runner.nested():
+        runner.on_done = done_notice(cfg)
     if runner.nested():
         log.info("started inside an agent of ours: no live viewer, no room tools, no delegation")
     elif cfg.viewer_enabled:

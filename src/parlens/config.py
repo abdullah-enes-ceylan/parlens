@@ -289,6 +289,7 @@ class BridgeConfig:
     max_timeout_s: int = 86_400
     # Stop agy only after this many seconds without any output (life signal). 0 disables.
     watchdog_idle_s: int = 1200
+    notify_after_s: int = 60  # a run that took longer is said on the desktop; 0: none (notify.py)
     max_output_chars: int = 50_000
     max_err_chars: int = 4_000
     enable_npm_tools: bool = True
@@ -481,6 +482,7 @@ def load_config(config_path: Path | None = None) -> BridgeConfig:
         quota_cooldown_s=_int("quota_cooldown_s", 300),
         default_timeout_s=_int("default_timeout_s", 0, "DEFAULT_TIMEOUT_S"),
         watchdog_idle_s=_int("watchdog_idle_s", 1200, "WATCHDOG_IDLE_S"),
+        notify_after_s=_int("notify_after_s", 60, "NOTIFY_AFTER_S"),
         max_output_chars=_int("max_output_chars", 50_000, least=1),
         max_err_chars=_int("max_err_chars", 4_000, least=1),
         enable_npm_tools=_bool("enable_npm_tools", True, "ENABLE_NPM"),

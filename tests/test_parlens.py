@@ -3311,6 +3311,120 @@ class TestConnect(unittest.TestCase):
         self.assertIn("parlens", self._entries("codex"))
 
 
+class TestDoneNotice(unittest.TestCase):
+    """A long run that has ended is said on the desktop, without a word of what the agent wrote."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        self.shop = self.root / "shop"
+        self.shop.mkdir()
+        self.cfg = BridgeConfig(agy_path=sys.executable, claude_path=sys.executable, codex_path=sys.executable, allowed_roots=[self.root],
+                                log_dir=self.root / "logs", viewer_enabled=False, notify_after_s=1)
+        self.cfg.log_dir.mkdir()
+        self.shown: list[tuple[str, str]] = []
+
+    def _runner(self, takes: float = 2, rc: int = 0) -> AgyRunner:
+        from parlens.notify import done_notice
+
+        runner = AgyRunner(self.cfg)
+        self.addCleanup(runner.cleanup_all)
+        runner.on_done = done_notice(self.cfg, show=lambda *a: self.shown.append(a))
+        clock = {"now": 1000.0}
+
+        def stream(cmd, cwd, timeout_s, job=None, **kw):
+            clock["now"] += takes
+            if job is not None and job.cancelled:
+                raise BridgeError("Job was cancelled by user.")
+            return rc, json.dumps({"status": "SUCCESS", "response": "secret words", "conversation_id": None}), "secret error" if rc else ""
+
+        patches = [mock.patch.object(runner, "_exec_stream", side_effect=stream), mock.patch("parlens.runner._seconds", side_effect=lambda: clock["now"])]
+        for patch in patches:
+            patch.start()
+            self.addCleanup(patch.stop)
+        return runner
+
+    def test_a_long_run_is_said_a_short_one_not(self) -> None:
+        self._runner(takes=0.5).ask_sync("x", str(self.shop))
+        self.assertEqual(self.shown, [])
+        self._runner(takes=200).ask_sync("x", str(self.shop))
+        self.assertEqual(self.shown, [("Antigravity has finished", "shop, 3 min")])
+        runner = self._runner(takes=61)
+        runner.wait_job(runner.start_job("x", str(self.shop)))
+        self.assertEqual(self.shown[1:], [("Antigravity has finished", "shop, 1 min")])
+
+    def test_a_failure_is_said_a_stop_not(self) -> None:
+        with self.assertRaises(BridgeError):
+            self._runner(rc=1).ask_sync("x", str(self.shop))
+        self.assertEqual(self.shown, [("Antigravity has failed", "shop, 2 s")])
+        runner = self._runner()
+        call = runner.new_call()
+        call.cancelled = True
+        with self.assertRaises(BridgeError):
+            runner.ask_sync("x", str(self.shop), call=call)
+        self.assertEqual(len(self.shown), 1)
+
+    def test_not_for_the_work_of_parlens_itself_and_rooms(self) -> None:
+        runner = self._runner()
+        runner.ask_sync("x", str(self.shop), tool_name="room_agy")  # the room says it, with its name
+        runner.ask_sync("/compact", str(self.shop), raw_command=True, tool_name="agy_compact")
+        runner.ask_sync("x", str(self.shop), tool_name="ask_agents")  # once for all of them
+        self.assertEqual(self.shown, [])
+        runner.tell_done(["claude", "codex"], self.shop, 90, False)
+        self.assertEqual(self.shown, [("Claude and Codex have finished", "shop, 1 min")])
+
+    def test_it_can_be_turned_off_and_never_fails_a_run(self) -> None:
+        from parlens.notify import done_notice
+
+        self.cfg.notify_after_s = 0
+        self._runner(takes=900).ask_sync("x", str(self.shop))
+        self.assertEqual(self.shown, [])
+        self.cfg.notify_after_s = 1
+        runner = self._runner()
+        runner.on_done = mock.Mock(side_effect=RuntimeError("broken"))
+        self.assertIn("secret words", runner.ask_sync("x", str(self.shop)))
+        with mock.patch.dict(os.environ, {"PARLENS_NOTIFY_AFTER_S": "0", "PARLENS_LOG_DIR": str(self.cfg.log_dir)}):
+            self.assertEqual(load_config().notify_after_s, 0)
+        with mock.patch("parlens.notice.show_toast", side_effect=OSError("no desktop")) as toast:  # in a thread of its own
+            done_notice(self.cfg)("A", "B")
+            self.assertTrue(_wait_for(lambda: toast.called))
+
+    def test_only_a_server_somebody_uses_shows_anything(self) -> None:
+        from parlens.server import create_server
+
+        mcp, runner, *_ = create_server(self.cfg)
+        self.addCleanup(runner.cleanup_all)
+        self.assertIsNone(runner.on_done)  # run_mcp_server and run_service set it
+
+    def test_names_are_never_part_of_a_script(self) -> None:
+        from parlens.notice import show_toast
+
+        bad = "-x \"'`$(calc)<b>&\n" + "y" * 300
+        for platform in ("win32", "darwin", "linux"):
+            with self.subTest(platform), mock.patch("parlens.notice.sys.platform", platform), _only_in("parlens.notice.subprocess", run=mock.Mock()) as run, \
+                    mock.patch("parlens.notice._register_name"), mock.patch("parlens.notice.shutil.which", return_value="/usr/bin/notify-send"), \
+                    mock.patch.dict(os.environ, {"DISPLAY": ":0"}):
+                show_toast(bad, bad)
+                (cmd,), kw = run.call_args
+                self.assertTrue(kw["timeout"])
+                if platform == "win32":
+                    self.assertFalse([a for a in cmd if "calc" in a])
+                    self.assertTrue(os.path.isabs(cmd[0]) or cmd[0].startswith("C:"))
+                    said = kw["env"]["PARLENS_TITLE"], kw["env"]["PARLENS_TEXT"]
+                else:
+                    self.assertEqual(cmd[-3], "--")
+                    self.assertFalse([a for a in cmd[:-2] if "calc" in a])
+                    said = cmd[-2], cmd[-1]
+                for text in said:
+                    self.assertNotIn("\n", text)
+                    self.assertLess(len(text), 200)
+        with mock.patch("parlens.notice.sys.platform", "linux"), _only_in("parlens.notice.subprocess", run=mock.Mock()) as run, \
+                mock.patch.dict(os.environ, {"DISPLAY": "", "WAYLAND_DISPLAY": ""}):
+            show_toast("a", "b")
+            run.assert_not_called()  # a server without a desktop
+
+
 class TestShortSetup(unittest.TestCase):
     """`parlens init` asks for folders only; a port that is taken is no question for the user."""
 
@@ -5656,6 +5770,29 @@ class TestRoomClaudeTurn(unittest.TestCase):
             self.rm._run_turn(room["room_id"], "claude")
         seen["last"] = self.rm.get_messages(room["room_id"])[-1]
         return seen
+
+    def test_a_turn_that_is_done_is_said_with_the_name_of_the_room(self) -> None:
+        from parlens.notify import done_notice
+
+        shown = []
+        self.cfg.notify_after_s = 1
+        self.rm.on_done = self.runner.on_done = done_notice(self.cfg, show=lambda *a: shown.append(a))
+        with mock.patch("parlens.room.time.monotonic", side_effect=iter(range(0, 10_000, 30)).__next__):
+            self._turn("plan")
+        self.assertEqual([title for title, _ in shown], ["Claude has finished"])  # once, and not by the runner too
+        self.assertTrue(shown[0][1].startswith("t, "), shown)
+        room = self.rm.create_room("t", str(self.root))["room_id"]
+        self.rm._append_message(room, {"sender": "user", "text": "x"})
+        begin = self.rm._begin_turn
+
+        def stopped(*a):
+            out = begin(*a)
+            out[2].set()
+            return out
+
+        with mock.patch.object(self.rm, "_begin_turn", side_effect=stopped):
+            self.rm._run_turn(room, "claude")
+        self.assertEqual(len(shown), 1)  # who pressed Stop knows it
 
     def test_room_mode_is_passed_as_permission_mode(self) -> None:
         for mode, expected in (("plan", "dontAsk"), ("accept-edits", "acceptEdits"), ("auto", "auto")):
@@ -10009,7 +10146,7 @@ class TestRoomAgentSettings(RoomSettingsCase):
             self.assertEqual(len(prompts), 1)  # no parallel turn
 
             release.set()
-            self.assertTrue(_wait_for(lambda: not self.rm.get_room(rid)["busy"]["agy"]))
+            self.assertTrue(_wait_for(lambda: len(prompts) == 2 and not self.rm.get_room(rid)["busy"]["agy"]))
         # Exactly one more turn, carrying both queued messages and not the first again.
         self.assertEqual(len(prompts), 2)
         self.assertIn("second", prompts[1])

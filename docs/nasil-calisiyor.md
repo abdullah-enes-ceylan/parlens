@@ -110,6 +110,8 @@ Bunları sen değil, konuştuğun ajan çağırır. Sen normal cümleyle istersi
 
 Adında `agy` geçse de `ask_agy_result`, `ask_agy_list` ve `ask_agy_cancel` bütün ajanların işleri için geçerli.
 
+**Bitince bildirim:** Bir dakikadan uzun süren iş bitince ya da hata verince bilgisayarda küçük bir bildirim çıkar: "Codex has finished", altında oda ya da klasör adı. Ajanın yazdığı hiçbir şey görünmez. Senin durdurduğun iş bildirilmez, `ask_agents` tek bildirim verir. Süre ayarda `notify_after_s`, `0` kapatır. **Kodda:** `notify.py` (ne zaman, ne yazar), `notice.py` (Windows, Mac ve Linux'ta nasıl gösterilir).
+
 **Geçmişte arama nasıl çalışır?**
 
 1. Ajan kelimeleri verir. Hepsi aynı sorunun ve cevabının içinde geçmeli. Büyük küçük harf, `İ`/`i` ve `\`/`/` fark etmez.

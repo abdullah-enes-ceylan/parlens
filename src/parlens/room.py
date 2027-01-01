@@ -18,7 +18,7 @@ import uuid
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Iterable
+from typing import Any, Callable, Iterable
 
 from .agy_backend import EFFORT_SUFFIX_RE
 from .backends import (
@@ -33,6 +33,7 @@ from .backends import (
 from .caller import UNKNOWN_NAME, describe_client
 from .config import BridgeConfig
 from .live import _ends_with_newline, _read_with_retry, _replace_with_retry
+from .notify import done_text
 from .room_agents import DEFAULT_MEMBERS, MODE_ORDER, ROOM_AGENTS, RoomSettings, resolve_targets, room_members
 from .room_context import CONTEXT_NOTE_STATUSES, coordination_notes, label_code, transcript
 from .runner import ALLOWED_MODES, CANCELLED_TEXT, AgyRunner
@@ -128,6 +129,7 @@ class RoomManager:
         self.open_turns_path = self.rooms_dir / "open-turns.json"
         self._open_turns: dict[str, dict[str, str]] = {}
         self._open_turns_lock = threading.Lock()
+        self.on_done: Callable[..., None] | None = None  # see notify.py
 
     def _save_open_turns(self) -> None:
         with self._open_turns_lock:
@@ -861,7 +863,8 @@ class RoomManager:
         No total time limit: the turn is stopped only after `watchdog_idle_s` of silence or by
         the user; either way the text written so far is kept."""
         started = time.monotonic()
-        failed = False
+        failed = ran = False
+        cancel_ev = threading.Event()
         settings: dict[str, Any] = {}
         name = AGENT_NAMES.get(agent, agent)
         sender = ROOM_AGENTS[agent].sender if agent in ROOM_AGENTS else agent
@@ -902,6 +905,7 @@ class RoomManager:
 
             if session and not self._has_news_for(room_id, sender, since, upto):
                 return  # a queued message was already read by the turn that just ended
+            ran = True
             try:
                 end, last_seq = _attempt(session, since)
             except BridgeError as first_err:
@@ -961,7 +965,18 @@ class RoomManager:
             except Exception as write_err:
                 log.warning("room %s: could not write error message for %s: %s", room_id, agent, write_err)
         finally:
+            if ran and not cancel_ev.is_set():
+                self._tell_done(room_id, name, time.monotonic() - started, failed)
             self._finish_turn(room_id, agent, failed)
+
+    def _tell_done(self, room_id: str, name: str, seconds: float, failed: bool) -> None:
+        """A word on the desktop (notify.py)."""
+        if self.on_done is None:
+            return
+        try:
+            self.on_done(*done_text([name], str(self.get_room(room_id)["name"]), seconds, failed), seconds)
+        except Exception as e:  # e.g. the room was deleted meanwhile
+            log.warning("room %s: no message that %s is done: %s", room_id, name, e)
 
     def cancel_room(self, room_id: str, agent: str | None = None) -> None:
         """Stop the room's running turns and drop queued ones (Stop means stop); with `agent`, only its own."""

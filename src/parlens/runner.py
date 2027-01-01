@@ -40,6 +40,7 @@ from .changes import Snapshot, changes_since, changes_text, snapshot
 from .config import BridgeConfig, env, make_private_dir
 from .filelock import file_lock
 from .live import HEARTBEAT_S, LiveBoard
+from .notify import done_text
 from .opencode_backend import OpenCodeBackend, discover_opencode_path
 from .permissions import FolderPermissions
 from .proc_exec import exec_stream, kill_process_tree, popen_platform_kwargs
@@ -110,6 +111,12 @@ class JobRecord:
 BACKENDS: dict[str, type[Backend]] = {b.id: b for b in (AgyBackend, ClaudeBackend, CodexBackend, OpenCodeBackend)}
 
 EventCallback = Callable[[dict[str, Any]], None]
+# Runs that are said on the desktop by others: in rooms, several at once, and agy's own command.
+QUIET_TOOLS = ("room_", "ask_agents", "agy_compact")
+
+
+def _seconds() -> float:
+    return time.monotonic()
 
 
 def _reported(stdout: str) -> str:
@@ -150,6 +157,7 @@ class AgyRunner:
         self._jobs: dict[str, JobRecord] = {}
         self._jobs_lock = threading.Lock()
         self._usage_job: JobRecord | None = None  # a running `agy usage`
+        self.on_done: Callable[..., None] | None = None  # see notify.py
         self.agy = AgyBackend(self)
         self.backends: dict[str, Backend] = {"agy": self.agy}
         if claude := discover_claude_path(config.claude_path):
@@ -729,6 +737,7 @@ class AgyRunner:
         raw_command: bool,
     ) -> str:
         turn_id = job.turn_id
+        started, failed = _seconds(), True
         # Register live progress before the request event, so the viewer never sees a
         # request whose run is not yet known.
         self._callers[turn_id] = caller
@@ -736,14 +745,27 @@ class AgyRunner:
         try:
             if eff_mode != "plan" and not raw_command:
                 self._before[turn_id] = snapshot(cwd)
-            return self._ask_candidates(
+            answer = self._ask_candidates(
                 backend, prompt, cwd, candidates, display_model, eff_mode, eff_timeout,
                 conversation_id, eff_caller, turn_id, tool_name, job, eff_effort, raw_command,
             )
+            failed = False
+            return answer
         finally:
+            if not job.cancelled and not tool_name.startswith(QUIET_TOOLS):
+                self.tell_done([backend.id], cwd, _seconds() - started, failed)
             self._callers.pop(turn_id, None)
             self._before.pop(turn_id, None)
             self._live_end(turn_id)
+
+    def tell_done(self, agents: list[str], folder: Path, seconds: float, failed: bool) -> None:
+        """A long run has ended (notify.py)."""
+        if self.on_done is None:
+            return
+        try:
+            self.on_done(*done_text([AGENT_NAMES[a] for a in agents], folder.name, seconds, failed), seconds)
+        except Exception:  # the answer is worth more
+            log.exception("no message that a run has ended")
 
     def _ask_candidates(
         self,

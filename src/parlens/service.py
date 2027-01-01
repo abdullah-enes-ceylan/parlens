@@ -41,6 +41,7 @@ from .backends import BridgeError
 from .config import IS_WINDOWS, OPEN_VIEWER_TEXT, BridgeConfig, ConfigError, env as setting, is_port, load_config, only_this_computer, read_config_file, save_viewer_port
 from .filelock import file_lock
 from .live import _read_with_retry, _replace_with_retry
+from .notify import done_notice
 from .processes import NESTED_ENV
 
 log = logging.getLogger("parlens.service")
@@ -373,6 +374,7 @@ def run_service(
         runner.cleanup_all()
         return 0
 
+    runner.on_done = room_mgr.on_done = done_notice(cfg)
     room_mgr.note_interrupted()
     stopping = threading.Event()
 

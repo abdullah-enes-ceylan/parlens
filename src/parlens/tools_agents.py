@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import time
+from pathlib import Path
 from typing import Annotated, Literal
 
 import anyio
@@ -195,6 +197,7 @@ def add(kit: ToolKit) -> None:
             chosen = list(dict.fromkeys(agents or _others(ctx)))
             if not chosen:
                 raise ToolError("There is no other agent to ask without naming it in `agents`.")
+            started = time.monotonic()
             answers: dict[str, str] = {}
             failed: dict[str, str] = {}
 
@@ -210,6 +213,7 @@ def add(kit: ToolKit) -> None:
             async with anyio.create_task_group() as group:
                 for agent in chosen:
                     group.start_soon(one, agent)
+            runner.tell_done(chosen, Path(folder), time.monotonic() - started, failed=not answers)
             if not answers:
                 reasons = list(dict.fromkeys(failed.values()))  # e.g. a folder that isn't allowed: once is enough
                 raise ToolError(reasons[0] if len(reasons) == 1 else "\n\n".join(f"{AGENT_NAMES[a]}: {failed[a]}" for a in chosen))
