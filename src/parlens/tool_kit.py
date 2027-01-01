@@ -7,6 +7,7 @@ some depend on the agents that are installed: `agent_tool` writes them into the 
 
 from __future__ import annotations
 
+import logging
 from functools import partial
 from typing import Any, Callable, Literal
 
@@ -14,11 +15,14 @@ import anyio
 import anyio.to_thread
 from mcp.server.mcpserver import Context, MCPServer
 from mcp.server.mcpserver.exceptions import ToolError
-from mcp_types import ToolAnnotations
+from mcp_types import CallToolResult, TextContent, ToolAnnotations
 
 from .caller import caller_from_context
+from .open_tasks import OpenTasks
 from .runner import AgyRunner, BridgeError
 from .service import ServiceClient
+
+log = logging.getLogger("parlens")
 
 
 def _hints(*, reads: bool, breaks: bool, repeatable: bool, online: bool) -> ToolAnnotations:
@@ -37,10 +41,30 @@ STOPS = _hints(reads=False, breaks=True, repeatable=True, online=False)
 
 
 class ParlensServer(MCPServer):
-    """MCPServer plus what the folder question needs, see folder_question.py (resolvers are module functions)."""
+    """MCPServer plus what the folder question needs, see folder_question.py (resolvers are module functions),
+    and the word about background tasks that have ended."""
 
     runner: AgyRunner
     service: ServiceClient
+    tasks: OpenTasks
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Context | None = None) -> Any:
+        result = await super().call_tool(name, arguments, context)
+        # Not below the messages of a room: there only lines with a code are from Parlens.
+        if name != "room_read" and isinstance(result, CallToolResult) and not result.is_error and result.content:
+            try:
+                self._add_note(result)
+            except Exception:  # the answer is worth more than the note
+                log.exception("no word about ended background tasks")
+        return result
+
+    def _add_note(self, result: CallToolResult) -> None:
+        last = result.content[-1]
+        if isinstance(last, TextContent) and (note := self.tasks.note()):
+            last.text += f"\n\n{note}"
+            said = result.structured_content  # the same text once more; an app shows the one or the other
+            if said and isinstance(said.get("result"), str):
+                said["result"] += f"\n\n{note}"
 
 
 class ToolKit:
@@ -50,6 +74,7 @@ class ToolKit:
         """`agents`: the ones an MCP client can use here."""
         self.mcp = mcp
         self.runner = mcp.runner
+        self.tasks = mcp.tasks
         self.agents = agents
         self.has_agy = not agents or "agy" in agents  # also with no agent at all: the error then says what to install
         self.default_agent = "agy" if self.has_agy else agents[0]
@@ -90,6 +115,24 @@ class ToolKit:
                 with anyio.CancelScope(shield=True):
                     await anyio.to_thread.run_sync(on_cancel)
             raise
+
+    def start(self, fn: Any, *args: Any, **kwargs: Any) -> str:
+        """Start a background task of which the app gets the id."""
+        job_id = self.wrap(fn, *args, **kwargs)
+        self.tasks.started(job_id)
+        return job_id
+
+    async def result_of(self, job_id: str, wait_s: int) -> tuple[str, str]:
+        """(state, answer) of a background task. It stays open if nobody waits for this call any more."""
+        with self.tasks.waiting(job_id):
+            try:
+                state, output = await self.in_thread(self.runner.get_job_result, job_id, wait_s)
+            except ToolError:  # how it failed is a result, too
+                self.tasks.closed(job_id)
+                raise
+            if state != "RUNNING":
+                self.tasks.closed(job_id)
+        return state, output
 
     async def ask(self, ctx: Context | None, **request: Any) -> str:
         call = self.runner.new_call()

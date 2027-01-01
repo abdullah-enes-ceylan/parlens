@@ -84,7 +84,7 @@ def add(kit: ToolKit) -> None:
         Continue a conversation only for the same topic; for a new topic omit conversation_id.
         effort: optional none|low|medium|high|xhigh|max (low for simple tasks, high/xhigh for deep work).
         """
-        job_id = kit.wrap(
+        job_id = kit.start(
             runner.start_job,
             prompt=prompt,
             folder=folder,
@@ -158,7 +158,7 @@ def add(kit: ToolKit) -> None:
 
             Get the result with ask_agy_result(job_id), stop it with ask_agy_cancel(job_id).
             """
-            job_id = kit.wrap(
+            job_id = kit.start(
                 runner.start_job, prompt=prompt, folder=folder, model=model, mode=mode, timeout_s=timeout_s,
                 conversation_id=conversation_id, caller_model=caller_model, caller=caller_from_context(ctx),
                 tool_name="ask_agent_start", effort=effort, agent=agent,
@@ -231,7 +231,7 @@ def add(kit: ToolKit) -> None:
 
         Waits up to wait_s (1-45s). Returns status=RUNNING if still working, or the full response when DONE.
         """
-        state, output = await kit.in_thread(runner.get_job_result, job_id, wait_s)
+        state, output = await kit.result_of(job_id, wait_s)
         if state == "RUNNING":
             return output
         return f"job_id={job_id} | status=DONE\n{output}"
@@ -239,9 +239,10 @@ def add(kit: ToolKit) -> None:
     @kit.tool("Stop a background task", STOPS)
     def ask_agy_cancel(job_id: str) -> str:
         """Cancel a running background job and terminate its subprocess tree."""
-        ok = runner.cancel_job(job_id)
-        if not ok:
-            return f"job_id={job_id} | not running or unknown."
+        with kit.tasks.waiting(job_id):  # another tool may answer meanwhile: the app knows of this end
+            if not runner.cancel_job(job_id):
+                return f"job_id={job_id} | not running or unknown."
+            kit.tasks.closed(job_id)
         return f"job_id={job_id} | status=CANCELLED"
 
     @kit.tool("List background tasks", LOOKS)
@@ -278,8 +279,8 @@ def add(kit: ToolKit) -> None:
             conversation_id: UUID of the conversation to compact.
             folder: Project directory inside allowed_roots (the conversation's folder).
         """
-        job_id = kit.wrap(runner.start_compact, conversation_id, folder, caller_model, caller_from_context(ctx))
-        state, output = await kit.in_thread(runner.get_job_result, job_id, 40)
+        job_id = kit.start(runner.start_compact, conversation_id, folder, caller_model, caller_from_context(ctx))
+        state, output = await kit.result_of(job_id, 40)
         if state == "RUNNING":
             return f"job_id={job_id} | status=RUNNING | compaction still running; poll with ask_agy_result"
         return f"job_id={job_id} | status=DONE\n{output}"

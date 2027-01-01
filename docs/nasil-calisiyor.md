@@ -110,6 +110,8 @@ Bunları sen değil, konuştuğun ajan çağırır. Sen normal cümleyle istersi
 
 Adında `agy` geçse de `ask_agy_result`, `ask_agy_list` ve `ask_agy_cancel` bütün ajanların işleri için geçerli.
 
+**İş bitti ama sonucu soran olmadıysa:** Bir sonraki Parlens cevabının altına tek satırlık bir not düşer: hangi ajan, hangi iş numarası. Her iş için bir kez söylenir, cevabın kendisi yazılmaz. Boşta bekleyen uygulamayı uyandırmaz. **Kodda:** `open_tasks.py`.
+
 `ask_agents` soran ajanı kendiliğinden listeden çıkarır. OpenCode'a sadece ayarda bir model seçiliyse sorar. Biri hata verirse diğerlerinin cevabı yine gelir.
 
 **Kodda:** `tools_agents.py` (iş verme, arka plan işleri, compact), `tools_review.py` (inceleme, analiz, arama), `tools_rooms.py` (odalar), `server.py` (geçmiş, npm ve hepsini birleştiren kısım).

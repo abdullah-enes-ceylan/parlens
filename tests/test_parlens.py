@@ -6628,6 +6628,224 @@ class TestConfigSafety(unittest.TestCase):
         self.assertEqual(cfg.room_claude_models, ["opus"])
 
 
+class TestFinishedTasks(unittest.TestCase):
+    """A background task that has ended is mentioned once, below the next answer, unless its result was fetched."""
+
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = Path(self.tmp.name).resolve()
+        agy = self.root / "agy.exe"
+        agy.write_text("stub", encoding="utf-8")
+        self.cfg = BridgeConfig(agy_path=str(agy), allowed_roots=[self.root], log_dir=self.root / "logs", viewer_enabled=False)
+        self.cfg.log_dir.mkdir()
+        self.go_on = {name: threading.Event() for name in ("one", "two", "bad")}
+        self.addCleanup(lambda: [e.set() for e in self.go_on.values()])
+
+    def _run(self, script) -> None:
+        """`script(call, start, end)` with a server whose agent works on `one`, `two` and `bad` until `end(name)`."""
+        import asyncio
+
+        from mcp import Client
+        from parlens.server import create_server
+
+        mcp, runner, *_ = create_server(self.cfg)
+        self.addCleanup(runner.cleanup_all)
+        self.runner, self.tasks = runner, mcp.tasks
+
+        def stream(cmd, cwd, timeout_s, job=None, **kw):
+            name = next((n for n in self.go_on if f"work on {n}" in " ".join(cmd) + (kw.get("stdin_text") or "")), None)
+            if name:
+                self.go_on[name].wait(20)
+            if job is not None and job.cancelled:
+                return 1, "", ""
+            return 0, json.dumps({"status": "ERROR" if name == "bad" else "SUCCESS", "response": "the secret answer", "conversation_id": None}), ""
+
+        async def go():
+            async with Client(mcp) as client:
+                async def call(tool: str, **args):
+                    res = await client.call_tool(tool, args)
+                    text = "\n".join(c.text for c in res.content)
+                    if not res.is_error:  # apps show the one or the other
+                        self.assertEqual(res.structured_content, {"result": text})
+                    return text
+
+                async def start(name: str) -> str:
+                    return re.search(r"job_id=(\w+)", await call("ask_agy_start", prompt=f"work on {name}", folder=str(self.root)))[1]
+
+                async def end(name: str, job: str) -> None:
+                    self.go_on[name].set()
+                    while not runner._jobs[job].future.done():
+                        await asyncio.sleep(0.01)
+
+                await asyncio.wait_for(script(call, start, end), 30)
+
+        with mock.patch.object(runner, "_exec_stream", side_effect=stream):
+            asyncio.run(go())
+
+    def test_it_is_said_once(self) -> None:
+        async def script(call, start, end):
+            one, two = await start("one"), await start("two")
+            self.assertNotIn("[bridge]", await call("agy_stats"))
+            await end("one", one)
+            said = await call("agy_stats")
+            self.assertTrue(said.startswith("Requests: "))
+            self.assertEqual(said.count("[bridge]"), 1)
+            self.assertIn(f"Antigravity has finished, job_id={one}", said)
+            self.assertIn("ask_agy_result", said)
+            self.assertNotIn(two, said)
+            self.assertNotIn("secret", said)  # only that it is there
+            self.assertNotIn("[bridge]", await call("agy_stats"))
+            await end("two", two)
+            self.assertIn(two, await call("ask_agy", prompt="something else", folder=str(self.root)))
+            self.assertNotIn("[bridge]", await call("agy_stats"))  # the call of ask_agy was no background task
+            self.assertIn("the secret answer", await call("ask_agy_result", job_id=one))
+
+        self._run(script)
+
+    def test_not_after_the_result_was_fetched(self) -> None:
+        async def script(call, start, end):
+            one, bad = await start("one"), await start("bad")
+            await end("one", one)
+            await end("bad", bad)
+            self.assertNotIn(one, (await call("ask_agy_result", job_id=one)).split("[bridge]")[-1])
+            self.assertIn("ERROR", await call("ask_agy_result", job_id=bad))
+            self.assertNotIn("[bridge]", await call("agy_stats"))
+
+        self._run(script)
+
+    def test_when_it_was_still_running_it_is_said_later(self) -> None:
+        async def script(call, start, end):
+            one = await start("one")
+            self.assertIn("RUNNING", await call("ask_agy_result", job_id=one, wait_s=1))
+            await end("one", one)
+            self.assertIn(one, await call("agy_stats"))
+
+        self._run(script)
+
+    def test_an_app_that_stopped_waiting_still_hears_of_it(self) -> None:
+        import anyio
+
+        async def script(call, start, end):
+            one = await start("one")
+            with anyio.move_on_after(0.3):
+                await call("ask_agy_result", job_id=one, wait_s=20)
+            await end("one", one)
+            await anyio.sleep(0.2)  # the thread that waited gets the result, but nobody reads it any more
+            self.assertIn(one, await call("agy_stats"))
+
+        self._run(script)
+
+    def test_not_while_somebody_waits_for_it(self) -> None:
+        async def script(call, start, end):
+            one = await start("one")
+            with self.tasks.waiting(one):
+                await end("one", one)
+                self.assertNotIn("[bridge]", await call("agy_stats"))
+            self.assertIn(one, await call("agy_stats"))
+
+        self._run(script)
+
+    def test_how_it_ended(self) -> None:
+        async def script(call, start, end):
+            one, two, bad = await start("one"), await start("two"), await start("bad")
+            await call("ask_agy_cancel", job_id=two)  # the app itself stopped it
+            self.runner.cancel_job(one)  # the user did, in the viewer
+            await end("one", one)
+            await end("two", two)
+            await end("bad", bad)
+            self.assertIn("isn't known", (await call("ask_agy_result", job_id="isn't known")))  # an error does not use it up
+            said = await call("agy_stats")
+            self.assertIn(f"Antigravity was stopped, job_id={one}", said)
+            self.assertIn(f"Antigravity has failed, job_id={bad}", said)
+            self.assertNotIn(two, said)
+            self.assertEqual(said.count("[bridge]"), 1)
+
+        self._run(script)
+
+    def test_not_while_the_app_itself_stops_it(self) -> None:
+        async def script(call, start, end):
+            one = await start("one")
+            stop, said = self.runner.cancel_job, []
+            with mock.patch.object(self.runner, "cancel_job", side_effect=lambda job: (stop(job), said.append(self.tasks.note()))[0]):
+                self.assertIn("CANCELLED", await call("ask_agy_cancel", job_id=one))  # another tool answers meanwhile
+            self.assertEqual(said, [""])
+            await end("one", one)
+            self.assertNotIn("[bridge]", await call("agy_stats"))
+            two = await start("two")
+            await end("two", two)
+            late, note = (await call("ask_agy_cancel", job_id=two)).split("[bridge]")
+            self.assertIn("not running", late)
+            self.assertIn(f"has finished, job_id={two}", note)
+
+        self._run(script)
+
+    def test_a_fault_in_it_costs_no_answer(self) -> None:
+        async def script(call, start, end):
+            one = await start("one")
+            await end("one", one)
+            with mock.patch.object(self.tasks, "note", side_effect=RuntimeError("broken")), self.assertLogs("parlens", "ERROR"):
+                self.assertTrue((await call("agy_stats")).startswith("Requests: "))
+            self.assertIn(one, await call("agy_stats"))
+
+        self._run(script)
+
+    def test_a_stopped_task_has_ended_only_when_its_agent_has(self) -> None:
+        async def script(call, start, end):
+            one = await start("one")
+            self.runner.cancel_job(one)  # in the viewer; the agent is still being stopped
+            self.assertNotIn("[bridge]", await call("agy_stats"))
+            await end("one", one)
+            self.assertIn(f"was stopped, job_id={one}", await call("agy_stats"))
+
+        self._run(script)
+
+    def test_the_result_decides_how_it_ended(self) -> None:
+        async def script(call, start, end):
+            one = await start("one")
+            await end("one", one)
+            self.runner._jobs[one].status = "CANCELLED"  # stopped in the moment after the answer was there
+            self.assertIn(f"has finished, job_id={one}", await call("agy_stats"))
+            self.assertIn("status=DONE", await call("ask_agy_result", job_id=one))
+
+        self._run(script)
+
+    def test_somebody_who_waits_before_it_is_known(self) -> None:
+        async def script(call, start, end):
+            one = await start("one")
+            self.tasks.closed(one)
+            with self.tasks.waiting(one):  # found in the list of tasks, before the one who started it has its id
+                self.tasks.started(one)
+                await end("one", one)
+                self.assertNotIn("[bridge]", await call("agy_stats"))
+            self.assertIn(one, await call("agy_stats"))
+
+        self._run(script)
+
+    def test_not_below_the_messages_of_a_room(self) -> None:
+        # There only lines with a code are from Parlens: it would be a part of the last message.
+        async def script(call, start, end):
+            one = await start("one")
+            await end("one", one)
+            room = {"room_id": "r1", "name": "Room", "folder": str(self.root), "agents": {"agy": {"mode": "plan"}}}
+            said = {"_seq": 1, "sender": "user", "text": "hello", "targets": []}
+            with mock.patch("parlens.service.ServiceClient.call", return_value={"room": room, "messages": [said]}):
+                self.assertTrue((await call("room_read", room_id="r1")).endswith("hello"))
+            self.assertIn(one, await call("agy_stats"))
+
+        self._run(script)
+
+    def test_not_when_the_result_is_gone(self) -> None:
+        async def script(call, start, end):
+            one = await start("one")
+            await end("one", one)
+            with mock.patch("parlens.runner.JOB_RETENTION_S", -1):
+                self.assertNotIn("[bridge]", await call("agy_stats"))
+            self.assertNotIn("[bridge]", await call("agy_stats"))
+
+        self._run(script)
+
+
 class TestCaller(unittest.TestCase):
     """The MCP client that calls is recorded and shown by its own name, not always as Claude."""
 

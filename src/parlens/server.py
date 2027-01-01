@@ -26,6 +26,7 @@ from .chat_store import ViewerStore
 from .config import BridgeConfig, ConfigError, load_config
 from .folder_question import FolderAccess  # needed at runtime: the MCP package looks it up here
 from .npm_tools import NPM_LOG_TAIL_DEFAULT, NpmCall, NpmManager
+from .open_tasks import OpenTasks
 from .processes import NESTED_TEXT
 from .prompts import add_commands
 from .runner import AgyRunner
@@ -99,7 +100,7 @@ def create_server(
         ),
     )
 
-    mcp.runner, mcp.service = runner, service
+    mcp.runner, mcp.service, mcp.tasks = runner, service, OpenTasks(runner)
     kit = ToolKit(mcp, agents)
 
     tools_agents.add(kit)

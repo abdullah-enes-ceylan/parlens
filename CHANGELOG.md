@@ -4,6 +4,7 @@
 
 ### Added
 
+- **A finished background task isn't forgotten.** When a task has ended and its result was not fetched, a line below the next Parlens answer says so, once. It only names the agent and the task, and it can't wake up an app that is doing nothing.
 - Rooms: the form for a new room has a × in its corner, and `Esc` closes it too. What you typed stays.
 - Rooms: the **Note** button says what it does: the message is saved without a reply, and the agents read it on their next turn.
 - Parlens sends its logo and its web address to the app it is connected to. Whether the logo is shown depends on the app.

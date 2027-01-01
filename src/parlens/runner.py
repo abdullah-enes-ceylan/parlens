@@ -1160,6 +1160,21 @@ class AgyRunner:
             log.exception("unexpected error in job %s", job_id)
             raise BridgeError(f"job_id={job_id} | status=ERROR | unexpected: {e}") from None
 
+    def how_it_ended(self, job_id: str) -> tuple[str, str] | None:
+        """(agent, state) of a job as get_job_result would tell it, or None if it is no longer kept."""
+        self._prune_jobs()
+        with self._jobs_lock:
+            job = self._jobs.get(job_id)
+        if job is None or job.future is None:
+            return None
+        if not job.future.done():  # also one that is being stopped: its agent may still run
+            return job.agent, "RUNNING"
+        if job.future.cancelled():
+            return job.agent, "CANCELLED"
+        if job.future.exception():
+            return job.agent, "CANCELLED" if job.cancelled else "ERROR"
+        return job.agent, "DONE"
+
     def wait_job(self, job_id: str) -> AgentOutcome:
         """Wait until a job is done (for callers in this process, such as rooms): how its turn
         ended, or the error that ended it."""

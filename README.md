@@ -281,7 +281,7 @@ Features included in the viewer:
 | `ask_agent` | Give a task to a chosen agent, `agy`, `claude`, `codex` or `opencode`, and wait for the answer (`plan` by default). Only there when one of the last three is installed. |
 | `ask_agent_start` | The same in the background; returns a `job_id` at once. |
 | `ask_agents` | Put one question to several agents at once and get all their answers (read-only). Asks every installed agent except the calling one (OpenCode only if you have set `opencode_model`), or those named in `agents`. Only there with two or more agents. |
-| `ask_agy_result` | Poll a background job of any agent (waits up to 45s per call). |
+| `ask_agy_result` | Poll a background job of any agent (waits up to 45s per call). When a job has ended and nobody fetched its result, a line below the next answer of any tool says so, once. |
 | `ask_agy_cancel` | Cancel a running background job and terminate its process tree. |
 | `ask_agy_list` | List active and recent background jobs. |
 | `agy_models` | List available `agy` models (cached, optional `refresh=True`). |

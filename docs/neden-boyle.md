@@ -37,6 +37,8 @@ Son güncelleme: 4.0.0 (30 Aralık 2026)
 
 **Neden arka plan görevleri (`..._start` + `ask_agy_result`) var?** Bazı uygulamalar bir aracı yaklaşık bir dakika sonra bırakıyor. İş arka planda sürerse cevap kaybolmuyor.
 
+**Neden biten iş notunda "sen başlattıysan" yazıyor?** Aynı Parlens, bir uygulamanın birkaç sohbetine birden hizmet edebiliyor ve onları ayırt edemiyor. Not başka bir sohbete düşebilir. Bu yüzden içinde cevap yok, sadece ajanın adı ve iş numarası var.
+
 **Neden bir ajan başka bir ajanı çağıramıyor?** Claude → Codex → Claude diye sonsuz bir döngü olmasın diye. Sadece senin konuştuğun ajan iş dağıtır. İki yoldan kontrol ediyoruz, çünkü Codex kendi MCP sunucularına ortam değişkenlerimizi neredeyse hiç geçirmiyor: hem işarete hem de bizi hangi programın başlattığına bakıyoruz.
 
 **Neden aynı klasörde iki ajan aynı anda dosya değiştiremiyor?** Birbirlerinin işini ezerler. İkincisi hemen reddediliyor ve ilkinin adı söyleniyor. Okuyanlar hiç bekletilmiyor. (Odaların kendi sırası var.)
