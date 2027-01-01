@@ -225,7 +225,8 @@
   .resizer:hover, .resizer.active, .resizer:focus-visible { background: var(--border-strong); }
   .sidebar.collapsed + .resizer { display: none; }
   .sidebar-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-shrink: 0; }
-  .brand { font-weight: 600; font-size: 15px; }
+  .brand { display: flex; align-items: center; gap: .5em; font-weight: 600; font-size: 15px; }
+  .brand img { width: 1.5em; height: 1.5em; flex-shrink: 0; }
   .live-chip { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--muted); }
   .live-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--dot-ok); flex-shrink: 0; }
   .live-chip.offline .live-dot { background: var(--warn-text); }

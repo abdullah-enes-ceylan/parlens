@@ -6,6 +6,10 @@
 
 - **Your decisions are written down.** Say in a room "from now on always SQLite", and the agent has it added to `DECISIONS.md` in the project's folder. Every agent in every room of this project hears of it once, also one that comes in much later. Below the message you see what was written, and **Remove** takes it out again. Parlens writes the file itself, one decision after another, so agents that may only read can do it too. You can also change the file by hand.
 
+### Changed
+
+- The viewer shows the logo next to its name.
+
 ## 4.2.0
 
 ### Added
