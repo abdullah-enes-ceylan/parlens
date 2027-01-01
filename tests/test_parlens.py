@@ -2999,7 +2999,7 @@ class TestConnect(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("no way", out)
         self.assertIn("Codex was not found", out)
-        self.assertIn("Cursor was not found", out)
+        self.assertIn("Grok Build (Cursor) was not found", out)
 
     def test_claude_gets_its_old_entry_back_if_the_new_one_fails(self) -> None:
         old = {"parlens": {"command": "/old/python", "args": ["-m", "parlens"]}}
@@ -3076,7 +3076,7 @@ class TestConnect(unittest.TestCase):
         with contextlib.redirect_stdout(out), mock.patch("builtins.input", return_value="y") as asked:
             self.assertFalse(connect.offer(self.cfg))  # not all of them have it
         self.assertIn("Claude Code", asked.call_args.args[0])
-        self.assertNotIn("Cursor", asked.call_args.args[0])
+        self.assertNotIn("Grok Build", asked.call_args.args[0])
         self.assertIn(str(self.files["cursor"]), out.getvalue())
         self.assertIn("parlens", self._entries("claude"))
 
@@ -3115,6 +3115,15 @@ class TestConnect(unittest.TestCase):
             mac.mkdir(parents=True)
             self.assertEqual(_desktop_file(), mac / name)
         self.assertEqual(self._run("codex", "--file", "x")[0], 2)
+
+    def test_the_old_and_the_new_name_of_an_app(self) -> None:
+        self.files["cursor"].parent.mkdir()
+        rc, out = self._run("grok-build", "--yes")
+        self.assertEqual((rc, list(self._entries("cursor"))), (0, ["parlens"]), out)  # the file is still the one of Cursor
+        rc, out = self._run("cursor", "grok-build", "--remove", "--yes")
+        self.assertEqual((rc, self._entries("cursor"), out.count("Grok Build (Cursor)") > 0), (0, {}, True), out)
+        rc, out = self._run("something")
+        self.assertIn("grok-build", out)
 
     NAMES = ("ask-others", "debate", "review-changes", "review-plan")
 
@@ -7294,7 +7303,10 @@ class TestCaller(unittest.TestCase):
 
         self.assertEqual(kind_name("claude-code"), ("claude", "Claude"))
         self.assertEqual(kind_name("claude-ai"), ("claude", "Claude"))
-        self.assertEqual(kind_name("cursor-vscode"), ("cursor", "Cursor"))
+        # Cursor is called Grok Build since 2026-11-30. Its terminal tool adds the name of the server's entry.
+        for client in ("cursor-vscode", "grok-shell-parlens", "grok-build", "Grok Build"):
+            self.assertEqual(kind_name(client), ("cursor", "Grok Build"), client)
+        self.assertEqual(kind_name("grok-something"), ("other", "grok-something"))
         self.assertEqual(kind_name("my-tool", "My Tool"), ("other", "My Tool"))
         self.assertEqual(kind_name("my-tool"), ("other", "my-tool"))
         self.assertIsNone(kind_name("", None))

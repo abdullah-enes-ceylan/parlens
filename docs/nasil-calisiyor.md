@@ -28,7 +28,7 @@ Son güncelleme: 4.1.0 (1 Ocak 2027)
 ## 1. Büyük resim
 
 ```
-Claude / Codex / Cursor ...          Tarayıcı
+Claude / Codex / Grok Build ...      Tarayıcı
         |                                |
         | MCP                            | http://127.0.0.1:8765
         v                                v
@@ -234,7 +234,7 @@ Hepsi birlikte en fazla 150.000 bayt. Fazlaysa en eskiler kısalır. Ajana ayrı
 | Komut | Ne yapar |
 |---|---|
 | `parlens init` | İlk kurulum: ayar dosyasını oluşturur, uygulamalara eklemeyi önerir |
-| `parlens connect` | Parlens'i uygulamalara ekler: `claude`, `claude-desktop`, `codex`, `cursor`, `agy` |
+| `parlens connect` | Parlens'i uygulamalara ekler: `claude`, `claude-desktop`, `codex`, `grok-build` (eski adı Cursor, `cursor` da olur), `agy` |
 | `parlens connect <uygulama> --remove` | Geri çıkarır |
 | `parlens doctor` | Her şey yerinde mi diye bakar. Sorun olunca ilk çalıştırılacak komut |
 | `parlens allow <klasör>` | Klasöre izin verir. Klasörsüz yazınca listeyi gösterir |
@@ -254,7 +254,7 @@ Hepsi birlikte en fazla 150.000 bayt. Fazlaysa en eskiler kısalır. Ajana ayrı
 
 `allow` ve `trust` hemen geçerli olur, yeniden başlatmak gerekmez.
 
-**`connect` arkada ne yapıyor?** Claude Code, Codex ve agy için onların kendi ekleme komutunu kullanır. Claude Desktop ve Cursor için ayar dosyalarını değiştirir. Parlens zaten ekliyse ikinci kez eklemez, diğer ayarlara dokunmaz. Sonrasında uygulamayı yeniden başlatman gerekir.
+**`connect` arkada ne yapıyor?** Claude Code, Codex ve agy için onların kendi ekleme komutunu kullanır. Claude Desktop ve Grok Build için ayar dosyalarını değiştirir. Parlens zaten ekliyse ikinci kez eklemez, diğer ayarlara dokunmaz. Sonrasında uygulamayı yeniden başlatman gerekir.
 
 **Kodda:** `cli.py`, `connect.py`, `service.py`, `shortcut.py`, `autostart.py`, `updates.py`.
 

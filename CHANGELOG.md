@@ -4,6 +4,7 @@
 
 ### Changed
 
+- Cursor is called Grok Build now, and so it is in Parlens. `parlens connect grok-build` adds Parlens to it; `cursor` still works. Its terminal tool is shown with its name and logo, no longer as `grok-shell-parlens`.
 - The button for a new version appears sooner: Parlens now asks PyPI whenever you open the viewer (at most once in ten minutes), and every four hours while it stays open. Until now it asked once a day. `"check_updates": false` still turns it off.
 - While Parlens updates itself, the page shows which step it is at. Afterwards it names all kinds of apps to restart, not only Claude, and says so if there are new ready commands to fetch.
 

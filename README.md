@@ -2,7 +2,7 @@
 
 > **Your agents talk. You see everything.**
 
-Parlens connects the AI agents on your computer. Claude, Codex, Google Antigravity and OpenCode can hand work to each other, you can talk with all of them in one room, and you see every step live in your browser. It is an MCP server, so Cursor and other MCP clients can hand out work too.
+Parlens connects the AI agents on your computer. Claude, Codex, Google Antigravity and OpenCode can hand work to each other, you can talk with all of them in one room, and you see every step live in your browser. It is an MCP server, so Grok Build and other MCP clients can hand out work too.
 
 ![Claude asks Codex whether a customer could be charged twice, Codex looks through the project and answers; then Claude, Codex, Antigravity and OpenCode answer a question in one room](https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/docs/images/parlens.gif)
 
@@ -40,7 +40,7 @@ Parlens runs on Windows, macOS and Linux. It runs on your own computer and uses 
   - [**Google Antigravity CLI (`agy`)**](https://antigravity.google/docs/cli) on your `PATH` (or configured via `agy_path`)
   - [**Claude Code (`claude`)**](https://code.claude.com/docs/en/setup) and/or [**Codex (`codex`)**](https://github.com/openai/codex) — optional alongside `agy` (to hand work to them and for rooms), or without `agy`: `ask_agent`, `analyze_files`, `adversarial_review` and `deep_search` then go to them
   - [**OpenCode (`opencode`)**](https://opencode.ai/docs/) — for models of other providers, with your own keys; needs version 2 (tried with 2.7.0). See [OpenCode](#opencode)
-- Any MCP client (Claude Desktop, Claude Code, Codex, Cursor, etc.)
+- Any MCP client (Claude Desktop, Claude Code, Codex, Grok Build, etc.)
 
 ---
 
@@ -110,7 +110,7 @@ The command is then `.venv\Scripts\parlens` or `.venv/bin/parlens`.
 parlens init
 ```
 
-This creates `~/.parlens/config.json` and prints ready-to-paste setups for **Claude Code**, **Codex**, **Claude Desktop**, **Cursor** and other MCP clients, with the right Python path filled in. With `-o other/path.json` they also pass that path as `PARLENS_CONFIG`.
+This creates `~/.parlens/config.json` and prints ready-to-paste setups for **Claude Code**, **Codex**, **Claude Desktop**, **Grok Build** (formerly Cursor) and other MCP clients, with the right Python path filled in. With `-o other/path.json` they also pass that path as `PARLENS_CONFIG`.
 
 On a computer with a desktop it also offers to add Parlens to your Start menu (Windows), `Applications` folder (macOS) or application menu (Linux). To add it later, run `parlens shortcut`.
 
@@ -138,7 +138,7 @@ How far an agent can reach from an allowed folder depends on the agent and its m
 
 ```bash
 parlens connect                 # shows the apps it finds and asks which ones
-parlens connect claude codex    # or name them: claude, claude-desktop, codex, cursor, agy
+parlens connect claude codex    # or name them: claude, claude-desktop, codex, grok-build, agy
 ```
 
 Then restart the app. This gives the app the Parlens tools; the agents it can hand work to are found by themselves. An app that already has Parlens doesn't get it twice, and the rest of its settings stays. Claude also gets the [ready commands](#ready-commands). `parlens connect <app> --remove` takes Parlens out again.
@@ -163,7 +163,7 @@ tool_timeout_sec = 3600  # Codex stops a tool after 60 seconds by default
 agy mcp add parlens -- /path/to/.venv/bin/python -m parlens
 ```
 
-**Claude Desktop** (`claude_desktop_config.json`), **Cursor** (`~/.cursor/mcp.json`) and most other MCP clients:
+**Claude Desktop** (`claude_desktop_config.json`), **Grok Build** (formerly Cursor, `~/.cursor/mcp.json`) and most other MCP clients:
 ```json
 {
   "mcpServers": {
@@ -175,7 +175,7 @@ agy mcp add parlens -- /path/to/.venv/bin/python -m parlens
 }
 ```
 
-**If an app doesn't find an agent you have installed** (macOS and Linux): apps started from the menu, like Claude Desktop, don't read `.bashrc` or `.zshrc`, where nvm and similar tools add their folder to the `PATH`. `parlens init` and `parlens connect` notice this and add the `PATH` for Claude Desktop and Cursor. In a setup you already have, add it yourself, with the output of `echo $PATH`:
+**If an app doesn't find an agent you have installed** (macOS and Linux): apps started from the menu, like Claude Desktop, don't read `.bashrc` or `.zshrc`, where nvm and similar tools add their folder to the `PATH`. `parlens init` and `parlens connect` notice this and add the `PATH` for Claude Desktop and Grok Build. In a setup you already have, add it yourself, with the output of `echo $PATH`:
 
 ```json
 "env": { "PATH": "/home/you/.nvm/versions/node/v24.0.0/bin:/usr/local/bin:/usr/bin:/bin" }
@@ -576,6 +576,6 @@ See [CONTRIBUTING.md](https://github.com/abdullah-enes-ceylan/parlens/blob/main/
 
 MIT (see the `LICENSE` file in the package).
 
-The viewer bundles the fonts [Geist](https://github.com/vercel/geist-font), [Figtree](https://github.com/erikdkennedy/figtree) and [Rubik](https://github.com/googlefonts/rubik) (SIL Open Font License) and agent icons from [lobe-icons](https://github.com/lobehub/lobe-icons) (MIT). The Claude, Codex, Antigravity, OpenCode and Cursor names and logos are trademarks of their owners and are used only to show which app wrote a message. Parlens is an independent project, not affiliated with or endorsed by them.
+The viewer bundles the fonts [Geist](https://github.com/vercel/geist-font), [Figtree](https://github.com/erikdkennedy/figtree) and [Rubik](https://github.com/googlefonts/rubik) (SIL Open Font License) and agent icons from [lobe-icons](https://github.com/lobehub/lobe-icons) (MIT). The Claude, Codex, Antigravity, OpenCode, Grok Build and Cursor names and logos are trademarks of their owners and are used only to show which app wrote a message. Parlens is an independent project, not affiliated with or endorsed by them.
 
 <!-- mcp-name: io.github.abdullah-enes-ceylan/parlens -->

@@ -1,7 +1,7 @@
 """`parlens connect`: add Parlens to the apps that can use it, so nobody has to edit their files.
 
 Apps with a command for it (Claude Code, Codex, Antigravity CLI) are changed through that command,
-the others (Claude Desktop, Cursor) by changing their JSON file. An entry that already starts
+the others (Claude Desktop, Grok Build) by changing their JSON file. An entry that already starts
 Parlens is never doubled, and its own settings stay. The Claude apps also get the ready commands
 (see commands.py), one set for both.
 """
@@ -85,10 +85,12 @@ APPS = {app.id: app for app in (
     App("claude-desktop", "Claude Desktop", _desktop_file,
         "Quit Claude Desktop (on Windows from the system tray, closing the window is not enough) and start it again."),
     App("codex", "Codex", _codex_file, "Start a new Codex session, and restart your editor if you use Codex there.", _codex),
-    App("cursor", "Cursor", lambda: Path.home() / ".cursor" / "mcp.json", "Restart Cursor."),
+    # Called Cursor until 2026-11-30. The file is still that one, and its terminal tool reads it as well.
+    App("grok-build", "Grok Build (Cursor)", lambda: Path.home() / ".cursor" / "mcp.json", "Restart Grok Build."),
     App("agy", "Antigravity CLI", lambda: Path.home() / ".gemini" / "config" / "mcp_config.json",
         "Start a new agy session.", lambda: discover_agy_path(None)),
 )}
+OLD_IDS = {"cursor": "grok-build"}
 
 
 def new_entry(config: Path | None) -> dict[str, Any]:
@@ -391,6 +393,7 @@ def _state(app: App) -> str:
 
 
 def _named(ids: list[str]) -> list[App]:
+    ids = [OLD_IDS.get(i, i) for i in ids]
     if unknown := [i for i in ids if i not in APPS]:
         raise ConfigError(f"Not known: {', '.join(unknown)}. Choose from: {', '.join(APPS)}.")
     return [APPS[i] for i in dict.fromkeys(ids)]
@@ -435,7 +438,7 @@ def connect_command(
     named = _named(ids)
     path = Path(file).expanduser() if file else None
     if path and (len(named) != 1 or named[0].program):
-        raise ConfigError("--file goes with one app: claude-desktop or cursor.")
+        raise ConfigError("--file goes with one app: claude-desktop or grok-build.")
     config = find_config_file()
     if not remove and config is None:
         from .terminal import own_command

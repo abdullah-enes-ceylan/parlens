@@ -328,7 +328,7 @@ def client_setup(python_exe: str, config: str | None, app_path: str | None = Non
             terminal_line(["agy", "mcp", "add", *(a for n in names for a in ("--env", n)), *start]),
         ),
         (
-            "Claude Desktop (claude_desktop_config.json), Cursor (~/.cursor/mcp.json) and most other MCP clients:",
+            "Claude Desktop (claude_desktop_config.json), Grok Build (~/.cursor/mcp.json) and most other MCP clients:",
             json.dumps({"mcpServers": {"parlens": app_entry}}, indent=2, ensure_ascii=False),
         ),
     ]
@@ -547,12 +547,12 @@ def main(argv: list[str] | None = None) -> int:
 
     from .connect import APPS
 
-    p_connect = sub.add_parser("connect", help="Add Parlens to an app: Claude Code, Claude Desktop, Codex, Cursor or Antigravity CLI.")
+    p_connect = sub.add_parser("connect", help="Add Parlens to an app: Claude Code, Claude Desktop, Codex, Grok Build or Antigravity CLI.")
     p_connect.add_argument("apps", nargs="*", metavar="app", help=f"{', '.join(APPS)} (default: ask).")
     p_connect.add_argument("--remove", action="store_true", help="Remove Parlens from the app instead.")
     p_connect.add_argument("-y", "--yes", action="store_true", help="Don't ask.")
     p_connect.add_argument("--no-commands", action="store_true", help="Don't add the ready commands (/parlens:review-plan ...) to Claude.")
-    p_connect.add_argument("--file", default=None, help="Config file to change (claude-desktop and cursor).")
+    p_connect.add_argument("--file", default=None, help="Config file to change (claude-desktop and grok-build).")
 
     p_autostart = sub.add_parser("autostart", help="Start the Parlens service when you log in.")
     p_autostart.add_argument("--remove", action="store_true", help="Turn it off again.")
