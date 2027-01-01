@@ -10,6 +10,22 @@ Parlens connects the AI agents on your computer. Claude, Codex, Google Antigravi
 
 **Why?** Each agent is good at something else, but none of them sees what the others do, and you carry the text from one window to the next. With Parlens every one of them can ask every other, they only read unless you allow more, and nothing happens where you can't see it.
 
+## Is it for you?
+
+**Yes, if**
+
+- you use two or more agents and keep copying text from one window to the next,
+- you want a second model to look at an important change or plan before you rely on it,
+- one agent's quota runs out in the middle of something and another one should go on,
+- or you let agents work for a long time and want to see what they are doing.
+
+**You don't need it, if**
+
+- you use one agent and are happy with it,
+- or your tasks are small. A second agent takes time and uses its own quota, and for a quick fix that isn't worth it.
+
+Two agents can also be wrong together. A second opinion may find what the first one missed, but it doesn't replace your tests.
+
 ## What you can do with it
 
 - **Let your agents hand work to each other.** Ask Claude to get a second opinion from Codex, or let Antigravity read a huge log so that Claude doesn't have to. There are ready-made tools for file analysis, critical reviews and searching a whole project.
