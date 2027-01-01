@@ -530,7 +530,7 @@ Then:
 
 1. If you use the Parlens service, restart it: `parlens service restart` (an update by Parlens itself has done that).
 2. Restart your MCP client — the app keeps running the old version until you do. Closing the window may not be enough: if the app has an icon in the system tray or the menu bar (Claude Desktop, for example), quit it there.
-3. If you use Claude, run `parlens connect claude` (or `claude-desktop`) once more: it renews the [ready commands](#ready-commands).
+3. If you use Claude, run `parlens connect claude` once more, or `parlens connect claude-desktop` if you have Parlens there: it renews the [ready commands](#ready-commands).
 
 `parlens doctor` shows whether the running service has the same version as the installed package. Your config, logs and rooms are kept.
 

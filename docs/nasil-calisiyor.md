@@ -186,7 +186,7 @@ Claude Code'da `/` yazıp seçersin. Sadece sen başlatabilirsin, Claude kendili
 
 Metinler iki yerde bulunur:
 
-- **Dosya olarak:** `~/.claude/commands/parlens/` klasöründe. `parlens connect claude` koyar.
+- **Dosya olarak:** `~/.claude/commands/parlens/` klasöründe. `parlens connect claude` koyar, Parlens Claude Desktop'a bağlıysa `parlens connect claude-desktop`.
 - **MCP üzerinden:** Bunu gösteren diğer uygulamalar için.
 
 Dosyaları elle değiştirme, `parlens connect` yeniden yazar. Kendi hâlini istiyorsan başka isimle bir üst klasöre kopyala.
@@ -370,7 +370,7 @@ Kod dosyalarının listesi [CONTRIBUTING.md](../CONTRIBUTING.md) içinde, ayarla
 | "is already changing files" | O klasörde başka bir ajan yazıyor. Bitmesini bekle ya da `plan` ile sor |
 | "No model is chosen for OpenCode" | Odada model seç ya da `opencode_model` ayarla |
 | Güncelledim ama eski sürüm görünüyor | Uygulamayı tamamen kapatıp aç, `parlens service restart` |
-| `/parlens:` komutları görünmüyor | `parlens connect claude`, sonra Claude'u yeniden başlat |
+| `/parlens:` komutları görünmüyor | `parlens connect claude` (Claude Desktop'a bağlıysa `claude-desktop`), sonra Claude'u yeniden başlat |
 
 ---
 

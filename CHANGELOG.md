@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Fixed
+
+- After an update Parlens names the right command for new ready commands: `parlens connect claude-desktop` if Parlens is connected there. `parlens connect claude`, which it always named, would also have added Parlens to Claude Code.
+
 ### Changed
 
 - Cursor is called Grok Build now, and so it is in Parlens. `parlens connect grok-build` adds Parlens to it; `cursor` still works. Its terminal tool is shown with its name and logo, no longer as `grok-shell-parlens`.

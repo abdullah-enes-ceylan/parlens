@@ -138,6 +138,18 @@ def connected_as(app: App, file: Path | None = None) -> tuple[str, dict[str, Any
     return next(((n, e) for n, e in _servers(app, file).items() if _starts_parlens(e)), None) if file else None
 
 
+def _has_parlens(app: App, file: Path | None = None) -> bool:
+    try:
+        return connected_as(app, file) is not None
+    except ConfigError:  # said elsewhere
+        return False
+
+
+def claude_app() -> str:
+    """The Claude that has Parlens. `connect` with this name renews the ready commands and changes nothing else."""
+    return next((i for i in CLAUDE_APPS if _has_parlens(APPS[i])), "claude")
+
+
 # --- Changing it ---------------------------------------------------------------------------
 
 def _call(app: App, *args: str, stdin: str | None = None) -> None:
@@ -423,13 +435,6 @@ def _choose(remove: bool, commands: bool) -> list[App] | None:
     if chosen in (["n"], ["no"], ["none"]):
         return None
     return _named(chosen)
-
-
-def _has_parlens(app: App, file: Path | None = None) -> bool:
-    try:
-        return connected_as(app, file) is not None
-    except ConfigError:  # said elsewhere
-        return False
 
 
 def connect_command(

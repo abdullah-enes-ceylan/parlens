@@ -513,7 +513,7 @@ class TestUpdates(unittest.TestCase):
         self.assertNotIn(["-m", "parlens", "service", "restart"], started)
         self.assertIn("parlens==3.5.2", out)  # it didn't help either: what the user can do
 
-    def _update(self, *args: str, have: str = "3.5.2", listed=("4.0.0",), rc: int = 0, after: str = "4.0.0", running: str | None = "3.5.2", live=()):
+    def _update(self, *args: str, have: str = "3.5.2", listed=("4.0.0",), rc: int = 0, after: str = "4.0.0", running: str | None = "3.5.2", live=(), commands: str = "none"):
         """Runs `parlens update` with stand-ins; gives back (exit code, what it printed, the programs it started)."""
         from parlens import updates
 
@@ -533,7 +533,7 @@ class TestUpdates(unittest.TestCase):
         with mock.patch("parlens.updates.load_config", return_value=BridgeConfig(log_dir=self.logs)), mock.patch("parlens.updates.__version__", have), \
              mock.patch("parlens.updates.ask_pypi", side_effect=listed if isinstance(listed, Exception) else None, return_value=None if isinstance(listed, Exception) else _listing(*listed)), \
              mock.patch("parlens.updates.installation", side_effect=lambda v: updates.Installation(["py", "-m", "pip", v], "parlens update")), \
-             _only_in("parlens.updates.subprocess", run=run), mock.patch("parlens.updates.commands_state", return_value="none"), \
+             _only_in("parlens.updates.subprocess", run=run), mock.patch("parlens.updates.commands_state", return_value=commands), \
              mock.patch("parlens.service.ServiceClient.health", return_value=health), contextlib.redirect_stdout(out):
             code = cli.main(["update", *args])
         return code, out.getvalue(), started
@@ -615,6 +615,11 @@ class TestUpdates(unittest.TestCase):
                 self.assertIn(said, run["text"])
                 self.assertEqual(out, "")
 
+    def test_the_terminal_names_the_right_claude(self) -> None:
+        with mock.patch("parlens.updates.claude_app", return_value="claude-desktop"):
+            self.assertNotIn("connect", self._update()[1])
+            self.assertRegex(self._update(commands="old")[1], r"ready commands in Claude: .*connect claude-desktop\n")
+
     def test_the_page_hears_which_step_it_is(self) -> None:
         from parlens import updates
 
@@ -635,11 +640,12 @@ class TestUpdates(unittest.TestCase):
     def test_the_page_hears_of_new_ready_commands(self) -> None:
         for state, commands, told in (("done", "old", True), ("done", "current", False), ("done", "none", False), ("working", "old", False)):
             (self.logs / "update-run.json").write_text(json.dumps({"state": state, "at": time.time()}), encoding="utf-8")
-            with mock.patch("parlens.updates.commands_state", return_value=commands), mock.patch("parlens.updates.ask_pypi", side_effect=OSError("offline")):
+            with mock.patch("parlens.updates.commands_state", return_value=commands), mock.patch("parlens.updates.ask_pypi", side_effect=OSError("offline")), \
+                 mock.patch("parlens.updates.claude_app", return_value="claude-desktop"):
                 said = self._board().snapshot()["connect"]
             self.assertEqual(bool(said), told, (state, commands))
             if said:
-                self.assertIn("connect claude", said)
+                self.assertTrue(said.endswith("connect claude-desktop"), said)
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_the_page_follows_the_steps(self) -> None:
@@ -3115,6 +3121,22 @@ class TestConnect(unittest.TestCase):
             mac.mkdir(parents=True)
             self.assertEqual(_desktop_file(), mac / name)
         self.assertEqual(self._run("codex", "--file", "x")[0], 2)
+
+    def test_which_claude_gets_new_commands(self) -> None:
+        from parlens.connect import claude_app
+
+        desktop = self._desktop()
+        self.assertEqual(claude_app(), "claude")  # by hand, or in a way nobody knows
+        self.assertEqual(self._run("claude-desktop", "--yes", "--no-commands")[0], 0)
+        self.assertEqual(claude_app(), "claude-desktop")  # `connect claude` would add Parlens to an app that doesn't have it
+        before = desktop.read_bytes()
+        rc, out = self._run(claude_app(), "--yes")
+        self.assertEqual((rc, tuple(self._commands())), (0, self.NAMES), out)
+        self.assertEqual((desktop.read_bytes(), self.files["claude"].exists()), (before, False))  # only the commands are new
+        self._run("claude", "--yes")
+        self.assertEqual(claude_app(), "claude")
+        self.files["claude"].write_text("{", encoding="utf-8")  # it can't be read: no reason to fail
+        self.assertEqual(claude_app(), "claude-desktop")
 
     def test_the_old_and_the_new_name_of_an_app(self) -> None:
         self.files["cursor"].parent.mkdir()

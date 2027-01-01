@@ -37,6 +37,7 @@ from . import __version__
 from .backends import BridgeError
 from .commands import commands_state
 from .config import IS_WINDOWS, BridgeConfig, find_program, load_config
+from .connect import claude_app
 from .filelock import file_lock
 from .live import LiveBoard, _read_with_retry, _replace_with_retry
 from .processes import NESTED_ENV
@@ -277,7 +278,7 @@ class UpdateBoard:
         new_commands = run is not None and run["state"] == "done" and commands_state() == "old"
         nothing = {
             "current": __version__, "newer": None, "can": False, "command": None, "asking": False, "run": run,
-            "connect": own_command("connect", "claude") if new_commands else None,
+            "connect": own_command("connect", claude_app()) if new_commands else None,
         }
         if not self._enabled or installation(__version__).own:
             return nothing
@@ -422,5 +423,5 @@ def _update(cfg: BridgeConfig, now: bool, tell: Callable[..., None]) -> int:
     print("\nRestart the apps that use Parlens (Claude, Codex, Antigravity and so on): until then they keep the old version.")
     print("Closing the window may not be enough: if an app has an icon in the system tray or the menu bar, quit it there.")
     if commands_state() != "none":
-        print(f"For the newest ready commands in Claude: {own_command('connect', 'claude')}")
+        print(f"For the newest ready commands in Claude: {own_command('connect', claude_app())}")
     return rc
