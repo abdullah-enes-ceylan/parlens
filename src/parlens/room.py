@@ -32,11 +32,11 @@ from .backends import (
 )
 from .caller import UNKNOWN_NAME, describe_client
 from .config import BridgeConfig
+from .decisions import FILE as DECISIONS_FILE, Decisions, known_then, notes as decision_notes, read_reply
 from .live import _ends_with_newline, _read_with_retry, _replace_with_retry
 from .notify import done_text, question_text
-from .questions import find_question
 from .room_agents import DEFAULT_MEMBERS, MODE_ORDER, ROOM_AGENTS, RoomSettings, resolve_targets, room_members
-from .room_context import CONTEXT_NOTE_STATUSES, coordination_notes, label_code, transcript
+from .room_context import CONTEXT_NOTE_STATUSES, TRANSCRIPT_HEAD, coordination_notes, label_code, transcript
 from .runner import ALLOWED_MODES, CANCELLED_TEXT, AgyRunner
 
 log = logging.getLogger("parlens.room")
@@ -101,6 +101,8 @@ class RoomManager:
         self.config = config
         self.runner = runner
         self.settings = RoomSettings(config, runner)
+        self.decisions = Decisions(config.log_dir)
+        self._deciding = threading.Lock()
         self.rooms_dir = config.log_dir / "rooms"
         self.rooms_dir.mkdir(parents=True, exist_ok=True)
         self.index_path = self.rooms_dir / "index.json"
@@ -489,7 +491,16 @@ class RoomManager:
         meta["live"] = self.live_snapshot(room_id, members)
         meta["agents"] = self.settings.agents_from_meta(meta)
         meta["questions"] = self._open_questions(meta, members)
+        meta["decisions"] = self._read_decisions(meta["folder"])
         return meta
+
+    def _read_decisions(self, folder: str) -> list[str] | None:
+        """None if they can't be read, or no longer may be."""
+        try:
+            path = Path(folder).resolve(strict=True)
+            return self.decisions.read(path) if self.runner.folder_allowed(path) else None
+        except (OSError, RuntimeError):
+            return None
 
     def _open_questions(self, meta: dict[str, Any], members: list[str]) -> dict[str, str]:
         """Those that can be answered: see _track_question."""
@@ -587,6 +598,59 @@ class RoomManager:
         if sender and rec.get("question"):
             waiting[sender] = rec["id"]
         meta["questions"] = waiting
+
+    def _tell_decisions(self, room_id: str, agent: str, told: list[str]) -> None:
+        """Note which decisions this agent knows now."""
+        with self._lock:
+            index = self._load_index()
+            if room_id in index:
+                known = index[room_id].get("decisions_told")
+                if not isinstance(known, dict):
+                    known = index[room_id]["decisions_told"] = {}
+                if known.get(agent) != told:
+                    known[agent] = told
+                    self._save_index(index)
+
+    def _write_decisions(self, room_id: str, agent: str, decided: list[str], since: int, last_seq: int) -> list[str]:
+        """Add what the agent wrote down at the end of a turn that read the messages after `since`.
+
+        Several agents that got the same message would each write the same decision, in words of their own, so
+        only the first one's counts, unless this agent also had a message of its own to answer."""
+        asked = [
+            m for m in self.get_messages(room_id, since)
+            if m["_seq"] <= last_seq and m.get("sender") == "user" and agent in (m.get("targets") or [])
+        ]
+        shared = [str(m.get("id")) for m in asked if len(m["targets"]) > 1]
+        with self._deciding:
+            meta = self.get_room(room_id)
+            done = meta.get("decided_for") or []
+            if shared and len(shared) == len(asked) and all(i in done for i in shared):
+                return []
+            written = self.decisions.add(self.runner.check_folder(meta["folder"]), decided, AGENT_NAMES[agent])
+            if shared:
+                try:
+                    self._note_decided(room_id, shared)
+                except (BridgeError, OSError) as e:  # then another agent may write it too
+                    log.warning("room %s: could not note what was decided: %s", room_id, e)
+        return written
+
+    def _note_decided(self, room_id: str, messages: list[str]) -> None:
+        with self._lock:
+            index = self._load_index()
+            if room_id in index:
+                done = index[room_id].get("decided_for") or []
+                index[room_id]["decided_for"] = [*(i for i in done if i not in messages), *messages][-20:]
+                self._save_index(index)
+
+    def remove_decision(self, room_id: str, message_id: str, number: Any) -> dict[str, Any]:
+        """The user takes back a decision that an agent wrote with this message."""
+        meta = self.get_room(room_id)
+        written = next((m for m in self.get_messages(room_id) if m.get("id") == message_id), {}).get("decisions") or []
+        if type(number) is not int or not 0 <= number < len(written):
+            raise BridgeError("There is no such decision.")
+        self.decisions.remove(self.runner.check_folder(meta["folder"]), written[number])
+        self._notify()
+        return {"decisions": self._read_decisions(meta["folder"])}
 
     def _close_question(self, room_id: str, agent: str) -> None:
         """The lock must be held."""
@@ -795,21 +859,25 @@ class RoomManager:
         since_seq: int = 0,
         limit: int = 14,
         upto_seq: int | None = None,
+        decisions: tuple[list[str], list[str] | None] | None = None,
     ) -> tuple[str, int]:
         """Build the prompt for an agent turn and return (prompt, last_seq_included).
 
         Messages after `upto_seq` are left out: the agent's next turn gets them. `since_seq`:
-        see transcript()."""
+        see transcript(); `decisions`: those of the project, and what the agent knows of them."""
         with self._lock:
             meta = self._load_index().get(room_id) or {}
         members = room_members(meta)
         all_msgs = [m for m in self.get_messages(room_id) if upto_seq is None or m["_seq"] <= upto_seq]
         last_seq = all_msgs[-1]["_seq"] if all_msgs else 0
-        code = label_code(str(m.get("text") or "") for m in all_msgs)
+        code = label_code([*(str(m.get("text") or "") for m in all_msgs), *(decisions[0] if decisions else ())])
         lines = transcript(all_msgs, members, for_agent, own_sender, code, since_seq, limit)
         agent = next((a for a, info in ROOM_AGENTS.items() if info.sender == own_sender), None)
         if agent is not None:
             lines += coordination_notes(*self._others_at_work(room_id, agent, last_seq), all_msgs, code, self._open_questions(meta, members))
+        if decisions and (decided := decision_notes(*decisions, code)):
+            at = len(lines) if since_seq > 0 else lines.index(TRANSCRIPT_HEAD) - 1
+            lines[at:at] = ["", *decided]
         return "\n".join(lines), last_seq
 
     def _others_at_work(
@@ -965,11 +1033,17 @@ class RoomManager:
             session = meta.get(session_field)
             since = int(meta.get(seen_field) or 0) if session else 0
 
-            def _attempt(session: str | None, since_seq: int) -> tuple[AgentOutcome, int]:
+            def _attempt(session: str | None, since_seq: int) -> tuple[AgentOutcome, int, list[str]]:
                 if cancel_ev.is_set():
                     raise BridgeError(CANCELLED_TEXT)
+                known = meta.get("decisions_told")
+                told = known.get(agent) if since_seq > 0 and isinstance(known, dict) else None
+                now = self._read_decisions(meta["folder"])
+                if now is None:  # it can't be read: nothing has changed for the agent
+                    now = told or []
                 prompt, included_seq = self._build_room_context(
-                    room_id, for_agent=name, own_sender=sender, since_seq=since_seq, upto_seq=upto
+                    room_id, for_agent=name, own_sender=sender, since_seq=since_seq, upto_seq=upto,
+                    decisions=(now, told),
                 )
                 job_id = self.runner.start_job(
                     prompt=prompt,
@@ -986,7 +1060,7 @@ class RoomManager:
                 if cancel_ev.is_set():  # Stop came while the job was being started
                     self.runner.cancel_job(job_id)
                 try:
-                    return self.runner.wait_job(job_id), included_seq
+                    return self.runner.wait_job(job_id), included_seq, known_then(now, told)
                 finally:
                     with self._lock:
                         self._jobs.pop((room_id, agent), None)
@@ -995,7 +1069,7 @@ class RoomManager:
                 return  # a queued message was already read by the turn that just ended
             ran = True
             try:
-                end, last_seq = _attempt(session, since)
+                end, last_seq, told = _attempt(session, since)
             except BridgeError as first_err:
                 if not session or not self.runner.backends[agent].session_missing(str(first_err)):
                     raise
@@ -1003,10 +1077,17 @@ class RoomManager:
                 # (Other failures keep it; resetting it would lose the agent's memory.)
                 log.warning("room %s: %s session %s not found, starting a fresh one", room_id, agent, session)
                 self._update_room_meta(room_id, **{session_field: None, seen_field: 0})
-                end, last_seq = _attempt(None, 0)
+                end, last_seq, told = _attempt(None, 0)
             if end.session:
                 self._update_room_meta(room_id, **{session_field: end.session, seen_field: last_seq})
-            question = find_question(end.text or "")
+            question, decided = read_reply(end.text or "")
+            written: list[str] = []
+            not_written = ""
+            if decided:
+                try:
+                    written = self._write_decisions(room_id, agent, decided, since, last_seq)
+                except (BridgeError, OSError) as e:
+                    not_written = f"What {name} wanted to add to {DECISIONS_FILE} was not written: {e}"
             with self._lock:
                 goes_on = bool(self._queued.get(room_id, {}).get(agent))  # its next turn closes the question at once
             self._append_message(room_id, {
@@ -1017,7 +1098,14 @@ class RoomManager:
                 **({"tokens": end.tokens} if end.tokens else {}),
                 **({"files": end.files} if end.files else {}),
                 **({"question": question} if question else {}),
+                **({"decisions": written} if decided and not not_written else {}),
             })
+            try:
+                self._tell_decisions(room_id, agent, told + written)
+            except (BridgeError, OSError) as e:  # then it is told once more
+                log.warning("room %s: could not note the decisions that %s knows: %s", room_id, agent, e)
+            if not_written:
+                self._append_message(room_id, {"sender": "system", "status": "WARNING", "text": not_written})
             if end.note:
                 self._append_message(room_id, {"sender": "system", "status": "WARNING", "text": end.note})
         except Exception as e:

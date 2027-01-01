@@ -232,13 +232,21 @@ Hepsi birlikte en fazla 150.000 bayt. Fazlaysa en eskiler kısalır. Ajana ayrı
 - Ajanlar bu kuralı odadaki ilk turlarında öğrenir. Bu özellikten önce başlamış bir odada ajan soru düğmesi çıkarmayabilir.
 - Oda dışında (`ask_agent` gibi) düğme yoktur: soran uygulama ajanın sorusunu zaten okur ve sana kendisi sorar.
 
+**Kararlar:** Odada "bundan sonra hep SQLite" gibi bir şey dersen, ajan bunu cevabının sonuna karar olarak yazar. Parlens de projenin klasöründeki `DECISIONS.md` dosyasına ekler.
+
+- Dosyaya ajanlar değil, Parlens yazar, sırayla. Salt okunur bir ajan da bu yolla karar ekleyebilir, projede başka bir şeyi değiştiremez.
+- Mesajın altında ne yazıldığı görünür, **Sil** o satırı dosyadan çıkarır. Dosyayı elle de değiştirebilirsin.
+- Her ajan kararları bir kez alır: ilk turunda hepsini, sonra sadece eklenen ve silinenleri. Dosya projede durduğu için aynı klasördeki diğer odalar da görür.
+- `@all` ile söylediğin bir kararı her ajan kendi cümlesiyle yazardı. O yüzden aynı mesajdan sadece ilk yazanın kararı alınır.
+- Bir cevapta en fazla 5 karar, her biri en fazla 300 karakter. Ajanlara dosyanın son 50 maddesi gider.
+
 **Durdur:** Bir ajanı ya da hepsini durdurabilirsin. O ana kadar yazdığı "yarım" işaretiyle kalır, bekleyen mesajları da silinir.
 
 **Ayar değişikliği:** Ajana tıklayıp model, seviye ya da modu değiştirirsen sonraki turundan itibaren geçerli olur ve odaya küçük bir not düşer.
 
 **Parlens bir tur sırasında zorla kapanırsa:** `open-turns.json` kimin cevabının eksik kaldığını tutar. Servis yeniden açılınca odaya bununla ilgili not yazar.
 
-**Kodda:** `questions.py` (soru biçimi ve kuralı), `room.py` (mesajlar ve sıra), `room_agents.py` (kime, hangi ayarla), `room_context.py` (ajanın okuduğu metin).
+**Kodda:** `questions.py` (soru biçimi ve kuralı), `decisions.py` (kararlar), `room.py` (mesajlar ve sıra), `room_agents.py` (kime, hangi ayarla), `room_context.py` (ajanın okuduğu metin).
 
 ## 9. Terminal komutları
 

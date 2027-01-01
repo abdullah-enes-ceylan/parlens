@@ -26,27 +26,39 @@ Which database should it be?
 - Use PostgreSQL
 ```"""
 
-_BLOCK = re.compile(r"(?:^|\n)```question[ \t]*\n((?:(?!```)[^\n]*\n)+)```\s*\Z")
+_BLOCK = r"(?:^|\n)```%s[ \t]*\n((?:(?!```)[^\n]*\n)+)```\s*\Z"
 # Printable for Python, but nobody sees them.
 _UNSEEN = re.compile("[\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u2800\u3164\ufe00-\ufe0f\uffa0\U000e0100-\U000e01ef]")
 _OPTION = re.compile(r"(?:[-*]|\d[.)])[ \t]+(.+)")
 
 
+def visible(text: str) -> bool:
+    """Whether the user sees every sign of it."""
+    return text.isprintable() and not _UNSEEN.search(text)
+
+
+def last_block(text: str, kind: str) -> tuple[str, str] | None:
+    """(what is before it, what is in it) if the text ends with a code block that is marked `kind`."""
+    text = text.replace("\r\n", "\n")
+    found = re.search(_BLOCK % kind, text)
+    # An odd number of fences before it: the text only shows something that has such a block.
+    if not found or "```" in found[1] or len(re.findall(r"^[ ]{0,3}```", text[:found.start()], re.M)) % 2:
+        return None
+    return text[:found.start()], found[1]
+
+
 def find_question(text: str) -> dict[str, object] | None:
     """{"text", "options"} if the reply ends with a question in exactly this form."""
-    found = _BLOCK.search(text.replace("\r\n", "\n"))
-    if not found:
-        return None
-    lines = [line.strip() for line in found[1].split("\n") if line.strip()]
-    fences = re.findall(r"^[ ]{0,3}```", text.replace("\r\n", "\n")[:found.start()], re.M)
-    if len(lines) < 3 or "```" in found[1] or len(fences) % 2:  # the last: it only shows a text that has such a block
+    found = last_block(text, "question")
+    lines = [line.strip() for line in found[1].split("\n") if line.strip()] if found else []
+    if len(lines) < 3:
         return None
     question, *rest = lines
     options = [m[1].strip() for m in map(_OPTION.fullmatch, rest) if m]
     if (
         len(options) != len(rest) or not 2 <= len(options) <= MAX_OPTIONS or len(set(options)) != len(options)
         or _OPTION.fullmatch(question) or len(question) > MAX_QUESTION or any(len(o) > MAX_OPTION for o in options)
-        or not all(part.isprintable() and not _UNSEEN.search(part) for part in (question, *options))
+        or not all(visible(part) for part in (question, *options))
     ):
         return None
     return {"text": question, "options": options}

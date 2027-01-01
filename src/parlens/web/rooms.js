@@ -437,8 +437,19 @@ async function openRoom(id) {
 
 // A question of an agent (questions.py). The words are the agent's, so it stands in its message, and a
 // button shows exactly what it sends. Only the newest one of an agent can be answered.
-function textBeforeQuestion(m) {
-  return m.question ? m.text.slice(0, m.text.lastIndexOf("```question")).trimEnd() : m.text;
+// Without the blocks at its end that are shown in another way.
+function textShown(m) {
+  const at = [m.question && "```question", m.decisions && "```decision"].filter(Boolean).map(b => m.text.lastIndexOf(b)).filter(n => n >= 0);
+  return at.length ? m.text.slice(0, Math.min(...at)).trimEnd() : m.text;
+}
+// What an agent wrote to DECISIONS.md with this message (decisions.py). The user can take it back.
+function decisionsHtml(m) {
+  const now = state.roomMeta && state.roomMeta.decisions, there = d => !now || now.includes(d);  // none: it can't be read right now
+  const plain = d => escHtml(d.replace(/ \([^()]*, \d{4}-\d\d-\d\d\)$/, ""));  // who and when stands above the message
+  return (m.decisions || []).map((d, i) => there(d)
+    ? `<div class="room-decision"><span><b>${escHtml(t("roomDecided"))}</b> ${plain(d)}</span>
+        <button class="btn" data-act="undecide" data-msg="${escHtml(m.id)}" data-index="${i}" title="${escHtml(t("roomUndecideTip"))}">${escHtml(t("roomUndecide"))}</button></div>`
+    : `<div class="room-decision gone"><span><b>${escHtml(t("roomUndecided"))}</b> <s>${plain(d)}</s></span></div>`).join("");
 }
 function questionHtml(m, agent) {
   const q = m.question;
@@ -464,13 +475,21 @@ async function answerQuestion(btn) {
   renderRoomFeed(!error);
 }
 
+async function undecide(btn) {
+  btn.disabled = true;
+  const { error } = await post(roomPath(state.selectedRoom, "decision"), { message: btn.dataset.msg, remove: Number(btn.dataset.index) });
+  if (error) { notify(error); btn.disabled = false; }
+  await loadRoomMessages();
+  renderRoomFeed(false);
+}
+
 let roomFeedSig = "";
 function roomFeedSignature() {
   const last = state.roomMessages[state.roomMessages.length - 1];
   return [
     state.selectedRoom, state.lang, state.roomMessages.length, state.roomsAvailable ? 1 : 0,
     last ? last._seq : 0, JSON.stringify(state.roomBusy),
-    JSON.stringify((state.roomMeta && state.roomMeta.queued) || {}), JSON.stringify((state.roomMeta && state.roomMeta.questions) || {}), state.find.room,
+    JSON.stringify((state.roomMeta && state.roomMeta.queued) || {}), JSON.stringify((state.roomMeta && state.roomMeta.questions) || {}), JSON.stringify(state.roomMeta && state.roomMeta.decisions), state.find.room,
   ].join("|");
 }
 
@@ -565,7 +584,7 @@ function renderRoomFeedDom() {
     parts.push(messageHtml({
       cls: mine ? "side-r msg-me from-other" : `side-l from-${kind}`, mark: roleMark(guest ? "caller" : "agent", kind),
       name: escHtml(roomSender(m)), ts: m.ts, facts, flags, info, infoKey: key,
-      copy: "copy-room", seq: m._seq, body: cachedMarkdown(m, textBeforeQuestion(m)) + questionHtml(m, agent), files: filesHtml(m.files),
+      copy: "copy-room", seq: m._seq, body: cachedMarkdown(m, textShown(m)) + decisionsHtml(m) + questionHtml(m, agent), files: filesHtml(m.files),
     }));
   }
   for (const id of working) {

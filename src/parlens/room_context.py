@@ -19,6 +19,7 @@ from .room_agents import DEFAULT_MEMBERS, ROOM_AGENTS
 # Error notices are included in agent context, but only this many characters of them.
 SYSTEM_NOTE_CHARS = 300
 HISTORY_CHARS = 2500  # per message, for older history an agent gets on its first turn
+TRANSCRIPT_HEAD = "Recent room transcript:"
 CONTEXT_BYTES = 150_000  # all messages in one prompt; agy takes 180,000 bytes in total
 MIN_PART_BYTES = 1_000  # a shorter beginning of a message is of no use
 # Told to every agent with the transcript, so it doesn't act on a request meant for the other.
@@ -117,7 +118,7 @@ def transcript(
             CODE_RULE.format(code=code),
             QUESTION_RULE,
             "",
-            "Recent room transcript:",
+            TRANSCRIPT_HEAD,
         ]
     # What the agent has to answer goes in full: everything new to it or, on its first
     # turn, everything from the user's last message on. Newest first, so that if it is too

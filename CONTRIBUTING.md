@@ -68,6 +68,7 @@ parlens service stop
 | `processes.py`, `live.py` | Agents end with Parlens and can't start each other in circles; what every Parlens process is doing right now. |
 | `room.py` | Rooms: the messages, and whose turn it is. |
 | `room_agents.py` | The agents of a room: whom a message is for, their model, effort and mode. |
+| `decisions.py` | `DECISIONS.md` of a project: how agents have something written to it, and what each of them is told. |
 | `questions.py` | The form in which an agent of a room asks the user something, and what the agents are told about it. |
 | `room_context.py` | What an agent of a room gets to read. |
 | `service.py` | The background service with the viewer and the rooms. |

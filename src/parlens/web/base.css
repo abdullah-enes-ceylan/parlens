@@ -448,6 +448,10 @@
   .room-panel.active { display: flex; }
   .agent-bar { flex-shrink: 0; }
   .agent-bar:not(:has(.room-settings:not([hidden]))) { display: none; }
+  .room-decision { margin-top: 10px; padding: 8px 12px; border: 1px solid var(--border-strong); border-radius: var(--radius); display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .room-decision span { min-width: 0; overflow-wrap: anywhere; }
+  .room-decision .btn { flex-shrink: 0; border: 1px solid var(--border-strong); }
+  .room-decision.gone { color: var(--muted); }
   .room-question { margin-top: 12px; padding: 12px 14px; border: 1px solid var(--border-strong); border-radius: var(--radius); color: var(--muted); }
   .room-question.open { border-color: var(--focus); color: var(--text); }
   .rq-who { font-size: 13px; color: var(--muted); }

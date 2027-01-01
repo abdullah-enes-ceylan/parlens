@@ -624,6 +624,18 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             except Exception as e:
                 self._send_error(e, 409 if getattr(e, "code", None) == "question_closed" else 400)
             return
+        if path.startswith("/api/rooms/") and path.endswith("/decision"):
+            rm = self.server.room_mgr
+            if not rm:
+                self._send_error("Room manager unavailable", 503, code="rooms_unavailable")
+                return
+            room_id = urllib.parse.unquote(path[len("/api/rooms/") : -len("/decision")])
+            body = self._read_json_body()
+            try:
+                self._send_json(rm.remove_decision(room_id, str(body.get("message") or ""), body.get("remove")))
+            except Exception as e:
+                self._send_error(e, 409 if getattr(e, "code", None) == "decision_gone" else 400)
+            return
         if path.startswith("/api/rooms/") and path.endswith("/members"):
             rm = self.server.room_mgr
             if not rm:

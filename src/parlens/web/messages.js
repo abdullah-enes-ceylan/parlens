@@ -199,6 +199,7 @@ const CARD_ACTIONS = {
   "permission": btn => answerPermission(btn),
   "stop-agent": btn => stopRoom(btn, { agent: btn.dataset.agent }),
   "answer": btn => answerQuestion(btn),
+  "undecide": btn => undecide(btn),
 };
 
 function copyMessage(btn, messages) {
