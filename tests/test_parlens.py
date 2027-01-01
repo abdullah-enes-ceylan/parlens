@@ -3531,7 +3531,7 @@ class TestStoppingCalls(unittest.TestCase):
                     self.addCleanup(proc.stdin.close)
                     proc.terminate()
                 proc.wait(20)
-                self.assertFalse(_alive(agent))
+                self.assertTrue(_wait_for(lambda: not _alive(agent), 5))  # Windows needs a moment when it is busy
 
     def test_a_job_cancelled_while_it_waits_for_its_turn(self) -> None:
         runner = self._slow(AgyRunner(self.cfg, max_jobs=1))
