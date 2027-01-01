@@ -8,7 +8,7 @@ from mcp.server.mcpserver import MCPServer
 from pydantic import Field
 
 from .backends import AGENT_NAMES
-from .commands import ANY_AGENT, REVIEW_CHANGES, REVIEW_PLAN, ask_others_text, review_text
+from .commands import ANY_AGENT, REVIEW_CHANGES, REVIEW_PLAN, ask_others_text, debate_text, review_text
 
 AgentOrNote = Annotated[str, Field(description=f"Who does it: {ANY_AGENT}. Or a note, in quotes")]
 
@@ -46,3 +46,7 @@ def add_commands(mcp: MCPServer, agents: list[str]) -> None:
     @mcp.prompt(title="Ask the others", description="Puts the question at hand to the other agents at once and compares their answers")
     def ask_others() -> str:
         return ask_others_text()
+
+    @mcp.prompt(title="Let them debate", description="The other agents answer the question at hand, then look for errors in each other's answers (about twice the quota)")
+    def debate() -> str:
+        return debate_text()

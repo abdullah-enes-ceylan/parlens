@@ -168,8 +168,11 @@ Claude Code'da `/` yazıp seçersin. Sadece sen başlatabilirsin, Claude kendili
 | `/parlens:review-plan` | Kod yazılmadan önce başka bir ajan planı kontrol eder | `adversarial_review` |
 | `/parlens:review-changes` | Başka bir ajan git değişikliklerini inceler | `adversarial_review` (`changes=auto`) |
 | `/parlens:ask-others` | Konuştuğunuz soru diğer ajanların hepsine gider, cevaplar karşılaştırılır | `ask_agents` |
+| `/parlens:debate` | Ajanlar soruyu cevaplar, sonra birbirlerinin cevabında hata arar. Sonunda kim haklıydı, ne açık kaldı anlatılır | `ask_agents`, iki kez |
 
-İlk ikisinin yanına ajan ve not yazabilirsin: `/parlens:review-plan codex girişe dikkat et`. `ask-others` her zaman hepsine sorar, yanına sadece soru ya da not yazılır.
+İlk ikisinin yanına ajan ve not yazabilirsin: `/parlens:review-plan codex girişe dikkat et`. `ask-others` ve `debate` her zaman hepsine sorar, yanına sadece soru ya da not yazılır.
+
+**Tartışma nasıl ilerler?** İkinci turda cevaplar adsız gider: A, B, C. Ajan hangisinin kimin olduğunu bilmez, kendi cevabını da tanımaz. İlk turda herkes anlaşırsa ikinci tur yapılmaz. Tek ajan cevap verebildiyse Claude kendi görüşünü karşısına koyar. Normal sorunun yaklaşık iki katı kota harcar.
 
 **Arkada ne oluyor?** Komut aslında hazır bir **metin**. Sen o uzun isteği elle yazmışsın gibi Claude'a gider: hangi aracı çağıracak, ne verecek, sonra ne yapacak. İnceleme komutlarında Claude her bulguyu kendisi kontrol eder ve sen demeden bir şey değiştirmez.
 

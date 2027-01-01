@@ -326,10 +326,11 @@ Some requests are ready to pick. In Claude Code, in the terminal or in the Code 
 | `/parlens:review-plan` | Another agent checks the plan you are working on against the project, before any code is written. |
 | `/parlens:review-changes` | Another agent reviews your git changes, see [below](#reviewing-your-changes). |
 | `/parlens:ask-others` | The other agents all get the question you are discussing, and their answers are compared. Needs two or more agents. |
+| `/parlens:debate` | The other agents answer the question, then each of them looks for errors in all the answers, without knowing whose they are. In the end you hear who was right, and what stays open. Uses about twice the quota of `ask-others`; if they agree at once, the second round is left out. |
 
 After a review the app you use checks each finding itself and changes nothing until you say so. You can add an agent and a note: `/parlens:review-plan codex look at the login`. Only you start these commands, Claude doesn't by itself.
 
-`parlens connect claude` and `parlens connect claude-desktop` add them, as three files in `~/.claude/commands/parlens`; `--no-commands` leaves them out. If you added Parlens earlier or by hand and don't have them, run the command once more. It writes the three files anew when a new version changes them, so to change a command, copy its file under another name into the folder above.
+`parlens connect claude` and `parlens connect claude-desktop` add them, as files in `~/.claude/commands/parlens`; `--no-commands` leaves them out. If you added Parlens earlier or by hand and don't have them, run the command once more. It writes the files anew when a new version changes them, so to change a command, copy its file under another name into the folder above.
 
 Other apps get the same requests as MCP prompts, if they show those. In the terminal, Claude Code lists them too, as `/mcp__parlens__review_plan` and so on; of what you write after these, it passes on only the first word, unless it is in quotes. You can always ask in your own words instead.
 

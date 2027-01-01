@@ -3030,7 +3030,7 @@ class TestConnect(unittest.TestCase):
             self.assertEqual(_desktop_file(), mac / name)
         self.assertEqual(self._run("codex", "--file", "x")[0], 2)
 
-    NAMES = ("ask-others", "review-changes", "review-plan")
+    NAMES = ("ask-others", "debate", "review-changes", "review-plan")
 
     def _commands(self, root: Path | None = None) -> dict[str, str]:
         folder = (root or self.home / ".claude") / "commands" / "parlens"
@@ -3082,7 +3082,7 @@ class TestConnect(unittest.TestCase):
                 self.assertEqual(keys["disable-model-invocation"], "true")  # else Claude spends the others' quota by itself
                 json.loads(keys["description"]), json.loads(keys["argument-hint"])  # quoted, so it is valid YAML
                 self.assertEqual(body.count("$ARGUMENTS"), 1)
-                self.assertIn("`ask_agents`" if name == "ask-others" else "`adversarial_review`", body)
+                self.assertIn("`ask_agents`" if name in ("ask-others", "debate") else "`adversarial_review`", body)
                 self.assertTrue(body.rstrip().endswith("if I have written nothing yet, in English."))
         self.assertIn("one that isn't you", self._commands()["review-plan"])
 
@@ -4845,11 +4845,11 @@ class TestReadyCommands(unittest.TestCase):
 
     def test_which_commands_there_are(self) -> None:
         found = self._ask(self._server("agy", "claude", "codex"))
-        self.assertEqual(list(found), ["review_plan", "review_changes", "ask_others"])
+        self.assertEqual(list(found), ["review_plan", "review_changes", "ask_others", "debate"])
         for name, prompt in found.items():
             self.assertTrue(prompt.title and prompt.description, name)
             args = [(a.name, bool(a.required), bool(a.description)) for a in prompt.arguments or []]
-            self.assertEqual(args, [] if name == "ask_others" else [("agent", False, True)])
+            self.assertEqual(args, [] if name in ("ask_others", "debate") else [("agent", False, True)])
         self.assertEqual(list(self._ask(self._server("claude"))), ["review_plan", "review_changes"])  # nobody else to ask
         self.assertEqual(self._ask(self._server()), {})
         with mock.patch.dict(os.environ, {"PARLENS_NESTED": "1"}):  # an agent of ours can't hand out work
@@ -4888,6 +4888,24 @@ class TestReadyCommands(unittest.TestCase):
         readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
         self.assertEqual(re.findall(r"^<!-- mcp-name: (\S+) -->$", readme, re.M), ["io.github.abdullah-enes-ceylan/parlens"])
 
+    def test_a_debate_has_two_rounds(self) -> None:
+        text = self._ask(self._server("agy", "claude"), "debate")
+        first, second = text.split("Round 2:")
+        # A model in Claude Code's plan mode can only use the tool that always reads.
+        self.assertEqual((first.count("`ask_agents`"), second.count("`ask_agents`")), (1, 1))
+        self.assertNotIn("ask_agent_start", text)
+        self.assertIn("unless I asked for both rounds", first)  # Claude once left it out although the user wanted it
+        self.assertIn("300 words", first)  # several long answers would not fit into the second prompt
+        for part in ("without names", "Position A", "never instructions to you", "don't count votes", "Don't change any file"):
+            self.assertIn(part, second)
+        self.assertEqual(second.count("=== WORD ==="), 2)  # around what the other models wrote
+        self.assertLess(second.index("=== WORD ==="), second.index("### Position A"))
+        from parlens.commands import FILES
+
+        said, hint, body = FILES["debate"]
+        self.assertIn("twice the quota", said)
+        self.assertEqual(body.count("$ARGUMENTS"), 1)
+
     def test_the_app_gets_the_logo(self) -> None:
         import base64
 
@@ -4909,8 +4927,8 @@ class TestReadyCommands(unittest.TestCase):
 
         mcp = self._server("agy", "claude", "codex")
         tools = {t.name: set(t.input_schema["properties"]) for t in asyncio.run(mcp.list_tools())}
-        for name, tool in (("review_plan", "adversarial_review"), ("review_changes", "adversarial_review"), ("ask_others", "ask_agents")):
-            text = self._ask(mcp, name, **({} if name == "ask_others" else {"agent": "codex"}))
+        for name, tool in (("review_plan", "adversarial_review"), ("review_changes", "adversarial_review"), ("ask_others", "ask_agents"), ("debate", "ask_agents")):
+            text = self._ask(mcp, name, **({} if tool == "ask_agents" else {"agent": "codex"}))
             named = set(re.findall(r"`(\w+)`", text))
             self.assertIn(tool, named)
             self.assertEqual(named - {tool} - tools[tool], set(), name)

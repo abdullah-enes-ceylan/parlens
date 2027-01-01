@@ -4,6 +4,7 @@
 
 ### Added
 
+- **Let your agents debate: `/parlens:debate`.** The other agents answer your question, then look for errors in each other's answers, without knowing whose they are. In the end you hear who was right and how that is known, and what stays open. It uses about twice the quota of `/parlens:ask-others`. Run `parlens connect claude` once more to get the command.
 - **A finished background task isn't forgotten.** When a task has ended and its result was not fetched, a line below the next Parlens answer says so, once. It only names the agent and the task, and it can't wake up an app that is doing nothing.
 - Rooms: the form for a new room has a × in its corner, and `Esc` closes it too. What you typed stays.
 - Rooms: the **Note** button says what it does: the message is saved without a reply, and the agents read it on their next turn.

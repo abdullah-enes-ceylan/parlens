@@ -165,6 +165,8 @@ Son güncelleme: 4.0.0 (30 Aralık 2026)
 
 **Neden hazır komutlar iki şekilde var (dosya ve MCP)?** Claude'un masaüstü uygulaması MCP olanları göstermiyor, dosyaları gösteriyor. Diğer uygulamalar için de MCP olanı var.
 
+**Neden tartışmada adlar gizli ve ajanlar yeniden başlıyor?** Neon'un önerisi: modeller söylenene değil, kimin söylediğine bakabiliyor. Kendi sohbetine devam eden ajan da ilk cevabını savunur. Ayrıca `ask_agents` Claude'un plan modunda da çalışıyor, `ask_agent_start` çalışmıyor.
+
 **Neden hazır komutları Claude kendiliğinden başlatamıyor?** Diğer ajanların kotasını harcıyorlar. Buna sen karar verirsin.
 
 **Neden komutlarda "bulguları kendin kontrol et, ben demeden bir şey değiştirme" yazıyor?** İnceleyen ajan da yanılabilir.
