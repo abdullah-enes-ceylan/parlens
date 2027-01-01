@@ -4883,6 +4883,11 @@ class TestReadyCommands(unittest.TestCase):
         self.assertIn("one that isn't you", self._ask(self._server("claude", "codex"), "review_plan"))
         self.assertNotIn("isn't you", self._ask(self._server("claude"), "review_plan"))
 
+    def test_the_readme_says_whose_server_this_is(self) -> None:
+        # The official MCP registry looks for this in the README on PyPI, in exactly this form.
+        readme = (Path(__file__).resolve().parents[1] / "README.md").read_text(encoding="utf-8")
+        self.assertEqual(re.findall(r"^<!-- mcp-name: (\S+) -->$", readme, re.M), ["io.github.abdullah-enes-ceylan/parlens"])
+
     def test_the_app_gets_the_logo(self) -> None:
         import base64
 

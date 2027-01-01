@@ -574,3 +574,5 @@ See [CONTRIBUTING.md](https://github.com/abdullah-enes-ceylan/parlens/blob/main/
 MIT (see the `LICENSE` file in the package).
 
 The viewer bundles the fonts [Geist](https://github.com/vercel/geist-font), [Figtree](https://github.com/erikdkennedy/figtree) and [Rubik](https://github.com/googlefonts/rubik) (SIL Open Font License) and agent icons from [lobe-icons](https://github.com/lobehub/lobe-icons) (MIT). The Claude, Codex, Antigravity, OpenCode and Cursor names and logos are trademarks of their owners and are used only to show which app wrote a message. Parlens is an independent project, not affiliated with or endorsed by them.
+
+<!-- mcp-name: io.github.abdullah-enes-ceylan/parlens -->
