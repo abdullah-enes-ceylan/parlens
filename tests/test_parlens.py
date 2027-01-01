@@ -3504,8 +3504,11 @@ class TestShortSetup(unittest.TestCase):
                 self.assertNotEqual(saved["viewer_port"], taken)
                 self.assertIn(f"Port {taken} is in use by another program", out)
                 self.assertIn(str(saved["viewer_port"]), out)
-                with socket.socket() as probe:
-                    probe.bind(("127.0.0.1", saved["viewer_port"]))  # it is free
+                # The viewer can open there. (A plain bind() also fails after a connection that has just ended.)
+                server = start_viewer_in_background(ViewerStore(self.root / "logs"), host="127.0.0.1", port=saved["viewer_port"])
+                self.assertEqual(server.server_address[1], saved["viewer_port"])
+                server.shutdown()
+                server.server_close()
         self.assertEqual(self._init("--port", str(taken))[0]["viewer_port"], taken)  # the user has said so
 
     def test_parlens_itself_on_the_port_is_fine(self) -> None:
