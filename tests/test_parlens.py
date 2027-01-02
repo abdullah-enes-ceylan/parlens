@@ -8208,15 +8208,17 @@ class TestViewerPage(unittest.TestCase):
         js = """
             const document = { hidden: false }, state = {}, waits = []; let asked = 0, answer = { refreshing: true, agents: ['x'] }, drawn = 0;
             const setTimeout = (_, ms) => waits.push(ms), clearTimeout = () => {}, renderQuota = () => drawn++;
-            const asked_for = []; const fetch = async (url) => { asked++; asked_for.push(url); if (!answer) throw new Error('off'); return { ok: true, json: async () => answer }; };
+            const asked_for = []; const fetch = async (url) => { asked++; asked_for.push(url); if (!answer) throw new Error('off'); const mine = answer; if (mine.agents[0] === 'old') await new Promise(r => setImmediate(r)); return { ok: true, json: async () => mine }; };
         """ + self.page[at:self.page.index("\n}\n", at) + 3] + """
             (async () => {
               await pollQuota(); answer = { refreshing: false, agents: ['x', 'y'] }; await pollQuota();
               document.hidden = true; await pollQuota(); document.hidden = false; answer = null; await pollQuota();
-              const before = [asked, drawn, waits.slice(), state.quota]; await pollQuota(true); console.log(JSON.stringify([...before, asked_for]));
+              const before = [asked, drawn, waits.slice(), state.quota]; await pollQuota(true); const urls = asked_for.slice();
+              answer = { refreshing: false, agents: ['old'] }; const slow = pollQuota(); answer = { refreshing: true, agents: ['new'] }; waits.length = 0; await pollQuota(true); await slow;
+              console.log(JSON.stringify([...before, urls, state.quota, waits]));
             })();"""
         out = subprocess.run(["node", "-"], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout
-        self.assertEqual(json.loads(out), [3, 2, [2000, 60000, 60000, 60000], ["x", "y"], ["/api/quota"] * 3 + ["/api/quota?opened=1"]])  # without an answer the old ones stay
+        self.assertEqual(json.loads(out), [3, 2, [2000, 60000, 60000, 60000], ["x", "y"], ["/api/quota"] * 3 + ["/api/quota?opened=1"], ["new"], [2000]])  # without an answer the old ones stay
         self.assertIn('document.addEventListener("visibilitychange"', self.page)
         self.assertRegex(self.page, r"els\.quotaBtn\.onclick = [^\n]*pollQuota\(true\)")
 
@@ -12820,8 +12822,8 @@ class TestQuota(unittest.TestCase):
         self.assertEqual(_left(), 30)
 
     def _usage(self, *limits: dict, **more) -> str:
-        """Output of `claude -p /usage`; without limits for somebody who pays by use."""
-        report = {"session": {"total_cost_usd": 0}, "rate_limits": {"limits": list(limits), "extra_usage": {"monthly_limit": 1000}} if limits else None}
+        """Output of `claude -p /usage`; without limits as if there were no internet."""
+        report = {"session": {"total_cost_usd": 0}, "rate_limits": {"limits": list(limits) or None, "extra_usage": {"monthly_limit": 1000}}}
         events = [{"type": "system", "subtype": "init", "cwd": "secret words"}, {"type": "assistant", "usage_report": report, **more}, {"type": "result", "result": "secret words"}]
         return "a warning\n" + "\n".join(map(json.dumps, events))
 
@@ -12932,6 +12934,21 @@ class TestQuota(unittest.TestCase):
                 self.assertEqual([q["left"] for q in got["limits"]], left)
                 self.assertNotIn("example.com", json.dumps(got))
 
+    def test_an_answer_that_is_not_understood_changes_nothing(self) -> None:
+        said = [self._usage(self._window("session", 21)), "what?", self._usage(), self._usage(self._window("session", 30))]
+        board, _ = self._board(self._runner(), "{}", lambda: said.pop(0))
+        for later, left, asked in ((0, 79, 1), (301, 79, 2), (350, 79, 2), (362, 79, 3), (430, 79, 3), (663, 70, 4)):  # soon again, then slower
+            board.snapshot(self.NOW + later)
+            self.assertEqual((self._settled(board, self.NOW + later)["claude"]["limits"][0]["left"], len(self.asked_claude)), (left, asked), later)
+
+    def test_a_number_from_the_future_does_not_win(self) -> None:
+        # Written while the clock was wrong.
+        from parlens.quota import parse_claude, remember
+
+        remember(self.log_dir, "claude", parse_claude(self._claude(0.06)["rate_limit_info"]), self.NOW + 90_000)
+        board, _ = self._board(self._runner(), "{}", self._usage(self._window("session", 21)))
+        self.assertEqual(self._settled(board, self.NOW)["claude"]["limits"][0]["left"], 79)
+
     def test_how_codex_is_asked(self) -> None:
         # Its app-server answers as long as its input is open.
         script = self.root / "codex.py"
@@ -12942,6 +12959,7 @@ class TestQuota(unittest.TestCase):
                 said = json.loads(line)
                 if said.get("method") == "account/rateLimits/read":
                     print(json.dumps({"method": "skills/changed"}), flush=True)
+                    print(json.dumps({"id": said["id"], "method": "a question of its own"}), flush=True)
                     print(json.dumps({"id": said["id"], "result": {"args": sys.argv[1:]}}), flush=True)
             """, encoding="utf-8")
         runner = self._runner()
@@ -12950,9 +12968,23 @@ class TestQuota(unittest.TestCase):
             self.assertEqual(json.loads(runner.codex_usage())["result"]["args"], ["app-server", "--disable", "plugins"])
             script.write_text("print('{}')", encoding="utf-8")  # an older one: it ends without an answer
             self.assertIsNone(runner.codex_usage())
-            script.write_text("import time; time.sleep(60)", encoding="utf-8")
-            with mock.patch("parlens.runner.USAGE_WAIT_S", 0.5), self.assertRaises(BridgeError):
+            script.write_text("""print('{"id": 2, "error": {"message": "me@example.com"}}')""", encoding="utf-8")
+            with self.assertRaises(BridgeError) as not_signed_in:
                 runner.codex_usage()
+            self.assertNotIn("example.com", str(not_signed_in.exception))
+            script.write_text("import time; time.sleep(60)", encoding="utf-8")
+            from parlens import runner as module
+
+            with mock.patch("parlens.runner.USAGE_WAIT_S", 0.5), self.assertRaises(BridgeError), \
+                    mock.patch("parlens.runner.kill_process_tree", side_effect=module.kill_process_tree) as killed:
+                runner.codex_usage()
+            killed.assert_called_once()  # a second time its number may belong to another program
+            asking = threading.Thread(target=runner.codex_usage)
+            asking.start()
+            self.assertTrue(_wait_for(lambda: runner._usage_jobs["codex"].proc, step=0.01))
+            runner.cleanup_all()
+            asking.join(8)
+            self.assertFalse(asking.is_alive())
         runner.cleanup_all()
         self.assertIsNone(runner.codex_usage())
 
@@ -13086,9 +13118,10 @@ class TestQuota(unittest.TestCase):
         runner = self._runner()
         runner.config.agy_path = None
         del runner.backends["claude"]
-        with mock.patch.object(runner, "codex_usage", return_value=None) as asked:
+        with mock.patch.object(runner, "codex_usage", return_value=None):
             got = _get(runner)
-            asked.assert_called_once()
+            self.assertTrue(_wait_for(lambda: not any(t.name.startswith("parlens-quota") for t in threading.enumerate())))
+            got["refreshing"] = False  # it has been asked, or is just being asked
         self.assertEqual((got["refreshing"], got["agents"][0]["agent"], got["agents"][0]["limits"][0]["left"]), (False, "codex", 92))
         self.assertEqual(_get(None), {"refreshing": False, "agents": []})
 

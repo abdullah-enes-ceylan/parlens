@@ -120,7 +120,8 @@ def parse_claude(info: Any) -> list[Limit]:
 
 
 def parse_claude_usage(text: str) -> list[Limit]:
-    """The limits in what `claude -p /usage` prints as stream-json; empty if it isn't understood."""
+    """The limits in what `claude -p /usage` prints as stream-json; empty if it isn't understood, or if Claude
+    doesn't know them: without a subscription, and also without the internet."""
     limits = []
     for line in text.splitlines():
         if '"usage_report"' not in line:
@@ -236,29 +237,33 @@ class _Asked:
     """An agent that says it when it is asked. That takes a few seconds, so a thread does it."""
 
     def __init__(self, agent: str, ask: Callable[[], str | None], parse: Callable[[str], list[Limit]]) -> None:
+        """`ask` gives None if this agent can't say it."""
         self._agent, self._ask, self._parse = agent, ask, parse
         self._lock = threading.Lock()
         self._said: tuple[list[Limit], float] | None = None
         self._asked_at: float | None = None
         self._asking = False
-        self._failed = False
+        self._failed = 0  # times in a row
 
     def _is_due(self, now: float, fresh: bool) -> bool:
-        wait_s = RETRY_S if self._failed else FRESH_S if fresh else ASK_EVERY_S
+        wait_s = RETRY_S if self._failed == 1 else FRESH_S if fresh else ASK_EVERY_S
         if self._asked_at is None or not 0 <= now - self._asked_at < wait_s:
             return True
         limits = self._said[0] if self._said else []
         return any(q["resets_at"] and self._asked_at < q["resets_at"] <= now for q in limits)
 
     def _run(self, now: float) -> None:
-        said, failed = None, False
+        said, failed, began = self._said, self._failed + 1, time.monotonic()
         try:
             text = self._ask()
-            limits = self._parse(text) if text else []
-            said = (limits, now) if limits else None
+            if text is None:
+                said, failed = None, 0
+            elif limits := self._parse(text):
+                # From when it answered: a run may have ended meanwhile, with an older number.
+                said, failed = (limits, now + round(time.monotonic() - began)), 0
+            # Otherwise what it said before stays, with its time.
         except Exception as e:  # its text could hold what the agent printed
             log.warning("%s did not say how much quota is left: %s", self._agent, type(e).__name__)
-            said, failed = self._said, True
         finally:
             with self._lock:
                 self._said, self._failed, self._asking = said, failed, False
@@ -288,14 +293,17 @@ class QuotaBoard:
         """What is known now. Doesn't wait for an answer: `refreshing` says that an agent is being asked.
         `fresh`: somebody wants to see it right now."""
         now = time.time() if now is None else now
-        (agy, a), (claude, b), (codex, c) = (asked.get(now, fresh) for asked in (self._agy, self._claude, self._codex))
-        refreshing = a or b or c
         # Not available_agents(): an agent turned off for MCP clients still works in rooms.
         installed = self._runner.backends
+        (agy, a), (claude, b), (codex, c) = (
+            asked.get(now, fresh) if there else (None, False)
+            for asked, there in ((self._agy, self._runner.agy_installed()), (self._claude, "claude" in installed), (self._codex, "codex" in installed))
+        )
+        refreshing = a or b or c
         said = {
             "agy": agy if self._runner.agy_installed() else None,
-            "codex": _newest(codex, read_codex()) if "codex" in installed else None,
-            "claude": _newest(claude, recall(self._runner.config.log_dir, "claude")) if "claude" in installed else None,
+            "codex": _newest(now, codex, read_codex()) if "codex" in installed else None,
+            "claude": _newest(now, claude, recall(self._runner.config.log_dir, "claude")) if "claude" in installed else None,
         }
         agents = []
         for agent, known in said.items():
@@ -305,8 +313,9 @@ class QuotaBoard:
         return {"refreshing": refreshing, "agents": agents}
 
 
-def _newest(*said: tuple[list[Limit], float] | None) -> tuple[list[Limit], float] | None:
-    return max((got for got in said if got), key=lambda got: got[1], default=None)
+def _newest(now: float, *said: tuple[list[Limit], float] | None) -> tuple[list[Limit], float] | None:
+    """One from the future was written while the clock was wrong: only if there is no other."""
+    return max((got for got in said if got), key=lambda got: (got[1] <= now + 60, got[1]), default=None)
 
 
 def _as_of(limit: Limit, seen: float, now: float) -> Limit:

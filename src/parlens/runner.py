@@ -1323,26 +1323,34 @@ class AgyRunner:
             if backend is None or self._publisher_stop.is_set():
                 return None
             self._usage_jobs["codex"] = job
+        self.check_log_dir()
         try:
             proc = start_tracked(
-                [backend.path, "app-server", "--disable", "plugins"], cwd=Path.home(), env=agent_env(), stdin=subprocess.PIPE,
+                [backend.path, "app-server", "--disable", "plugins"], cwd=self.config.log_dir, env=agent_env(), stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", **popen_platform_kwargs(),
             )
         except OSError as e:
             raise BridgeError(f"Failed to launch codex: {e}") from None
+        with job.lock:
+            job.proc = proc
         late = threading.Event()
+
+        def stop() -> None:
+            """Once only, also if cleanup_all() does it: afterwards its number may belong to another program."""
+            with job.lock:
+                running, job.proc = job.proc, None
+            if running is not None:
+                kill_process_tree(running)
 
         def give_up() -> None:
             late.set()
-            kill_process_tree(proc)
+            stop()
 
         timer = threading.Timer(USAGE_WAIT_S, give_up)
         timer.daemon = True
         try:
-            with job.lock:
-                job.proc = proc
-                if job.cancelled:
-                    return None
+            if job.cancelled:
+                return None
             timer.start()
             client = {"name": "parlens", "title": "Parlens", "version": __version__}
             try:
@@ -1357,17 +1365,17 @@ class AgyRunner:
                     answer = json.loads(line)
                 except ValueError:
                     continue
-                if isinstance(answer, dict) and answer.get("id") == 2:
+                if isinstance(answer, dict) and answer.get("id") == 2 and "method" not in answer:
+                    if "result" not in answer:  # not signed in, for example
+                        raise BridgeError("codex did not say its usage.")
                     return line
             if late.is_set():
                 raise BridgeError("codex did not say its usage in time.")
             return None
         finally:
             timer.cancel()
-            kill_process_tree(proc)
+            stop()
             let_go(proc)
-            with job.lock:
-                job.proc = None
             for pipe in (proc.stdin, proc.stdout):
                 try:
                     pipe.close()
@@ -1394,6 +1402,8 @@ class AgyRunner:
             with job.lock:
                 proc = job.proc
                 job.cancelled = True
+                if job.turn_id == "usage":
+                    job.proc = None  # see codex_usage
             if proc is not None:
                 kill_process_tree(proc)
         self._executor.shutdown(wait=False, cancel_futures=True)

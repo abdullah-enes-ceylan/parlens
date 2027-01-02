@@ -54,21 +54,24 @@ els.quotaClose.onclick = () => els.quotaDialog.close();
 els.quotaDialog.onclick = (e) => { if (e.target === els.quotaDialog) els.quotaDialog.close(); };  // beside it
 
 // Asked every minute, and only while somebody can see it: the server asks the agents because of it.
-let quotaTimer = null;
+let quotaTimer = null, quotaAsked = 0;
 async function pollQuota(opened = false) {  // `opened`: for the window, so ask the agents again if it was more than a minute ago
   let next = 60000;
+  const mine = ++quotaAsked;  // an older question that is answered later changes nothing
+  clearTimeout(quotaTimer);
   if (!document.hidden) {
     try {
       const r = await fetch(opened ? "/api/quota?opened=1" : "/api/quota");
       if (r.ok) {
         const data = await r.json();
+        if (mine !== quotaAsked) return;
         state.quota = data.agents;
         if (data.refreshing) next = 2000;  // agy is still answering
         renderQuota();
       }
     } catch (_) {}
   }
-  clearTimeout(quotaTimer);
+  if (mine !== quotaAsked) return;
   quotaTimer = setTimeout(pollQuota, next);
 }
 document.addEventListener("visibilitychange", () => { if (!document.hidden) pollQuota(); });
