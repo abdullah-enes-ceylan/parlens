@@ -9,6 +9,7 @@
 ### Changed
 
 - The viewer shows the logo next to its name.
+- In the theme Plain, every room, conversation and agent in the columns at the sides stands in a box of its own, and the settings of an agent open inside its box.
 
 ## 4.2.0
 

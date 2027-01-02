@@ -5,7 +5,12 @@
   [data-theme="plain"] .nav-btn { padding: 7px 8px; }
   [data-theme="plain"] .sidebar-label { padding: 0 0 6px 8px; min-height: 30px; font-size: 12px; }
   [data-theme="plain"] #sessionCount { padding-right: 8px; }
-  [data-theme="plain"] .conv-item { padding: 6px 8px; }
+  /* What can be pressed in the two side columns stands in a box of its own. */
+  [data-theme="plain"] { --box: #131518; --box-line: #2f3339; --box-line-on: #4a505a; }
+  [data-theme="plain"] .conv-list { gap: 6px; }
+  [data-theme="plain"] .conv-item { padding: 8px 10px; background: var(--box); border: 1px solid var(--box-line); }
+  [data-theme="plain"] .conv-item:hover { background: var(--card); border-color: var(--box-line-on); }
+  [data-theme="plain"] .conv-item.selected { background: var(--seg-bg); border-color: var(--box-line-on); }
   [data-theme="plain"] .sidebar-foot { padding-top: 10px; font-size: 13px; }
   [data-theme="plain"] .sidebar-foot .btn { background-color: var(--card); color: var(--text-secondary); }
   [data-theme="plain"] .sidebar-foot .btn:hover { color: var(--text); }
@@ -43,10 +48,12 @@
   [data-theme="plain"] .composer { padding: 14px var(--pad) 20px; border-top: 1px solid var(--border); }
   [data-theme="plain"] .room-side { padding: 18px 20px; gap: 26px; border-left: 1px solid var(--border); }
   [data-theme="plain"] .room-side section { display: flex; flex-direction: column; gap: 6px; }
-  [data-theme="plain"] .room-side .rs-agent { border-bottom: 1px solid var(--border); }
-  [data-theme="plain"] .room-side .rs-btn { padding: 8px 0; }
+  [data-theme="plain"] .room-side .rs-agent { background: var(--box); border: 1px solid var(--box-line); border-radius: var(--radius); }
+  [data-theme="plain"] .room-side .rs-agent:hover, [data-theme="plain"] .room-side .rs-agent:has(.rs-panel) { background: var(--card); border-color: var(--box-line-on); }
+  [data-theme="plain"] .room-side .rs-agent + .rs-agent { margin-top: 6px; }
+  [data-theme="plain"] .room-side .rs-btn { padding: 8px 10px; }
   [data-theme="plain"] .room-side .rs-now { margin-left: auto; }
-  [data-theme="plain"] .room-side .rs-panel { padding: 4px 0 14px; }
+  [data-theme="plain"] .room-side .rs-panel { margin: 0 10px; padding: 12px 0; border-top: 1px solid var(--box-line); }
   [data-theme="plain"] .room-side .rs-join { padding-top: 10px; }
   [data-theme="plain"] .side-stat { display: flex; justify-content: space-between; gap: 12px; font-size: 13px; color: var(--muted); }
   [data-theme="plain"] .side-stat b { order: 1; font-weight: 400; color: var(--text); font-variant-numeric: tabular-nums; }
