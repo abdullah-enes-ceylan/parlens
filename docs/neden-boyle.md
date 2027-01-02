@@ -2,7 +2,7 @@
 
 Bir şeye bakıp "bunu niye böyle yapmışız?" dediğimizde açılacak dosya. Nasıl çalıştığı burada değil, [nasil-calisiyor.md](nasil-calisiyor.md) dosyasında.
 
-Son güncelleme: 4.2.0 (1 Ocak 2027)
+Son güncelleme: 4.2.0 ve sonrası (2 Ocak 2027)
 
 **İçindekiler**
 
@@ -175,7 +175,7 @@ Son güncelleme: 4.2.0 (1 Ocak 2027)
 
 **Neden sayfa ayrı dosyalarda ama tarayıcıya tek parça gidiyor?** Güvenlik için sadece bu tek betik çalışabiliyor. Bir de güncelleme sırasında eski sayfa ile yeni betikler karışmıyor.
 
-**Neden kota her yerde aynı tazelikte değil?** Kotaya bakmak kota harcamasın istedik, her program bunu başka yoldan söylüyor. Claude yalnızca Parlens üzerinden çalışınca bildiriyor, o yüzden yanında zamanı yazıyor.
+**Neden kota pencere açılınca yeniden soruluyor, sürekli değil?** Kotaya bakmak kota harcamıyor ama her soruda ajanın programı birkaç saniye açılıp kapanıyor. Dakikada bir sormak bilgisayarı boşuna yorardı. O yüzden sayfa açıkken 5 dakikada bir, kota penceresi açılınca da son soru 1 dakikadan eskiyse hemen soruluyor. Cevap vermeyen bir ajanın son sayısı, ne zamandan kaldığıyla birlikte duruyor.
 
 **Neden `chat.md` kapalı geliyor?** `chat.jsonl` ile aynı şeyi ikinci kez yazıyor ve o kadar daha yer kaplıyor. İsteyen açar.
 

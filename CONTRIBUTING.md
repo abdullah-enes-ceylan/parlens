@@ -86,6 +86,10 @@ parlens service stop
 | `project_trust.py` | Files of a project that start programs, and whether the user trusts it. |
 | `config.py` | The settings: where they come from, and what is refused. |
 | `connect.py`, `cli.py` | `parlens connect` and the other commands. |
+| `caller.py` | Which app has called, and what it is called on the page. |
+| `npm_tools.py` | The npm tools: which tasks may run, and the servers they leave running. |
+| `shortcut.py`, `winlink.py`, `autostart.py` | The menu entry and the start at login, on each system. |
+| `terminal.py`, `filelock.py` | Commands as the user has to type them; a lock between Parlens processes. |
 
 Most files begin with a few lines on why they work the way they do.
 

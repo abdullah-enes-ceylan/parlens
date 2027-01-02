@@ -2,7 +2,7 @@
 
 Her özelliğin arkasında ne olduğunu anlatan dosya. Neden böyle yapıldığı burada değil, [neden-boyle.md](neden-boyle.md) dosyasında.
 
-Son güncelleme: 4.2.0 (1 Ocak 2027)
+Son güncelleme: 4.2.0 ve sonrası (2 Ocak 2027)
 
 **İçindekiler**
 
@@ -396,6 +396,16 @@ Kayıt klasörü: `~/.parlens/logs/` (ya da `log_dir` ayarı). İçinde:
 | `service.token` | Sayfanın yazma anahtarı. Kimseyle paylaşma |
 | `service.log` | Servisin kendi günlüğü |
 | `quota-*.json`, `update.json` | Son kota bilgisi, son sürüm kontrolü |
+| `agy-git/` | Salt okunur agy'nin git'e bakması için küçük dosyalar |
+| `agy-*.agylog` | Çalışan bir agy'nin günlüğü, iş bitince silinir |
+| `<proje>-<görev>.log` | npm görevlerinin çıktısı |
+
+Kayıt klasörünün dışında:
+
+| Yer | Ne |
+|---|---|
+| Projenin klasöründe `DECISIONS.md` | Odalarda verdiğin kararlar |
+| `~/.gemini/parlens-home` (sadece Windows, agy'de MCP aracın varsa) | Salt okunur agy'nin araçsız klasörü. Silinebilir, gerekince yeniden oluşur |
 
 Kod dosyalarının listesi [CONTRIBUTING.md](../CONTRIBUTING.md) içinde, ayarların tamamı [README.md](../README.md) içinde.
 
@@ -410,6 +420,8 @@ Kod dosyalarının listesi [CONTRIBUTING.md](../CONTRIBUTING.md) içinde, ayarla
 | "is already changing files" | O klasörde başka bir ajan yazıyor. Bitmesini bekle ya da `plan` ile sor |
 | "No model is chosen for OpenCode" | Odada model seç ya da `opencode_model` ayarla |
 | Güncelledim ama eski sürüm görünüyor | Uygulamayı tamamen kapatıp aç, `parlens service restart` |
+| agy çok geç cevap veriyor | Sayfada ya da cevapta "waiting for the MCP server ..." yazıyorsa o araç cevap vermiyor: `agy mcp remove <ad>` |
+| npm logları sekmesi yok | Parlens üzerinden hiç npm görevi çalışmadı. İlk görevle kendiliğinden çıkar |
 | `/parlens:` komutları görünmüyor | `parlens connect claude` (Claude Desktop'a bağlıysa `claude-desktop`), sonra Claude'u yeniden başlat |
 
 ---
