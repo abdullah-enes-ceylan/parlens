@@ -1856,6 +1856,235 @@ class TestProjectTrust(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("git"), "needs git")
+class TestAgyWithoutServers(unittest.TestCase):
+    """agy waits for every MCP server of the user before it begins. Read-only it may not use them, so there it gets a home without them."""
+
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name).resolve()
+        self.home = self.root / "me"
+        self.config, self.cli = self.home / ".gemini/config", self.home / ".gemini/antigravity-cli"
+        for folder in ("skills/flower", "projects", "plugins/p", "sidecars"):
+            (self.config / folder).mkdir(parents=True)
+        for folder in ("brain/old", "conversations", "plugin_data/p"):
+            (self.cli / folder).mkdir(parents=True)
+        self._write(".gemini/GEMINI.md", "Be kind.")
+        self._write(".gemini/config/mcp_config.json", json.dumps({"mcpServers": {"slow": {"command": "x"}}}))
+        self._write(".gemini/config/config.json", json.dumps({"plugins": {"p": {}}, "sidecars": {"s": {}}, "userSettings": {"a": 1}}))
+        self._write(".gemini/config/skills/flower/SKILL.md", "flower")
+        self._write(".gemini/antigravity-cli/settings.json", json.dumps({"permissions": {"deny": ["read_file(secret)"]}}))
+        self._write(".gemini/antigravity-cli/plugin_data/p/x.txt", "mine")
+        patch = mock.patch("parlens.agy_home.Path.home", return_value=self.home)
+        patch.start()
+        self.addCleanup(patch.stop)
+        self.log_dir = self.root / "logs"
+        self.log_dir.mkdir()
+
+    def _write(self, name: str, text: str) -> None:
+        (self.home / name).write_text(text, encoding="utf-8")
+
+    def _made(self) -> Path | None:
+        from parlens.agy_home import home_without_servers
+
+        return home_without_servers(self.log_dir)
+
+    @unittest.skipUnless(sys.platform == "win32", "only there it was tried")
+    def test_what_agy_finds_there(self) -> None:
+        made = self._made()
+        there = made / ".gemini"
+        self.assertEqual(json.loads((there / "config/mcp_config.json").read_text(encoding="utf-8")), {"mcpServers": {}})
+        self.assertEqual((there / "GEMINI.md").read_text(encoding="utf-8"), "Be kind.")
+        self.assertEqual((there / "config/skills/flower/SKILL.md").read_text(encoding="utf-8"), "flower")
+        # What the user forbids agy holds here, too.
+        self.assertIn("read_file(secret)", (there / "antigravity-cli/settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(json.loads((there / "config/config.json").read_text(encoding="utf-8")), {"userSettings": {"a": 1}})
+        self.assertEqual(sorted(p.name for p in (there / "config").iterdir()), ["config.json", "mcp_config.json", "projects", "skills"])
+        # agy deletes the data of plugins it doesn't find: that folder must never be the user's own.
+        self.assertEqual(sorted(p.name for p in (there / "antigravity-cli").iterdir()), ["brain", "conversations", "settings.json"])
+        (there / "antigravity-cli/conversations/new.db").write_text("x", encoding="utf-8")
+        self.assertTrue((self.cli / "conversations/new.db").exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "only there it was tried")
+    def test_it_follows_the_users_own(self) -> None:
+        self._made()
+        self._write(".gemini/GEMINI.md", "Be short.")
+        self._write(".gemini/antigravity-cli/settings.json", "{}")
+        (self.home / ".gemini/config/extra.json").write_text("{}", encoding="utf-8")
+        (self.config / "rules").mkdir()
+        made = self._made() / ".gemini"
+        self.assertEqual(((made / "GEMINI.md").read_text(encoding="utf-8"), (made / "antigravity-cli/settings.json").read_text(encoding="utf-8")), ("Be short.", "{}"))
+        self.assertTrue((made / "config/rules").is_dir() and (made / "config/extra.json").is_file())
+        (self.home / ".gemini/GEMINI.md").unlink()
+        (self.home / ".gemini/config/extra.json").unlink()
+        shutil.rmtree(self.config / "rules")
+        made = self._made() / ".gemini"
+        self.assertFalse(any(os.path.lexists(made / n) for n in ("GEMINI.md", "config/extra.json", "config/rules")))
+        self.assertTrue((self.cli / "brain/old").is_dir() and (self.cli / "plugin_data/p/x.txt").exists())
+
+    @unittest.skipUnless(sys.platform == "win32", "only there it was tried")
+    def test_several_at_once(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+
+        with ThreadPoolExecutor(8) as pool:
+            self.assertEqual(len(set(pool.map(lambda _: self._made(), range(16)))), 1)
+        self.assertIsNotNone(self._made())
+
+    def test_when_it_is_not_used(self) -> None:
+        def no_servers() -> None:
+            self._write(".gemini/config/mcp_config.json", '{"mcpServers": {}}')
+
+        def no_file() -> None:
+            (self.config / "mcp_config.json").unlink()
+
+        for change in (no_servers, no_file):  # nothing to wait for: agy starts as ever
+            change()
+            self.assertIsNone(self._made(), change)
+        self.assertFalse((self.log_dir / "agy-home").exists())
+        self._write(".gemini/config/mcp_config.json", '{"mcpServers": {"a": {}}}')
+        self._write(".gemini/config/hooks.json", "{}")  # the user's own guard: its scripts are found from where the file is
+        self.assertIsNone(self._made())
+        (self.config / "hooks.json").unlink()
+        self._write(".gemini/config/config.json", "{not json")
+        self.assertIsNone(self._made())
+        self._write(".gemini/config/config.json", "{}")
+        with mock.patch("parlens.agy_home.IS_WINDOWS", False):
+            self.assertIsNone(self._made())
+
+    @unittest.skipUnless(sys.platform == "win32", "only there it was tried")
+    def test_servers_of_a_plugin_and_a_file_with_comments(self) -> None:
+        self._write(".gemini/config/mcp_config.json", '// mine\n{"mcpServers": {"a": {}}}')
+        self.assertIsNotNone(self._made())
+        self._write(".gemini/config/mcp_config.json", '{"mcpServers": {}}')
+        self.assertIsNone(self._made())
+        self._write(".gemini/config/plugins/p/mcp_config.json", "{}")
+        self.assertIsNotNone(self._made())
+
+    @unittest.skipUnless(sys.platform == "win32", "only there it was tried")
+    def test_something_in_its_place_is_left_alone(self) -> None:
+        own = self.log_dir / "agy-home/.gemini/antigravity-cli/brain/kept"
+        own.mkdir(parents=True)
+        self.assertIsNone(self._made())
+        self.assertTrue(own.is_dir())
+
+    def _runner(self, usage=(0, "{}", "")) -> tuple[AgyRunner, list]:
+        agy = self.root / "agy.exe"
+        agy.write_text("stub", encoding="utf-8")
+        runner = AgyRunner(BridgeConfig(agy_path=str(agy), allowed_roots=[self.root], log_dir=self.log_dir))
+        self.addCleanup(runner.cleanup_all)
+        runner.agy.help_text = "--print --settings --log-file\n  usage           Show account quota usage\n"
+        asked = []
+
+        def _exec(cmd, cwd, timeout_s, job=None, env=None, label="agy"):
+            asked.append((cmd[1:], env))
+            if isinstance(usage, Exception):
+                raise usage
+            return usage
+
+        patch = mock.patch.object(runner, "_exec_process", side_effect=_exec)
+        patch.start()
+        self.addCleanup(patch.stop)
+        return runner, asked
+
+    def _env(self, runner: AgyRunner, mode: str = "plan", **more) -> dict:
+        from parlens.backends import AgentRequest
+
+        return runner.agy.command(AgentRequest(prompt="hi", mode=mode, folder=self.root, **more)).env
+
+    @unittest.skipUnless(sys.platform == "win32", "only there it was tried")
+    def test_only_read_only_runs_get_it(self) -> None:
+        runner, asked = self._runner()
+        with mock.patch.dict(os.environ, {"USERPROFILE": "C:\\me", "HOME": "C:\\home"}):
+            env = self._env(runner)
+            self.assertEqual((env["USERPROFILE"], env["HOME"]), (str(self.log_dir / "agy-home"),) * 2)
+            self.assertEqual(json.loads(env["PARLENS_HOMES"]), {"USERPROFILE": "C:\\me", "HOME": "C:\\home"})
+            for mode in ("accept-edits", "auto"):  # there the user's servers may be wanted
+                self.assertEqual(self._env(runner, mode)["USERPROFILE"], "C:\\me")
+            self._env(runner)
+        self.assertEqual([cmd for cmd, _ in asked], [["usage", "--json"]])  # once: is it signed in there?
+        self.assertEqual(asked[0][1]["USERPROFILE"], str(self.log_dir / "agy-home"))
+
+    @unittest.skipUnless(sys.platform == "win32", "only there it was tried")
+    def test_not_signed_in_there(self) -> None:
+        for answer in ((1, "", "not signed in"), BridgeError("Timeout")):
+            runner, asked = self._runner(answer)
+            for _ in range(2):
+                self.assertNotIn("PARLENS_HOMES", self._env(runner))
+            self.assertEqual(len(asked), 1)  # not before every run
+
+    def test_git_has_the_users_home(self) -> None:
+        from parlens import agy_git
+
+        with mock.patch.dict(os.environ, {"USERPROFILE": "x", "PARLENS_HOMES": json.dumps({"USERPROFILE": "C:\\me", "HOME": None})}):
+            os.environ["HOME"] = "x"
+            with mock.patch("parlens.agy_git.sys.stdin"), mock.patch("parlens.agy_git.sys.stdout"):
+                agy_git.main()
+            self.assertEqual((os.environ["USERPROFILE"], os.environ.get("HOME"), "PARLENS_HOMES" in os.environ), ("C:\\me", None, False))
+
+    # --- Where the servers stay: say what agy waits for ---
+
+    LINE = "I0102 04:04:58.108005    1294 mcp_manager.go:1996] MCP: 1 server(s) still connecting after {}: {}\n"
+
+    def test_what_agy_waits_for(self) -> None:
+        from parlens.agy_home import waiting_for
+
+        log = self.root / "agy.log"
+        self.assertIsNone(waiting_for(log))
+        log.write_text("something\n", encoding="utf-8")
+        self.assertIsNone(waiting_for(log))
+        log.write_text("x\n" + self.LINE.format("30s", "slow") + "y\n" + self.LINE.format("1m30s", "slow, b\u202ead\x1b"), encoding="utf-8")
+        self.assertEqual(waiting_for(log), ("1m30s", ["slow", "bad"]))
+
+    def test_the_advice(self) -> None:
+        from parlens.agy_home import waited_note
+
+        note = waited_note("2m0s", ["slow"])
+        for part in ("2m0s", "`slow`", "`agy mcp remove slow`", "mcp_config.json", "every"):
+            self.assertIn(part, note)
+        other = waited_note("2m0s", ["slow", "x; rm -rf ~"])  # a name of a project or a plugin
+        self.assertIn("plugin", other)
+        self.assertNotIn("remove x", other)
+
+    def test_a_run_says_it(self) -> None:
+        from dataclasses import replace
+
+        runner, _ = self._runner()
+        seen, notes = [], []
+        script = self.root / "slow_agy.py"
+        script.write_text("""if True:
+            import json, sys, time
+            log = sys.argv[sys.argv.index("--log-file") + 1]
+            open(log, "w").write(%r)
+            time.sleep(2.5)
+            print(json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "hi", "conversation_id": "11111111-2222-4333-8444-555555555555"}}))
+            """ % self.LINE.format("30s", "slow"), encoding="utf-8")
+        real = runner.agy.command
+
+        def command(req):
+            call = real(req)
+            self.assertIn("--log-file", call.cmd)
+            notes.append(call.log_file)
+            return replace(call, cmd=[sys.executable, str(script), *call.cmd[1:]])
+
+        watching = threading.Event()
+
+        def look() -> None:
+            while not watching.wait(0.05):
+                seen.extend(e["current"] for e in runner.live_status())
+
+        with mock.patch.object(runner.agy, "command", side_effect=command), mock.patch("parlens.runner.SLOW_TOOLS_EVERY_S", 0):
+            looking = threading.Thread(target=look)
+            looking.start()
+            try:
+                answer = runner.ask_sync("x", str(self.root), mode="accept-edits")
+            finally:
+                watching.set()
+                looking.join()
+        self.assertIn("waiting for the MCP server slow (30s)", seen)
+        self.assertIn("agy mcp remove slow", answer)
+        self.assertFalse(notes[0].exists())  # agy's log holds more than Parlens needs
+
+
 class TestAgyGit(unittest.TestCase):
     """Read-only agy may run no command. Parlens runs plain git commands for it (agy_git.py)."""
 

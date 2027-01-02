@@ -41,6 +41,7 @@ def exec_stream(
     on_start: Callable[[subprocess.Popen[str]], None] | None = None,
     answered: Callable[[], bool] = lambda: False,
     cancelled: Callable[[], bool] = lambda: False,
+    on_silence: Callable[[], None] | None = None,
 ) -> tuple[int, str, str]:
     """Run a subprocess, reading stdout/stderr line by line, guarded by an inactivity watchdog.
 
@@ -49,6 +50,7 @@ def exec_stream(
     `stdin_text` is written unchanged (UTF-8) while the output is read, then stdin is closed.
     `answered`: whether the output already has the final answer. It is never thrown away because
     something doesn't end. `cancelled`: whether the user stopped the run (and its process).
+    `on_silence` is called about every second without output. It is no life signal.
     Returns (returncode, stdout, stderr).
     """
     import queue
@@ -137,6 +139,11 @@ def exec_stream(
                     return 0, "".join(out_parts), "".join(err_parts)
                 raise BridgeError(f"Timeout: {label} did not finish within {timeout_s}s.")
             if not tag:  # no output during this second
+                if on_silence is not None:
+                    try:
+                        on_silence()
+                    except Exception as e:  # as below
+                        log.debug("on_silence callback failed: %s", e)
                 if idle_s and now - last_signal > idle_s:
                     kill_process_tree(proc)
                     if answered():

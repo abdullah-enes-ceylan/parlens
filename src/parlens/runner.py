@@ -19,6 +19,7 @@ from typing import Any, Callable
 from .agents import AGENTS
 from . import __version__
 from .agy_backend import AgyBackend
+from .agy_home import waited_note, waiting_for
 from .backends import (
     AGENT_NAMES,
     CLAUDE_SAYS_USAGE,
@@ -62,6 +63,7 @@ CANCELLED_TEXT = "status=CANCELLED: stopped by the user."
 # agy cuts a message at 200,000 bytes, its own plan-mode text (~12 KB) included, and drops the
 # end without an error. That is usually where the request is, so longer prompts are refused.
 MAX_PROMPT_BYTES = 180_000
+SLOW_TOOLS_EVERY_S = 5.0  # look into agy's log while it is silent
 USAGE_WAIT_S = 30  # for what an agent says about its quota
 # agy can't ask for approval when it runs without a screen: it refuses the command and often ends
 # its turn there, without a word. It then gets one more turn, with the same permissions.
@@ -225,6 +227,13 @@ class AgyRunner:
                 entry["current"] = current
             if step_done:
                 entry["steps"] += 1
+
+    def _live_label(self, turn_id: str, current: str) -> None:
+        """What Parlens itself has found out: no life signal of the agent."""
+        with self._live_lock:
+            if entry := self._live.get(turn_id):
+                entry["current"] = current
+                self._live_dirty = True
 
     def _live_end(self, turn_id: str) -> None:
         with self._live_lock:
@@ -613,6 +622,7 @@ class AgyRunner:
         env: dict[str, str] | None = None,
         label: str = "agy",
         answered: Callable[[], bool] = lambda: False,
+        on_silence: Callable[[], None] | None = None,
     ) -> tuple[int, str, str]:
         """Run an agent through exec_stream(); a job's cancel kills the process it registered."""
 
@@ -634,6 +644,7 @@ class AgyRunner:
                 cmd, cwd, label=label, idle_s=idle_s, timeout_s=timeout_s,
                 on_line=on_line, on_start=_register, stdin_text=stdin_text, env=env or agent_env(),
                 answered=answered, cancelled=lambda: job is not None and job.cancelled,
+                **({"on_silence": on_silence} if on_silence else {}),
             )
         finally:
             for pid in started:
@@ -898,6 +909,18 @@ class AgyRunner:
         )
 
         stream = backend.new_stream()
+        waited: tuple[str, list[str]] | None = None
+        looked = time.monotonic()
+
+        def _on_silence() -> None:
+            nonlocal waited, looked
+            if time.monotonic() - looked < SLOW_TOOLS_EVERY_S:
+                return
+            looked = time.monotonic()
+            now = waiting_for(call.log_file)
+            if now and now != waited:
+                waited = now
+                self._live_label(turn_id, f"waiting for the MCP server {', '.join(now[1])} ({now[0]})")
 
         def _on_line(raw: str) -> None:
             label, step_done = stream.feed(raw)
@@ -915,8 +938,11 @@ class AgyRunner:
                 env=call.env,
                 label=backend.cli,
                 answered=lambda: stream.ended,
+                **({"on_silence": _on_silence} if call.log_file else {}),
             )
         except BridgeError as e:
+            if waited and not stream.steps:  # stopped while it waited
+                e = type(e)(f"{e}\n{waited_note(*waited)}")
             reason = str(e)
             files = changes_since(self._before.get(turn_id), cwd)
             if stream.partial_text:
@@ -941,6 +967,11 @@ class AgyRunner:
         finally:  # a run that failed because the quota is used up says so too
             if said := getattr(stream, "quota", None):
                 remember(self.config.log_dir, backend.id, *said)
+            if call.log_file:
+                try:
+                    call.log_file.unlink(missing_ok=True)
+                except OSError as e:
+                    log.warning("agy's log of this run could not be deleted: %s", e)
 
         elapsed = time.monotonic() - started
         files = changes_since(self._before.get(turn_id), cwd)
@@ -973,6 +1004,8 @@ class AgyRunner:
             exc.partial, exc.model = stream.partial_text, getattr(stream, "model", None) or req.model
             exc.reason = f"{hint + ' ' if hint else ''}{backend.cli} exited {returncode} without a result: {said}"
             raise exc
+        if waited:
+            end.note = "\n".join(filter(None, (end.note, waited_note(*waited))))
         if end.status != "SUCCESS" and not end.text:
             end.text = truncate(stderr.strip(), self.config.max_err_chars, tail=True)  # some errors are only there
 

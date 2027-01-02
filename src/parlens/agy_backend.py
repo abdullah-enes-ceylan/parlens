@@ -16,6 +16,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from .agy_git import gate
+from .agy_home import home_without_servers, new_log_file, with_home
 from .backends import (
     CONVERSATION_RE,
     GIT_ANSWER,
@@ -35,6 +36,7 @@ if TYPE_CHECKING:
     from .runner import AgyRunner
 
 log = logging.getLogger("parlens.runner")
+HOME_RETRY_S = 600.0  # ask again whether agy is signed in in the home without servers
 
 MODEL_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 
@@ -106,6 +108,9 @@ class AgyBackend(Backend):
         self.runner = runner
         self._cooldowns: dict[str, float] = {}
         self._cooldowns_lock = threading.Lock()
+        self._home_lock = threading.Lock()
+        self._home_works: bool | None = None
+        self._home_asked = 0.0
         self._models_cache: tuple[float, str] | None = None
         self._models_cache_ttl_s = 300.0
         self.help_text: str | None = None  # `agy --help`, read once
@@ -143,13 +148,38 @@ class AgyBackend(Backend):
                 cmd += ["--add-dir", str(gate(self.config.log_dir, req.folder))]
             # Through stdin: a command line is limited to ~32K characters on Windows and
             # visible to every user in the process list on Linux and macOS.
-            return AgentCommand(cmd, sent, agent_env())
+            env = agent_env()
+            if req.mode == "plan" and (home := self._home_without_servers()):
+                env = with_home(env, home)
+            log_file = None
+            if "--log-file" in (self.help_text or ""):
+                log_file = new_log_file(self.config.log_dir)
+                cmd += ["--log-file", str(log_file)]
+            return AgentCommand(cmd, sent, env, log_file)
         if req.mode == "plan" and req.session and not req.raw_command:
             raise BridgeError(
                 "This version of agy can edit files when it continues a conversation, even in plan mode. "
                 "Update it with `agy update`, or start a new conversation."
             )
         return AgentCommand([*cmd, "--print", sent], None, agent_env())
+
+    def _home_without_servers(self) -> Path | None:
+        """See agy_home.py. Only if agy is signed in there as well: asked once, without a model."""
+        home = home_without_servers(self.config.log_dir)
+        if home is None:
+            return None
+        with self._home_lock:
+            if self._home_works is None or (not self._home_works and time.monotonic() - self._home_asked > HOME_RETRY_S):
+                self._home_asked, self._home_works = time.monotonic(), False
+                if re.search(r"^\s+usage\s", self.help_text or "", re.MULTILINE):
+                    try:
+                        rc, _, _ = self.runner._exec_process(
+                            [str(self.config.agy_path), "usage", "--json"], self.config.log_dir, 30, env=with_home(agent_env(), home),
+                        )
+                        self._home_works = rc == 0
+                    except BridgeError as e:
+                        log.info("agy can't be used without the user's MCP servers: %s", e)
+            return home if self._home_works else None
 
     def new_stream(self) -> AgyStream:
         return AgyStream()

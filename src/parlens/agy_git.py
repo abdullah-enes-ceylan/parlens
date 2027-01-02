@@ -18,6 +18,7 @@ import sys
 import threading
 from pathlib import Path
 
+from .agy_home import restore_home
 from .backends import GIT_ANSWER as DONE
 from .backends import BridgeError
 from .git_reads import Refused, look
@@ -70,6 +71,7 @@ def gate(log_dir: Path, folder: Path) -> Path:
 
 def main() -> None:
     """The hook. agy starts it in the folder of hooks.json, with the tool call as JSON on stdin."""
+    restore_home()  # git's settings are there
     try:
         call = json.loads(sys.stdin.buffer.read().decode("utf-8", "replace"))["toolCall"]
         command = call["args"]["CommandLine"]

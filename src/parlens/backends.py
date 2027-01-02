@@ -148,6 +148,7 @@ class AgentCommand:
     cmd: list[str]
     stdin: str | None
     env: dict[str, str]
+    log_file: Path | None = None  # of agy, for this run only: see agy_home.waiting_for()
 
 
 @dataclass
