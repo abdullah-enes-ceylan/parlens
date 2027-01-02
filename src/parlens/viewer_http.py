@@ -413,6 +413,7 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             runs = [r for r in self.server.merged_live() if not _is_room_item(r)]
             self._send_json({
                 "available": bool(self.server.runner), "runs": runs, "service": bool(self.server.is_service),
+                "npm_logs": bool(store.list_npm_logs()),
             })
             return
         if path == "/api/models":

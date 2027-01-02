@@ -373,6 +373,7 @@ async function pollLive() {
       byTurn: new Map((data.runs || []).map(x => [x.turn_id, x])),
       fetchedAt: Date.now(),
     };
+    els.tabLogs.hidden = data.npm_logs === false && state.tab !== "logs";  // most people never use npm here
     if (state.service !== data.service) {
       state.service = data.service;
       updateLabels();

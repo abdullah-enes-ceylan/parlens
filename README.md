@@ -307,7 +307,7 @@ Features included in the viewer:
 - Long messages in the live stream can be folded; **Copy** and **Details** (model, tool, effort, `conversation_id`) appear when you point at a message
 - Search and export for the open tab: a conversation or room as `.md`, an npm log as it is (only what the search and filter show)
 - A **New version available** button when there is one; it [updates Parlens](#update)
-- **npm logs** page to inspect `dev` / `preview` / `build` outputs
+- **npm logs** page to inspect `dev` / `preview` / `build` outputs; it appears with the first npm task
 
 ---
 

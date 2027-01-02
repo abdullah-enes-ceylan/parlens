@@ -9,6 +9,7 @@
 ### Changed
 
 - **The remaining quota of Claude and Codex is up to date.** Parlens now asks them like Antigravity, every five minutes while you look at the page and when you open the quota window, without using quota. What you use in their own apps counts too; until now the numbers were from their last answers on this computer. Claude Code has to be 2.1.350 or newer. Below an old number of any agent the page says that less may be left.
+- The page **npm logs** is only in the menu if an npm task has run through Parlens.
 - The viewer shows the logo next to its name.
 - In the theme Plain, every room, conversation and agent in the columns at the sides stands in a box of its own, and the settings of an agent open inside its box.
 

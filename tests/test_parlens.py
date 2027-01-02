@@ -8179,6 +8179,42 @@ class TestViewerPage(unittest.TestCase):
         self.assertEqual(self._quota_js("en", script)[0], ["agy 68% Dec 31", False])
         self.assertEqual(self._quota_js("en", script)[4], ["claude unknown as of Dec 24 09:00", False])
 
+    def test_the_npm_page_is_for_who_uses_npm(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            log_dir = Path(tmp).resolve()
+            srv = start_viewer_in_background(ViewerStore(log_dir), host="127.0.0.1", port=0)
+            try:
+                def told() -> bool:
+                    with urllib.request.urlopen(f"http://127.0.0.1:{srv.server_address[1]}/api/live", timeout=5) as r:
+                        return json.load(r)["npm_logs"]
+
+                (log_dir / "service.log").write_text("of Parlens itself", encoding="utf-8")
+                self.assertIs(told(), False)
+                (log_dir / "shop-1a2b3c-dev.log").write_text("> dev", encoding="utf-8")
+                self.assertIs(told(), True)
+            finally:
+                srv.shutdown()
+                srv.server_close()
+        self.assertRegex(self.page, r'<button id="tabLogs"[^>]* hidden>')  # until it is known
+
+    @unittest.skipUnless(shutil.which("node"), "needs Node.js")
+    def test_the_npm_tab_comes_by_itself(self) -> None:
+        at = self.page.index("async function pollLive()")
+        js = """
+            const state = { tab: 'stream', live: { byTurn: new Map() }, liveSeen: new Map(), service: true }, els = { tabLogs: { hidden: true } }, seen = [];
+            const render = () => {}, updatePendingTimers = () => {}, updateLabels = () => {}; let answer;
+            const fetch = async () => { if (!answer) throw new Error('off'); return { ok: true, json: async () => ({ service: true, runs: [], ...answer }) }; };
+        """ + self.page[at:self.page.index("\n}\n", at) + 3] + """
+            (async () => {
+              for (const [now, tab] of [[{ npm_logs: false }, 'stream'], [{ npm_logs: true }, 'stream'], [null, 'stream'], [{ npm_logs: false }, 'logs'], [{ npm_logs: false }, 'room'], [{}, 'room']]) {
+                answer = now; state.tab = tab; await pollLive(); seen.push(els.tabLogs.hidden);
+              }
+              console.log(JSON.stringify(seen));
+            })();"""
+        out = subprocess.run(["node", "-"], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout
+        # Who is looking at it keeps it; an older service that doesn't say it hides nothing.
+        self.assertEqual(json.loads(out), [True, False, False, False, True, False])
+
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_one_of_something_is_not_plural(self) -> None:
         script = "console.log(JSON.stringify(['stepsDone', 'msgCount', 'sessions'].map(k => [0, 1, 2].map(n => counted(k, n))).concat([[1440, 60, 120].map(quotaWindow)])))"
