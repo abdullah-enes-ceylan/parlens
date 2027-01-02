@@ -349,6 +349,12 @@ CLAUDE_WRITE_PERMISSION = {"accept-edits": "acceptEdits", "auto": "auto"}
 # (`echo x > file`; seen with claude 2.1.350). With dontAsk Claude Code itself refuses all that
 # is not known to only read, so `git log` works and `git branch x` doesn't. The settings files
 # stay out because an allow rule in them (e.g. for Bash) would let writes through again.
+CLAUDE_SAYS_USAGE = (2, 1, 350)
+# No hooks, MCP servers or tools, and no conversation that is left behind.
+CLAUDE_USAGE_OPTIONS = (
+    "--output-format", "stream-json", "--verbose", "--no-session-persistence", "--setting-sources", "", "--strict-mcp-config",
+    "--tools", "",
+)
 CLAUDE_READ_ONLY = (
     "--permission-mode", "dontAsk",
     "--setting-sources", "",

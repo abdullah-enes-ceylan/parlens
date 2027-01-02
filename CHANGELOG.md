@@ -8,6 +8,7 @@
 
 ### Changed
 
+- **Claude's remaining quota is up to date.** Parlens now asks Claude Code for it every few minutes while you look at the page, without using quota. What you use in the Claude app counts too; until now the number was from Claude's last run through Parlens. Needs Claude Code 2.1.350 or newer. Below an old number of any agent the page says that less may be left.
 - The viewer shows the logo next to its name.
 - In the theme Plain, every room, conversation and agent in the columns at the sides stands in a box of its own, and the settings of an agent open inside its box.
 

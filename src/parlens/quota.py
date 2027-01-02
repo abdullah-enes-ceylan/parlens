@@ -3,8 +3,11 @@
 Every agent tells it in its own way:
 - agy: `agy usage --json`, asked by the process that serves the viewer, at most every few minutes.
 - Codex: its session files hold the numbers of its last answers, also of those outside of Parlens.
-- Claude: only its runs say it, so every process remembers the last one in the log folder. What is
-  used in the Claude app isn't seen, therefore each number carries the time it is from.
+- Claude: `claude -p /usage`, asked like agy. Every run says it too, and the last one is remembered in the
+  log folder: for a Claude that is too old for the question, or while it doesn't answer.
+
+Only what agy and Claude say when they are asked counts what was used elsewhere, such as in their apps, so each
+number carries the time it is from.
 
 A number that isn't understood is left out: the formats belong to the CLIs and may change with any
 update. Next to these numbers stand account data and other people's conversations, so only the
@@ -20,6 +23,7 @@ import os
 import threading
 import time
 import uuid
+from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -29,13 +33,14 @@ from .live import _read_with_retry, _replace_with_retry
 
 log = logging.getLogger("parlens.quota")
 
-AGY_EVERY_S = 300.0
-AGY_RETRY_S = 60.0  # after it failed
+ASK_EVERY_S = 300.0
+RETRY_S = 60.0  # after it failed
 CODEX_FILES = 5  # look into this many of the newest session files
 CODEX_TAIL_BYTES = 262_144  # the numbers follow every answer, so they stand near the end
 HOURS_5, WEEK = 300, 10_080  # minutes
 _AGY_WINDOWS = {"5h": HOURS_5, "weekly": WEEK}
 _CLAUDE_WINDOWS = {"five_hour": HOURS_5, "seven_day": WEEK}
+_CLAUDE_KINDS = {"session": HOURS_5, "weekly_all": WEEK}
 
 Limit = dict[str, Any]
 
@@ -109,6 +114,25 @@ def parse_claude(info: Any) -> list[Limit]:
     for name, minutes in _CLAUDE_WINDOWS.items():
         window = _dict(windows.get(name))
         limits.append(_limit(minutes, _left(window.get("utilization")), window.get("resetsAt")))
+    return [q for q in limits if q]
+
+
+def parse_claude_usage(text: str) -> list[Limit]:
+    """The limits in what `claude -p /usage` prints as stream-json; empty if it isn't understood."""
+    limits = []
+    for line in text.splitlines():
+        if '"usage_report"' not in line:
+            continue
+        try:
+            report = _dict(_dict(json.loads(line)).get("usage_report"))
+        except ValueError:
+            continue
+        for said in map(_dict, _list(_dict(report.get("rate_limits")).get("limits"))):
+            used = _number(said.get("percent"))
+            if not said.get("scope"):  # with one it is for a single model
+                limits.append(_limit(
+                    _CLAUDE_KINDS.get(str(said.get("kind"))), None if used is None else _left(used / 100), said.get("resets_at"),
+                ))
     return [q for q in limits if q]
 
 
@@ -191,53 +215,68 @@ def remember(log_dir: Path, agent: str, limits: list[Limit], observed_at: float)
             pass
 
 
+class _Asked:
+    """An agent that says it when it is asked. That takes a few seconds, so a thread does it."""
+
+    def __init__(self, agent: str, ask: Callable[[], str | None], parse: Callable[[str], list[Limit]]) -> None:
+        self._agent, self._ask, self._parse = agent, ask, parse
+        self._lock = threading.Lock()
+        self._said: tuple[list[Limit], float] | None = None
+        self._asked_at: float | None = None
+        self._asking = False
+        self._failed = False
+
+    def _is_due(self, now: float) -> bool:
+        if self._asked_at is None or not 0 <= now - self._asked_at < (RETRY_S if self._failed else ASK_EVERY_S):
+            return True
+        limits = self._said[0] if self._said else []
+        return any(q["resets_at"] and self._asked_at < q["resets_at"] <= now for q in limits)
+
+    def _run(self, now: float) -> None:
+        said, failed = None, False
+        try:
+            text = self._ask()
+            limits = self._parse(text) if text else []
+            said = (limits, now) if limits else None
+        except Exception as e:  # its text could hold what the agent printed
+            log.warning("%s did not say how much quota is left: %s", self._agent, type(e).__name__)
+            said, failed = self._said, True
+        finally:
+            with self._lock:
+                self._said, self._failed, self._asking = said, failed, False
+
+    def get(self, now: float) -> tuple[tuple[list[Limit], float] | None, bool]:
+        """(what it said last, whether it is being asked right now)"""
+        with self._lock:
+            ask = not self._asking and self._is_due(now)
+            if ask:
+                self._asking, self._asked_at = True, now
+        if ask:
+            threading.Thread(target=self._run, args=(now,), name=f"parlens-quota-{self._agent}", daemon=True).start()
+        with self._lock:
+            return self._said, self._asking
+
+
 class QuotaBoard:
     """The quotas of the installed agents, for the viewer."""
 
     def __init__(self, runner: Any) -> None:
         self._runner = runner
-        self._lock = threading.Lock()
-        self._agy: tuple[list[Limit], float] | None = None
-        self._asked_at: float | None = None
-        self._asking = False
-        self._failed = False
-
-    def _agy_is_due(self, now: float) -> bool:
-        if self._asked_at is None or not 0 <= now - self._asked_at < (AGY_RETRY_S if self._failed else AGY_EVERY_S):
-            return True
-        limits = self._agy[0] if self._agy else []
-        return any(q["resets_at"] and self._asked_at < q["resets_at"] <= now for q in limits)
-
-    def _ask_agy(self, now: float) -> None:
-        said, failed = None, False
-        try:
-            text = self._runner.agy_usage()
-            limits = parse_agy(text) if text else []
-            said = (limits, now) if limits else None
-        except Exception as e:  # its text could hold what agy printed
-            log.warning("agy did not say how much quota is left: %s", type(e).__name__)
-            said, failed = self._agy, True
-        finally:
-            with self._lock:
-                self._agy, self._failed, self._asking = said, failed, False
+        self._agy = _Asked("agy", runner.agy_usage, parse_agy)
+        self._claude = _Asked("claude", runner.claude_usage, parse_claude_usage)
 
     def snapshot(self, now: float | None = None) -> dict[str, Any]:
-        """What is known now. Doesn't wait for agy: `refreshing` says that it is being asked."""
+        """What is known now. Doesn't wait for an answer: `refreshing` says that an agent is being asked."""
         now = time.time() if now is None else now
-        with self._lock:
-            ask = not self._asking and self._agy_is_due(now)
-            if ask:
-                self._asking, self._asked_at = True, now
-        if ask:
-            threading.Thread(target=self._ask_agy, args=(now,), name="parlens-quota", daemon=True).start()
-        with self._lock:
-            agy, refreshing = self._agy, self._asking
+        (agy, agy_asked), (claude, claude_asked) = self._agy.get(now), self._claude.get(now)
+        refreshing = agy_asked or claude_asked
+        claude = max((got for got in (recall(self._runner.config.log_dir, "claude"), claude) if got), key=lambda got: got[1], default=None)
         # Not available_agents(): an agent turned off for MCP clients still works in rooms.
         installed = self._runner.backends
         said = {
             "agy": agy if self._runner.agy_installed() else None,
             "codex": read_codex() if "codex" in installed else None,
-            "claude": recall(self._runner.config.log_dir, "claude") if "claude" in installed else None,
+            "claude": claude if "claude" in installed else None,
         }
         agents = []
         for agent, known in said.items():

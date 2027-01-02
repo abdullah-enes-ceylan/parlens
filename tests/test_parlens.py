@@ -8191,13 +8191,15 @@ class TestViewerPage(unittest.TestCase):
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
     def test_quota_details(self) -> None:
         script = """
+            Date.now = () => at(26, 11) * 1000 + 60000;
             const d = quotaDetails({ agent: 'agy', observed_at: at(26, 11), limits: [q(10080, 68, at(31, 0), true, 'Gemini <b>'), q(300, 90, at(26, 18), true, 'Gemini <b>'), q(300, 7, null, false, 'Claude and GPT models')] });
             const c = quotaDetails({ agent: 'claude', observed_at: at(25, 9), limits: [q(300, null, at(26, 10))] });
+            if (!quotaDetails({ agent: 'codex', observed_at: at(25, 9), limits: [] }).includes('quota-note')) throw new Error('not for every agent');
             console.log(JSON.stringify([words(d), d.includes('Gemini <b>'), words(c), [300, 10080, 43200, 1440, 120, 45].map(quotaWindow)]));"""
         agy, raw, claude, windows = self._quota_js("tr", script)
         self.assertEqual(agy, "agy 11:00 itibarıyla Gemini &lt;b> Haftalık %68 31 Ara 00:00 5 saatlik %90 18:00 Claude ve GPT modelleri 5 saatlik %7")
         self.assertFalse(raw)
-        self.assertRegex(claude, r"^claude 25 Ara 09:00 itibarıyla 5 saatlik bilinmiyor yenilendi Claude uygulamasında")
+        self.assertRegex(claude, r"^claude 25 Ara 09:00 itibarıyla 5 saatlik bilinmiyor yenilendi Bu sayı eski")
         self.assertEqual(windows, ["5 saatlik", "Haftalık", "30 günlük", "1 günlük", "2 saatlik", "45 dakikalık"])
 
     @unittest.skipUnless(shutil.which("node"), "needs Node.js")
@@ -12816,13 +12818,30 @@ class TestQuota(unittest.TestCase):
         remember(self.log_dir, "claude", parse_claude(self._claude(0.7)["rate_limit_info"]), self.NOW)  # and it recovers
         self.assertEqual(_left(), 30)
 
-    def _board(self, runner: AgyRunner, answer):
-        """A board whose agy says `answer` (text, exception or function), and the calls to it."""
+    def _usage(self, *limits: dict, **more) -> str:
+        """Output of `claude -p /usage`; without limits for somebody who pays by use."""
+        report = {"session": {"total_cost_usd": 0}, "rate_limits": {"limits": list(limits), "extra_usage": {"monthly_limit": 1000}} if limits else None}
+        events = [{"type": "system", "subtype": "init", "cwd": "secret words"}, {"type": "assistant", "usage_report": report, **more}, {"type": "result", "result": "secret words"}]
+        return "a warning\n" + "\n".join(map(json.dumps, events))
+
+    def _window(self, kind: str, percent, resets: float | None = None, **more) -> dict:
+        return {"kind": kind, "group": kind.split("_")[0], "percent": percent, "resets_at": None if resets is None else self._iso(resets).replace("Z", "+00:00"), "scope": None, **more}
+
+    def _board(self, runner: AgyRunner, answer, claude=None, version: str = "2.1.350 (Claude Code)"):
+        """A board whose agy says `answer` (text, exception or function), and the calls to it. `claude`: the same for Claude."""
         from parlens.quota import QuotaBoard
 
         calls: list[list[str]] = []
+        self.asked_claude: list[list[str]] = []
 
-        def _exec(cmd, cwd, timeout_s, job=None):
+        def _exec(cmd, cwd, timeout_s, job=None, env=None, label="agy"):
+            if label == "claude":
+                if cmd[1:] == ["--version"]:
+                    return (1, "", "") if claude is None else (0, version, "")
+                self.asked_claude.append(cmd[1:])
+                if isinstance(claude, Exception):
+                    raise claude
+                return 0, claude() if callable(claude) else claude, ""
             calls.append(cmd[1:])
             if callable(answer):
                 return 0, answer(), ""
@@ -12866,6 +12885,49 @@ class TestQuota(unittest.TestCase):
         for private in ("example.com", "secret words", "free"):
             self.assertNotIn(private, shown)
         self.assertEqual(calls, [["usage", "--json"]])
+
+    def test_claude_says_it_itself(self) -> None:
+        # Of the whole account, also what was used in the Claude app.
+        from parlens.quota import parse_claude, remember
+
+        remember(self.log_dir, "claude", parse_claude(self._claude(0.06, 0.01)["rate_limit_info"]), self.NOW - 60)
+        said = self._usage(self._window("session", 21, self.NOW + 900), self._window("weekly_all", 3, self.NOW + 9000),
+                           self._window("weekly_scoped", 99, scope={"model": "x"}), self._window("weekly_all", "4"), self._window("new", 5), account="me@example.com")
+        answer = threading.Event()
+        self.addCleanup(answer.set)
+        board, _ = self._board(self._runner(), "{}", lambda: answer.wait(5) and said)
+        self.assertEqual([q["left"] for a in board.snapshot(self.NOW)["agents"] for q in a["limits"]], [94, 99])  # until it has answered
+        answer.set()
+        got = self._settled(board, self.NOW)["claude"]
+        self.assertEqual((got["observed_at"], [(q["minutes"], q["left"], q["resets_at"]) for q in got["limits"]]),
+                         (self.NOW, [(300, 79, self.NOW + 900), (10080, 97, self.NOW + 9000)]))
+        self.assertNotIn("example.com", json.dumps(got))
+        self._settled(board, self.NOW + 200)
+        self.assertEqual(len(self.asked_claude), 1)
+        remember(self.log_dir, "claude", parse_claude(self._claude(0.5, 0.1)["rate_limit_info"]), self.NOW + 210)  # a run since then
+        self.assertEqual(self._settled(board, self.NOW + 220)["claude"]["limits"][0]["left"], 50)
+        self._settled(board, self.NOW + 301)
+        self.assertEqual(len(self.asked_claude), 2)
+        asked = self.asked_claude[0]
+        self.assertEqual(asked[:2], ["-p", "/usage"])
+        self.assertIn("--no-session-persistence", asked)
+        self.assertEqual([asked[asked.index(o) + 1] for o in ("--setting-sources", "--tools")], ["", ""])  # no hooks, and no tools
+
+    def test_claude_that_does_not_say_it(self) -> None:
+        # Then the number of its last run stays. An older one would take /usage for a prompt, and that costs quota.
+        from parlens.quota import parse_claude, remember
+
+        remember(self.log_dir, "claude", parse_claude(self._claude(0.06)["rate_limit_info"]), self.NOW - 60)
+        fine = self._usage(self._window("session", 21, self.NOW + 900))
+        for version, said, asks in (("2.1.349 (Claude Code)", fine, 0), ("1.9", fine, 0), ("what", fine, 0), ("3.0.0", fine, 1), ("2.1.350", self._usage(), 1),
+                                    ("2.1.350", "", 1), ("2.1.350", "[]\n{\n5", 1), ("2.1.350", BridgeError("me@example.com"), 1)):
+            with self.subTest(version=version, said=str(said)[:20]):
+                board, _ = self._board(self._runner(), "{}", said, version)
+                with self.assertLogs("parlens.quota", "WARNING") if isinstance(said, Exception) else contextlib.nullcontext() as logged:
+                    got = self._settled(board, self.NOW)["claude"]
+                self.assertEqual((len(self.asked_claude), got["limits"][0]["left"]), (asks, 79 if said is fine and asks else 94))
+                if logged:
+                    self.assertNotIn("example.com", "\n".join(logged.output))
 
     def test_a_limit_whose_time_has_passed_is_unknown(self) -> None:
         from parlens.quota import parse_claude, remember
@@ -12951,7 +13013,7 @@ class TestQuota(unittest.TestCase):
         with mock.patch("parlens.runner.subprocess.Popen", side_effect=_slow):
             asking = threading.Thread(target=_ask)
             asking.start()
-            _wait_for(lambda: runner._usage_job and runner._usage_job.proc, step=0.01)
+            _wait_for(lambda: "agy" in runner._usage_jobs and runner._usage_jobs["agy"].proc, step=0.01)
         runner.cleanup_all()
         asking.join(8)
         self.assertFalse(asking.is_alive())
@@ -12972,6 +13034,7 @@ class TestQuota(unittest.TestCase):
         self._codex("2026/12/26", "a", self._limits(resets=time.time() + 900), mtime=time.time())
         runner = self._runner()
         runner.config.agy_path = None
+        del runner.backends["claude"]
         got = _get(runner)
         self.assertEqual((got["refreshing"], got["agents"][0]["agent"], got["agents"][0]["limits"][0]["left"]), (False, "codex", 92))
         self.assertEqual(_get(None), {"refreshing": False, "agents": []})

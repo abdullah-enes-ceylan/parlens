@@ -20,6 +20,8 @@ from .agents import AGENTS
 from .agy_backend import AgyBackend
 from .backends import (
     AGENT_NAMES,
+    CLAUDE_SAYS_USAGE,
+    CLAUDE_USAGE_OPTIONS,
     WRITE_MODES,
     AgentOutcome,
     AgentRequest,
@@ -31,6 +33,7 @@ from .backends import (
     NoReplyError,
     QuotaError,
     WatchdogError,
+    claude_turn_env,
     discover_claude_path,
     discover_codex_path,
     is_quota_error,
@@ -156,7 +159,7 @@ class AgyRunner:
         self._cli_models: dict[str, tuple[list[str], float]] = {}  # agent -> its models, and when it was asked
         self._jobs: dict[str, JobRecord] = {}
         self._jobs_lock = threading.Lock()
-        self._usage_job: JobRecord | None = None  # a running `agy usage`
+        self._usage_jobs: dict[str, JobRecord] = {}  # agent -> the question how much quota is left
         self.on_done: Callable[..., None] | None = None  # see notify.py
         self.agy = AgyBackend(self)
         self.backends: dict[str, Backend] = {"agy": self.agy}
@@ -1295,21 +1298,37 @@ class AgyRunner:
             return None
         if not re.search(r"^\s+usage\s", self.agy.help_text or "", re.MULTILINE):
             return None
+        return self._ask_usage("agy", [str(self.config.agy_path), "usage", "--json"])
+
+    def claude_usage(self) -> str | None:
+        """What `claude -p /usage` prints (see quota.py). Claude answers it itself: no model, no quota.
+
+        None if this Claude is older than the first one it was tried with: it could take it for a prompt."""
+        backend = self.backends.get("claude")
+        if backend is None:
+            return None
+        env = claude_turn_env()
+        version = re.match(r"(\d+)\.(\d+)\.(\d+)", self._ask_usage("claude", [backend.path, "--version"], env) or "")
+        if not version or tuple(map(int, version.groups())) < CLAUDE_SAYS_USAGE:
+            return None
+        return self._ask_usage("claude", [backend.path, "-p", "/usage", *CLAUDE_USAGE_OPTIONS], env)
+
+    def _ask_usage(self, agent: str, cmd: list[str], env: dict[str, str] | None = None) -> str | None:
         job = JobRecord("usage", "usage", "", None, "plan", "", time.monotonic(), time.time())
         with self._jobs_lock:
             if self._publisher_stop.is_set():  # Parlens is stopping
                 return None
-            self._usage_job = job
+            self._usage_jobs[agent] = job
         # Mostly it takes three seconds, now and then much longer.
-        rc, out, _ = self._exec_process([str(self.config.agy_path), "usage", "--json"], Path.home(), 30, job=job)
+        rc, out, _ = self._exec_process(cmd, Path.home(), 30, job=job, env=env, label=agent)
         if rc != 0:
-            raise BridgeError(f"agy usage failed (exit {rc})")
+            raise BridgeError(f"{agent} did not say its usage (exit {rc})")
         return out
 
     def cleanup_all(self) -> None:
         self._publisher_stop.set()
         with self._jobs_lock:
-            jobs = [*self._jobs.values(), *([self._usage_job] if self._usage_job else [])]
+            jobs = [*self._jobs.values(), *self._usage_jobs.values()]
         for job in jobs:
             with job.lock:
                 proc = job.proc
