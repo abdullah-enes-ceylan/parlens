@@ -31,6 +31,8 @@ from .backends import (
 )
 from .config import IS_WINDOWS, BridgeConfig, find_program
 from .processes import agent_env
+from .project_trust import agy_programs
+from .quota import parse_agy
 
 if TYPE_CHECKING:
     from .runner import AgyRunner
@@ -148,11 +150,12 @@ class AgyBackend(Backend):
                 cmd += ["--add-dir", str(gate(self.config.log_dir, req.folder))]
             # Through stdin: a command line is limited to ~32K characters on Windows and
             # visible to every user in the process list on Linux and macOS.
-            env = agent_env()
-            if req.mode == "plan" and (home := self._home_without_servers()):
+            env, home = agent_env(), None
+            self.runner.check_log_dir()
+            if req.mode == "plan" and (home := self._home_without_servers(req)):
                 env = with_home(env, home)
             log_file = None
-            if "--log-file" in (self.help_text or ""):
+            if home is None and "--log-file" in (self.help_text or ""):
                 log_file = new_log_file(self.config.log_dir)
                 cmd += ["--log-file", str(log_file)]
             return AgentCommand(cmd, sent, env, log_file)
@@ -163,29 +166,42 @@ class AgyBackend(Backend):
             )
         return AgentCommand([*cmd, "--print", sent], None, agent_env())
 
-    def _home_without_servers(self) -> Path | None:
+    def _home_without_servers(self, req: AgentRequest) -> Path | None:
         """See agy_home.py. Only if agy is signed in there as well: asked once, without a model."""
-        home = home_without_servers(self.config.log_dir)
-        if home is None:
+        # Programs of a project that the user trusts are to find the user's own home.
+        if not re.search(r"^\s+usage\s", self.help_text or "", re.MULTILINE) or (req.folder and agy_programs(req.folder)):
             return None
         with self._home_lock:
-            if self._home_works is None or (not self._home_works and time.monotonic() - self._home_asked > HOME_RETRY_S):
-                self._home_asked, self._home_works = time.monotonic(), False
-                if re.search(r"^\s+usage\s", self.help_text or "", re.MULTILINE):
-                    try:
-                        rc, _, _ = self.runner._exec_process(
-                            [str(self.config.agy_path), "usage", "--json"], self.config.log_dir, 30, env=with_home(agent_env(), home),
-                        )
-                        self._home_works = rc == 0
-                    except BridgeError as e:
-                        log.info("agy can't be used without the user's MCP servers: %s", e)
+            if self._home_works is False and time.monotonic() - self._home_asked < HOME_RETRY_S:
+                return None
+            home = home_without_servers()
+            if home is None or self._home_works:
+                return home
+            self._home_asked, self._home_works = time.monotonic(), False
+            try:
+                rc, out, _ = self.runner._exec_process(
+                    [str(self.config.agy_path), "usage", "--json"], self.config.log_dir, 30, job=req.job, env=with_home(agent_env(), home),
+                )
+                self._home_works = rc == 0 and bool(parse_agy(out))
+            except BridgeError as e:
+                if req.job and req.job.cancelled:
+                    self._home_works = None
+                    raise
+                self._home_asked -= HOME_RETRY_S - 60  # perhaps only a slow connection
+                log.info("agy can't be used without the user's MCP servers: %s", e)
             return home if self._home_works else None
+
+    def run_failed(self) -> None:
+        """Ask again whether agy is signed in there."""
+        with self._home_lock:
+            self._home_works = None
 
     def new_stream(self) -> AgyStream:
         return AgyStream()
 
     def outcome(self, stream: AgyStream, returncode: int, stdout: str, req: AgentRequest) -> AgentOutcome | None:
         if returncode != 0:
+            self.run_failed()
             return None
         data = stream.result
         if data is None:

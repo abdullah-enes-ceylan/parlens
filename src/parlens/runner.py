@@ -19,7 +19,7 @@ from typing import Any, Callable
 from .agents import AGENTS
 from . import __version__
 from .agy_backend import AgyBackend
-from .agy_home import waited_note, waiting_for
+from .agy_home import forget_log_file, waited_note, waiting_for
 from .backends import (
     AGENT_NAMES,
     CLAUDE_SAYS_USAGE,
@@ -914,7 +914,8 @@ class AgyRunner:
 
         def _on_silence() -> None:
             nonlocal waited, looked
-            if time.monotonic() - looked < SLOW_TOOLS_EVERY_S:
+            # Its first step comes when it waits no longer.
+            if stream.steps or time.monotonic() - looked < SLOW_TOOLS_EVERY_S:
                 return
             looked = time.monotonic()
             now = waiting_for(call.log_file)
@@ -941,8 +942,9 @@ class AgyRunner:
                 **({"on_silence": _on_silence} if call.log_file else {}),
             )
         except BridgeError as e:
-            if waited and not stream.steps:  # stopped while it waited
-                e = type(e)(f"{e}\n{waited_note(*waited)}")
+            why = f"\n{waited_note(*waited)}" if waited and not stream.steps else ""  # stopped while it waited
+            if why:
+                e = type(e)(f"{e}{why}")
             reason = str(e)
             files = changes_since(self._before.get(turn_id), cwd)
             if stream.partial_text:
@@ -960,7 +962,7 @@ class AgyRunner:
             if files:
                 e = type(e)(f"{e}\n{changes_text(files)}")
                 e.files = files
-            e.reason = CANCELLED_TEXT if status == "CANCELLED" else reason
+            e.reason = CANCELLED_TEXT + why if status == "CANCELLED" else reason
             e.partial = stream.partial_text
             e.model = getattr(stream, "model", None) or req.model
             raise e from None
@@ -968,10 +970,7 @@ class AgyRunner:
             if said := getattr(stream, "quota", None):
                 remember(self.config.log_dir, backend.id, *said)
             if call.log_file:
-                try:
-                    call.log_file.unlink(missing_ok=True)
-                except OSError as e:
-                    log.warning("agy's log of this run could not be deleted: %s", e)
+                forget_log_file(call.log_file)
 
         elapsed = time.monotonic() - started
         files = changes_since(self._before.get(turn_id), cwd)
@@ -995,14 +994,15 @@ class AgyRunner:
                 )
             if hint := backend.hint(stderr):
                 err_text = f"{hint}\n{err_text}"
-            _record("error", status, err_text, **shown_files)
+            why = f"\n{waited_note(*waited)}" if waited else ""
+            _record("error", status, err_text + why, **shown_files)
             exc_cls = QuotaError if is_quota_error(f"{stderr}\n{_reported(stdout)}\n{getattr(stream, 'last_error', None) or ''}") else BridgeError
-            exc = exc_cls(err_text + files_line)
+            exc = exc_cls(err_text + why + files_line)
             exc.files = files
             said = stderr.strip() or getattr(stream, "last_error", None) or _plain_lines(stdout) or "no error message"
             said = truncate(said, 1500, tail=True)
             exc.partial, exc.model = stream.partial_text, getattr(stream, "model", None) or req.model
-            exc.reason = f"{hint + ' ' if hint else ''}{backend.cli} exited {returncode} without a result: {said}"
+            exc.reason = f"{hint + ' ' if hint else ''}{backend.cli} exited {returncode} without a result: {said}{why}"
             raise exc
         if waited:
             end.note = "\n".join(filter(None, (end.note, waited_note(*waited))))
@@ -1012,6 +1012,7 @@ class AgyRunner:
         if before:
             end.tokens = _add(before[1].tokens, end.tokens)
             end.cache_tokens = _add(before[1].cache_tokens, end.cache_tokens)
+            end.note = end.note or before[1].note
         elif backend.may_go_on(end, req) and not (job and job.cancelled):
             left = req.timeout_s - math.ceil(elapsed) if req.timeout_s else 0
             if not req.timeout_s or left >= self.config.min_timeout_s:

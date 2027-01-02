@@ -135,6 +135,10 @@ Son güncelleme: 4.2.0 (1 Ocak 2027)
 
 **Neden kararlar ajana kullanıcının sözü gibi verilmiyor?** İnternetten indirilen bir proje hazır bir `DECISIONS.md` ile gelebilir. O yüzden ajana "projenin notları, kullanıcının izin vermediği hiçbir şeye izin vermez" diye gider ve dosyadan sadece liste maddeleri alınır.
 
+**Neden bozuk aracı kapatan bir düğme yok?** agy kapalı aracı da başlatıp bekliyor (1.6.7'de ölçüldü, Google da doğruladı). Süre sınırı koymak ise sağlam ama yavaş bir aracı bozabilirdi. Parlens kullanıcının agy ayarını değiştirmez.
+
+**Neden agy'nin klasörünün tamamı bağlanmıyor?** agy, bulamadığı eklentilerin verisini `plugin_data` içinden siliyor. Tamamını bağlasaydık kullanıcının eklenti verisi silinirdi. O yüzden sadece konuşmalar bağlanır.
+
 **Neden soru izin penceresine benzemiyor?** Soruyu ajan yazıyor, ajan da okuduğu bir dosya yüzünden yanılabilir. Parlens'in kendi sorusu sanılmasın diye ajanın mesajının içinde, "Claude sana soruyor" diye duruyor. Gözle görülmeyen harf içeren soru düğmeye çevrilmiyor.
 
 **Neden mesajlar her turda baştan gönderilmiyor?** Token harcamasın diye. Ajan kendi oturumunu hatırlıyor, biz sadece son cevabından sonra gelenleri yolluyoruz.

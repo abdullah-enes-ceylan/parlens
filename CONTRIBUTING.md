@@ -79,6 +79,7 @@ parlens service stop
 | `quota.py` | How much of each agent's quota is left. |
 | `diff.py` | The git changes for a review, and git itself in a folder that may be somebody else's. |
 | `git_reads.py` | Git for agents that may run no command: the list of commands and options that only read. |
+| `agy_home.py` | Keeps read-only Antigravity from waiting for the user's MCP servers, and says which one it waits for elsewhere. |
 | `agy_git.py`, `opencode_git.py` | How these commands get there from Antigravity (a hook) and from OpenCode (a small MCP server). |
 | `git_programs.py` | Git settings of a project that start programs or lead outside of it. |
 | `permissions.py` | Asks the user to allow a folder. |

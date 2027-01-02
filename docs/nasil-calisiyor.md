@@ -339,6 +339,16 @@ agy ve OpenCode'da komut izinli listeyle karşılaştırılır (`log`, `show`, `
 
 **Kodda:** `git_reads.py` (liste), `agy_git.py`, `opencode_git.py`.
 
+### agy neden araçsız başlıyor
+
+agy, tek mesaj için açıldığında önce kullanıcının bütün MCP araçlarını bekler. Cevap vermeyen bir araç varsa bu 5 dakikayı bulur, kapalı araçta bile. Kendi penceresinde beklemez, o yüzden sadece Parlens yavaş görünürdü.
+
+- **Salt okunurken (Windows):** Araçlar zaten yasaktır. Parlens agy'yi `~/.gemini/parlens-home` klasörüyle açar: araç listesi boştur, konuşmalar ve beceriler gerçek klasöre bağlıdır, ayarlar ve yasaklar kopyalanır. agy'de araç yoksa bu klasör hiç oluşmaz.
+- **Kullanılmadığı haller:** Kullanıcının agy için kurduğu bir kancası (hook) varsa, ayarlarında `~` geçen bir yol varsa ya da güvenilen projenin kendi programları varsa agy eskisi gibi açılır. Yoksa bir koruma kaybolabilirdi.
+- **Yazma izinli modlarda, macOS ve Linux'ta:** Araçlar yüklenir. agy 30 saniyeden uzun beklerse sayfa ve cevap hangi aracı beklediğini ve nasıl silineceğini yazar.
+
+**Kodda:** `agy_home.py`.
+
 ## 13. Kota
 
 Sayfadaki "kalan kota" bilgisi kota harcamadan alınır:

@@ -9,6 +9,8 @@
 ### Changed
 
 - **The remaining quota of Claude and Codex is up to date.** Parlens now asks them like Antigravity, every five minutes while you look at the page and when you open the quota window, without using quota. What you use in their own apps counts too; until now the numbers were from their last answers on this computer. Claude Code has to be 2.1.350 or newer. Below an old number of any agent the page says that less may be left.
+- **A broken MCP server no longer makes Antigravity slow in Parlens.** For a single message agy waits for every MCP server you gave it, up to five minutes if one doesn't answer, and even if you turned it off. In its own window it doesn't wait, so it looked as if Parlens were slow. Read-only agy may not use these servers anyway: on Windows Parlens now starts it without them. Your agy, its sign-in, its conversations and your instructions stay as they are.
+  - In the other modes, on macOS and on Linux, the viewer and the answer say which server agy waits for and how to remove it.
 - The page **npm logs** is only in the menu if an npm task has run through Parlens.
 - The viewer shows the logo next to its name.
 - In the theme Plain, every room, conversation and agent in the columns at the sides stands in a box of its own, and the settings of an agent open inside its box.

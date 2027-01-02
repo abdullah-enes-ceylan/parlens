@@ -601,6 +601,7 @@ Run these steps in order (if you used a virtual environment, replace `parlens` w
 5. Optional — delete files left on disk:
    - Config, logs and rooms are stored in `~/.parlens/` by default (`~/.parlens/config.json` and `~/.parlens/logs/`, with rooms in `~/.parlens/logs/rooms/`). If you upgraded from `agy-lens` and only `~/.agy-lens/` exists, that folder is used instead; a source checkout defaults to `logs/` in its own folder.
    - If you set `log_dir` in `config.json` (or `PARLENS_LOG_DIR`), logs and rooms are in that folder instead (and if you used `PARLENS_CONFIG`, your config file is at that path).
+   - On Windows, if you have MCP servers in Antigravity, Parlens keeps a small folder in `~/.gemini/parlens-home`. You may delete it.
    - If you removed Parlens from Claude by hand, delete the folder `~/.claude/commands/parlens` too.
    - You may delete the folders with config and logs when you are done, but **this deletes your conversation history and rooms for good**.
 

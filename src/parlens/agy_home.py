@@ -7,7 +7,9 @@ only Parlens seems slow, on every message. agy has no option to start without th
 Read-only agy may not use them anyway (PLAN_MODE_DENY). There it gets a home folder of its own, in which it finds
 everything of the user except the servers. The sign-in isn't in that folder but in the system's own store.
 
-- Only on Windows, where it was tried, and only if the user has servers. Anybody else's agy starts as ever.
+- Only on Windows, where it was tried, and only if the user has servers. Anybody else's agy starts as ever. So does
+  one whose guards (hooks) or paths (~) would get lost there.
+- It lies in agy's own folder. Among Parlens's logs it could be synced or lie in a project, with the links in it.
 - agy deletes the data of plugins that it doesn't find (antigravity-cli/plugin_data). So of its data only the
   conversations are the user's own folders, by a junction.
 - Nothing in here is ever deleted with what is in it: behind a junction are the user's own files.
@@ -27,6 +29,7 @@ import time
 import uuid
 from pathlib import Path
 
+from .filelock import file_lock
 from .live import _replace_with_retry
 
 log = logging.getLogger("parlens.agy_home")
@@ -35,11 +38,14 @@ HOMES_ENV = "PARLENS_HOMES"  # the user's own, for git (see agy_git.py)
 NO_SERVERS = '{"mcpServers": {}}'
 # Of agy's settings. Plugins and sidecars bring or are programs of their own.
 _NOT_FILES = {"mcp_config.json", "config.json", "import_manifest.json"}
-_NOT_FOLDERS = {"plugins", "sidecars"}
+_FOLDERS = {"skills", "rules", "workflows", "agents", "projects"}  # no others: agy may delete in one what it misses
 _CONVERSATIONS = ("brain", "conversations")
 _lock = threading.Lock()
 
-_WAITING = re.compile(r"MCP: \d+ server\(s\) still connecting after ([0-9hms.]{1,12}): (.{1,400})")
+# A whole line of agy itself: it also logs parts of messages and files.
+_WAITING = re.compile(
+    r"^I\d{4} [\d:.]+ +\d+ mcp_manager\.go:\d+\] MCP: \d+ server\(s\) still connecting after ([0-9hms.]{1,12}): (.{1,400})$", re.M
+)
 LOG_TAIL = 65_536
 
 
@@ -57,6 +63,16 @@ def _has_servers(config: Path) -> bool:
     return any(
         (plugin / name).exists() for plugin in _inside(config / "plugins") for name in ("mcp_config.json", "mcp.json")
     )
+
+
+def _would_lose(real: Path) -> bool:
+    """A guard of the user that is a program of a plugin or finds its script from where it lies, or a path that begins with ~."""
+    config = real / "config"
+    if any(path.exists() for path in (
+        config / "hooks.json", config / "plugins.json", *(plugin / "hooks.json" for plugin in _inside(config / "plugins")),
+    )):
+        return True
+    return any(b'~' in path.read_bytes() for path in [*config.glob("*.json"), real / "antigravity-cli/settings.json"] if path.is_file())
 
 
 def _inside(folder: Path) -> list[Path]:
@@ -112,13 +128,18 @@ def _make(real: Path, made: Path) -> None:
     files = {made / "config/mcp_config.json": NO_SERVERS.encode()}
     if (config / "config.json").exists():
         settings = json.loads((config / "config.json").read_text(encoding="utf-8-sig"))
-        files[made / "config/config.json"] = json.dumps({k: v for k, v in settings.items() if k not in _NOT_FOLDERS}).encode()
+        settings.pop("sidecars", None)
+        # Those that lie here are missing there. Others come with agy, and may be turned off.
+        mine = {path.name for path in _inside(config / "plugins")}
+        if isinstance(plugins := settings.pop("plugins", None), dict) and (left := {k: v for k, v in plugins.items() if k not in mine}):
+            settings["plugins"] = left
+        files[made / "config/config.json"] = json.dumps(settings, sort_keys=True).encode()
     links = {}
     for path in _inside(config):
         if path.is_dir():
-            if path.name not in _NOT_FOLDERS:
+            if path.name.lower() in _FOLDERS:
                 links[made / "config" / path.name] = path
-        elif path.name not in _NOT_FILES:
+        elif path.is_file() and path.name.lower() not in _NOT_FILES:
             files[made / "config" / path.name] = path.read_bytes()
     for source, copy in ((real / "GEMINI.md", made / "GEMINI.md"), (cli / "settings.json", made / "antigravity-cli/settings.json")):
         if source.exists():
@@ -128,27 +149,28 @@ def _make(real: Path, made: Path) -> None:
         links[made / "antigravity-cli" / name] = cli / name
     # What the user has removed since.
     for path in [*_inside(made / "config"), made / "GEMINI.md", made / "antigravity-cli/settings.json"]:
-        if path in files or path in links or path.name.endswith(".tmp"):
-            continue
         if _is_junction(path):
-            os.rmdir(path)
-        elif path.is_file():
+            if path not in links:
+                os.rmdir(path)
+        elif path.is_file() and path not in files and not path.name.endswith(".tmp"):
             path.unlink()
-    for path, data in files.items():
-        _put(path, data)
     for path, target in links.items():
         _link(path, target)
+    for path, data in files.items():
+        _put(path, data)
 
 
-def home_without_servers(log_dir: Path) -> Path | None:
+def home_without_servers() -> Path | None:
     """The home folder for a read-only run. None: agy is started as ever."""
     real = Path.home() / ".gemini"
-    place = Path(log_dir).resolve() / "agy-home"
+    place = real / "parlens-home"
     try:
-        # A hook of the user may guard something, and finds its script from where hooks.json is.
-        if not IS_WINDOWS or (real / "config/hooks.json").exists() or not _has_servers(real / "config"):
+        if not IS_WINDOWS or not _has_servers(real / "config") or _would_lose(real):
             return None
-        with _lock:
+        place.mkdir(exist_ok=True)
+        with _lock, file_lock(place / "lock") as alone:  # the service and the bridges
+            if not alone:
+                raise OSError("its folder is in use")
             _make(real, place / ".gemini")
     except (OSError, ValueError, AttributeError) as e:
         log.warning("agy is started with the user's MCP servers: %s", e)
@@ -187,6 +209,17 @@ def new_log_file(log_dir: Path) -> Path:
     return Path(log_dir) / f"agy-{uuid.uuid4().hex[:12]}.agylog"
 
 
+def forget_log_file(path: Path) -> None:
+    for left in (3, 2, 1, 0):
+        try:
+            path.unlink(missing_ok=True)
+            return
+        except OSError as e:  # Windows: something that agy started still has it open
+            if not left:
+                log.warning("agy's log of a run could not be deleted yet: %s", e)
+            time.sleep(0.05)
+
+
 def waiting_for(log_file: Path) -> tuple[str, list[str]] | None:
     """(how long, the names of the servers) that agy waits for, from its log. It says so every 30 seconds."""
     try:
@@ -197,24 +230,30 @@ def waiting_for(log_file: Path) -> tuple[str, list[str]] | None:
         return None
     if not found:
         return None
-    names = ["".join(c for c in name if c.isprintable()).strip()[:60] for name in found[-1][1].split(",")]
-    return found[-1][0], [name for name in names if name]
+    # The name may come from a stranger's project, and other agents read the note: no more than a name.
+    names = [re.sub(r"[^\w.:@/-]", "?", name.strip()[:40]) for name in found[-1][1].split(",") if name.strip()]
+    return (found[-1][0], names[:3]) if names else None
 
 
 def waited_note(waited: str, names: list[str]) -> str:
     """For the answer: who made it slow, and what to do."""
     try:
         own = json.loads((Path.home() / ".gemini/config/mcp_config.json").read_text(encoding="utf-8-sig")).get("mcpServers") or {}
-    except (OSError, ValueError, AttributeError):
+    except FileNotFoundError:
         own = {}
+    except (OSError, ValueError, AttributeError):  # with comments, for example
+        own = None
     listed = ", ".join(f"`{name}`" for name in names)
     # Only a name of the user's own may stand in a command: others come from a project or a plugin.
-    removable = [name for name in names if name in own and re.fullmatch(r"[\w.-]+", name)]
+    removable = [name for name in names if name in (own or ()) and re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name)]
     advice = []
     if removable:
         commands = " ".join(f"`agy mcp remove {name}`" for name in removable)
         advice.append(f"To remove it: {commands} (keep a copy of ~/.gemini/config/mcp_config.json; turning it off is not enough).")
-    if len(removable) < len(names):
+    rest = [name for name in names if name not in removable]
+    if rest and (own is None or any(name in own for name in rest)):
+        advice.append("Look for it in ~/.gemini/config/mcp_config.json and remove it there (keep a copy; turning it off is not enough).")
+    elif rest:
         which = "One of them" if removable else "It"
         advice.append(f"{which} comes from a plugin of agy or from this project (.agents/mcp_config.json): remove it there.")
     return (
