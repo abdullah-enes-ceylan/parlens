@@ -2,7 +2,7 @@
 
 Bir şeye bakıp "bunu niye böyle yapmışız?" dediğimizde açılacak dosya. Nasıl çalıştığı burada değil, [nasil-calisiyor.md](nasil-calisiyor.md) dosyasında.
 
-Son güncelleme: 4.2.0 ve sonrası (2 Ocak 2027)
+Son güncelleme: 4.3.0 (2 Ocak 2027)
 
 **İçindekiler**
 
