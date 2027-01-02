@@ -275,7 +275,7 @@ Hepsi birlikte en fazla 150.000 bayt. Fazlaysa en eskiler kısalır. Ajana ayrı
 | `parlens service run` | Arka planda değil, bu pencerede çalıştırır (`parlens viewer` ile aynı) |
 | `parlens shortcut` | Başlat menüsüne ekler |
 | `parlens autostart` | Bilgisayar açılınca servisi başlatır. `--remove` kapatır |
-| `parlens update` | En yeni sürümü kurar. Windows'ta `py -m parlens update` |
+| `parlens update` | En yeni sürümü kurar. Windows'ta `pip` ile kurulduysa `py -m parlens update` |
 | `parlens serve` | Köprüyü başlatır. Bunu uygulaman yapar, sen yazmazsın |
 
 `parlens` bulunamazsa Windows'ta başına `py -m` koy: `py -m parlens doctor`.

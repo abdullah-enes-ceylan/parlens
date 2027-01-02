@@ -560,7 +560,7 @@ Parlens was previously called **agy-lens**. Existing setups keep working without
 
 When a newer version is out, the viewer shows **New version available** next to its search box. Click it and choose **Update**: Parlens installs the new version, restarts itself and opens the page again. Not while agents are working, and never without you. If something goes wrong, the version you have stays.
 
-In a terminal `parlens update` does the same (on Windows `py -m parlens update`, because Windows locks `parlens.exe` while it runs).
+In a terminal `parlens update` does the same. Only if you installed Parlens with `pip` on Windows, write `py -m parlens update` instead, because Windows locks `parlens.exe` while it runs.
 
 Both exist since 4.0.0. From an older version, or if Parlens says that it can't update itself, run the command that matches how you installed Parlens:
 
