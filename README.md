@@ -72,7 +72,7 @@ One line in a terminal, and you don't need Python.
 **Windows:**
 
 ```powershell
-powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/install.ps1 | iex"
+powershell -NoProfile -ExecutionPolicy ByPass -c "cd ~; irm https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/install.ps1 -OutFile install-parlens.ps1; ./install-parlens.ps1"
 ```
 
 **macOS and Linux:**
@@ -81,7 +81,18 @@ powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/abd
 curl -LsSf https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/install.sh | sh
 ```
 
-It says what it will do and asks first. Then it gets [uv](https://docs.astral.sh/uv), a tool that installs Python programs, unless you have it, and uv installs Parlens with a Python of its own. After that it asks which folders and apps you want to use, so you can skip steps 2 and 3: restart the app, and you are done. It needs no administrator rights, and it leaves a Parlens that you already have alone. You can read both scripts first: [install.ps1](https://github.com/abdullah-enes-ceylan/parlens/blob/main/install.ps1), [install.sh](https://github.com/abdullah-enes-ceylan/parlens/blob/main/install.sh). If Linux doesn't know `curl`, use `wget -qO- https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/install.sh | sh`.
+It says what it will do and asks first. Then it gets [uv](https://docs.astral.sh/uv), a tool that installs Python programs, unless you have it, and uv installs Parlens with a Python of its own. After that it asks which folders and apps you want to use, so you can skip steps 2 and 3: restart the app, and you are done. It needs no administrator rights, and it leaves a Parlens that you already have alone. You can read both scripts first: [install.ps1](https://github.com/abdullah-enes-ceylan/parlens/blob/main/install.ps1), [install.sh](https://github.com/abdullah-enes-ceylan/parlens/blob/main/install.sh). The line for Windows leaves `install-parlens.ps1` in your home folder; you can delete it. If Linux doesn't know `curl`, use `wget -qO- https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/install.sh | sh`.
+
+**If the line doesn't work on Windows**, get uv from Microsoft's `winget`, open a new terminal, and install Parlens with it:
+
+```powershell
+winget install --id astral-sh.uv -e
+# open a new terminal, then:
+uv tool install --python 3.13 parlens
+uv tool update-shell
+# open a new terminal, then:
+parlens init
+```
 
 To remove Parlens again: `parlens connect <app> --remove` for the apps you added it to, `parlens shortcut --remove` if you have it in a menu, then `uv tool uninstall parlens`. Your settings and conversations stay in `~/.parlens`.
 

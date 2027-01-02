@@ -7461,7 +7461,9 @@ if "%1 %2"=="tool install" exit /b {rc}""".replace("\n", "\r\n"))
         keep = {k: v for k, v in os.environ.items() if k.upper() in ("SYSTEMROOT", "TEMP", "TMP", "COMSPEC", "PATHEXT", "PSMODULEPATH", "WINDIR")}
         return {k: v for k, v in {
             **keep, "HOME": str(self.home), "USERPROFILE": str(self.home), "LOCALAPPDATA": str(self.home), "APPDATA": str(self.home),
-            "PATH": os.pathsep.join(path), "UV_NO_MODIFY_PATH": "1", **more,
+            "PATH": os.pathsep.join(path), "UV_NO_MODIFY_PATH": "1",
+            # What `~` is for PowerShell.
+            **({"HOMEDRIVE": self.home.drive, "HOMEPATH": str(self.home)[len(self.home.drive):]} if os.name == "nt" else {}), **more,
         }.items() if v}
 
     def _install(self, cwd: Path | None = None, **env: str) -> tuple[int, str, list[str]]:
@@ -7599,6 +7601,77 @@ echo '{installer}' > "$out\"""", "")
         self.assertNotEqual(rc, 0)
         self.assertEqual(calls, [])
         self.assertIn("Parlens was not installed", out)
+
+    def _line(self) -> str:
+        """What the README tells people on Windows to paste."""
+        line, = re.findall(r"^powershell .*install\.ps1.*$", (self.ROOT / "README.md").read_text(encoding="utf-8"), re.M)
+        return line.strip()
+
+    def test_the_line_runs_the_script_from_a_file(self) -> None:
+        # `irm ... | iex` got the script line by line on the first friend's computer: "Missing closing '}'".
+        line = self._line()
+        self.assertNotIn("iex", line)
+        self.assertIn("-NoProfile", line)  # where a user may have an `irm` of their own
+        self.assertNotRegex(line, r"[$%'`]")  # cmd and PowerShell read these differently, and it is pasted into both
+        script = (self.ROOT / "install.ps1").read_text(encoding="ascii")
+        self.assertIn(line, script)
+        self.assertNotRegex(script, r"\biex\b|Invoke-Expression")
+        url = "https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/"
+        self.assertIn(line.replace(url, "%FROM%/"), (self.ROOT / ".github/workflows/install.yml").read_text(encoding="utf-8"))
+
+    @unittest.skipUnless(os.name == "nt", "PowerShell")
+    def test_the_line_gets_uv_and_parlens(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        self._uv()
+        uv = self.home / "uv-to-install.cmd"
+        (self.stands / "uv.cmd").rename(uv)
+        served = {"/uv.ps1": f"""Add-Content -LiteralPath '{self.calls}' "installer $env:UV_INSTALL_DIR"
+
+Copy-Item -LiteralPath '{uv}' (Join-Path $env:UV_INSTALL_DIR 'uv.cmd')
+""".encode("utf-8-sig")}
+
+        class Web(BaseHTTPRequestHandler):
+            def do_GET(self) -> None:
+                body = served.get(self.path)
+                self.send_response(200 if body else 404)
+                self.send_header("Content-Type", "text/plain; charset=utf-8")
+                self.send_header("Content-Length", str(len(body or b"")))
+                self.end_headers()
+                self.wfile.write(body or b"")
+
+            def log_message(self, *args) -> None:
+                pass
+
+        web = ThreadingHTTPServer(("127.0.0.1", 0), Web)
+        self.addCleanup(web.server_close)
+        self.addCleanup(web.shutdown)
+        threading.Thread(target=web.serve_forever, daemon=True).start()
+        base = f"http://127.0.0.1:{web.server_port}/"
+        served["/install.ps1"] = (self.ROOT / "install.ps1").read_bytes().replace(b"https://astral.sh/uv/install.ps1", f"{base}uv.ps1".encode())
+        line = re.sub(r"https://\S+/main/", lambda m: base, self._line())
+        pasted = self.home / "pasted.cmd"  # cmd reads the quotes in its own way
+        pasted.write_text(f"@{line}\r\n", encoding="ascii", newline="")
+        for name, command in (("cmd", ["cmd", "/c", str(pasted)]), ("PowerShell", ["powershell", "-NoProfile", "-c", "-"])):
+            for works in (True, False):
+                with self.subTest(name, works=works):
+                    if not works:
+                        served.pop("/uv.ps1")
+                    done = subprocess.run(command, env=self._env(PARLENS_YES="1"), input="" if name == "cmd" else line + "\n",
+                                          capture_output=True, text=True, errors="replace", timeout=60)
+                    out = done.stdout + done.stderr
+                    calls = self.calls.read_text(encoding="utf-8", errors="replace").splitlines() if self.calls.exists() else []
+                    if works:
+                        kept = served["/uv.ps1"]
+                        self.assertTrue(calls and calls[0].startswith("installer "), out)
+                        self.assertEqual(len([c for c in calls if c.startswith("uv tool install")]), 1, out)
+                        self.assertIn("parlens 9.9.9", out)
+                    else:
+                        served["/uv.ps1"] = kept
+                        self.assertEqual(calls, [], out)
+                        self.assertIn("Parlens was not installed", out)
+                    for file in (*self.bin.glob("*"), self.calls):
+                        file.unlink(missing_ok=True)
 
     def test_what_is_in_the_scripts(self) -> None:
         for name, last in (("install.sh", 'main "$@"'), ("install.ps1", "Install-Parlens")):

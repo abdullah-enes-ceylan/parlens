@@ -1,6 +1,6 @@
 # Installs Parlens on Windows. You don't need Python for it.
 #
-#   powershell -ExecutionPolicy ByPass -c "irm https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/install.ps1 | iex"
+#   powershell -NoProfile -ExecutionPolicy ByPass -c "cd ~; irm https://raw.githubusercontent.com/abdullah-enes-ceylan/parlens/main/install.ps1 -OutFile install-parlens.ps1; ./install-parlens.ps1"
 #
 # 1. It says what it will do, and asks.
 # 2. It installs uv (https://docs.astral.sh/uv), a tool that installs Python programs, unless you have it.
@@ -65,9 +65,15 @@ function Install-Parlens {
     if (-not $uv) {
         $before = $env:UV_INSTALL_DIR
         $env:UV_INSTALL_DIR = $uvDir
-        # In a process of its own: it ends the one it runs in when something goes wrong. 3072 is TLS 1.2, for an old Windows 10.
-        $get = '[Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072; irm https://astral.sh/uv/install.ps1 | iex'
-        & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy ByPass -c $get
+        # As a file: on some computers a script that goes through a pipe arrives line by line. 3072 is TLS 1.2, for an old Windows 10.
+        $file = Join-Path ([IO.Path]::GetTempPath()) "uv-install-$PID.ps1"
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor 3072
+        try {
+            Microsoft.PowerShell.Utility\Invoke-RestMethod https://astral.sh/uv/install.ps1 -OutFile $file
+        } catch { throw $failed -f "uv could not be downloaded. $_" }
+        # In a process of its own: it ends the one it runs in when something goes wrong.
+        & (Get-Process -Id $PID).Path -NoProfile -ExecutionPolicy ByPass -File $file
+        Remove-Item -LiteralPath $file
         $env:UV_INSTALL_DIR = $before
         $uv = Find-Program (Join-Path $uvDir 'uv')
         if (-not $uv) { throw $failed -f 'uv could not be installed.' }

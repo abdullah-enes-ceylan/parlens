@@ -257,6 +257,8 @@ Hepsi birlikte en fazla 150.000 bayt. Fazlaysa en eskiler kısalır. Ajana ayrı
 3. `uv tool install parlens` çalışır. Python'u da `uv` indirir, bilgisayardakine dokunmaz.
 4. `parlens init` klasörleri ve uygulamaları sorar. Port sorulmaz: 8765 doluysa sıradaki boş port seçilir. Port sonradan dolarsa servis açılırken kendisi taşınır ve yenisini `config.json`'a yazar, açık uygulamalar da oradan öğrenir. Yeniden başlatınca taşınmaz, çünkü o sırada portu tutan eski servistir.
 
+Windows'ta betik önce dosyaya iner, sonra çalışır. Eskiden `irm ... | iex` ile doğrudan çalışıyordu, ama bazı bilgisayarlarda betik satır satır geliyor ve "Missing closing '}'" hatası veriyordu. `uv`'nin betiği de aynı nedenle dosyaya iner.
+
 `PARLENS_YES=1` ile hiç sormaz ve 4. adımı atlar. `.github/workflows/install.yml` aynı satırı her hafta temiz Windows, Mac ve Linux bilgisayarlarda dener.
 
 | Komut | Ne yapar |

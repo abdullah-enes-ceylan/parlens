@@ -74,8 +74,8 @@ jobs:
         run: |
           where uv >nul 2>nul && echo uv is here already, so this does not try to get it
           set PARLENS_YES=1
-          powershell -ExecutionPolicy ByPass -c "irm %FROM%/install.ps1 | iex" || exit /b 1
-          powershell -ExecutionPolicy ByPass -c "irm %FROM%/install.ps1 | iex" | findstr /c:"already have" || exit /b 1
+          powershell -NoProfile -ExecutionPolicy ByPass -c "cd ~; irm %FROM%/install.ps1 -OutFile install-parlens.ps1; ./install-parlens.ps1" || exit /b 1
+          powershell -NoProfile -ExecutionPolicy ByPass -c "cd ~; irm %FROM%/install.ps1 -OutFile install-parlens.ps1; ./install-parlens.ps1" | findstr /c:"already have" || exit /b 1
       - name: A new terminal finds it
         shell: powershell
         run: |
@@ -88,7 +88,7 @@ jobs:
           parlens service start; Check
           Invoke-RestMethod http://127.0.0.1:8765/api/health
           parlens service stop; Check
-      - name: PowerShell 7
+      - name: PowerShell 7, and the line of before 2027-01-02, which still stands in some places
         shell: pwsh
         run: |
           $env:PATH += ';' + [Environment]::GetEnvironmentVariable('Path', 'User')
