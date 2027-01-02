@@ -297,7 +297,7 @@ How the service fits with your MCP client:
 
 Features included in the viewer:
 - Instant incremental SSE stream (no full-file re-reads)
-- **Quota left** of each agent and when it is renewed. Looking costs no quota. Antigravity and Claude say it for the whole account, also what you used in their apps (Claude Code 2.1.350 or newer)
+- **Quota left** of each agent and when it is renewed. Looking costs no quota. The agents say it for the whole account, also what you used in their own apps, every five minutes and when you open the window (Claude from Claude Code 2.1.350 on)
 - Three **themes**, each with its own layout: Plain (dark, plain boxes), Soft (light, wide cards) and Chat (dark green, bubbles)
 - **EN / TR** language switch
 - Live numbers for the open conversation: messages, tokens, average time and errors; cache hits and running tasks when you point at them

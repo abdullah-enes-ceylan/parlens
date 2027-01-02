@@ -346,10 +346,10 @@ Sayfadaki "kalan kota" bilgisi kota harcamadan alınır:
 | Ajan | Nereden |
 |---|---|
 | agy | `agy usage` komutundan, en sık 5 dakikada bir |
-| Codex | Kendi oturum dosyalarındaki son sayılardan |
+| Codex | `codex app-server` adlı parçasından, en sık 5 dakikada bir. Cevap vermezse kendi oturum dosyalarındaki son sayılardan |
 | Claude | `claude -p /usage` komutundan, en sık 5 dakikada bir. Claude Code 2.1.350'den eskiyse Parlens üzerinden yapılan son çalıştırmadan, o yüzden eski olabilir |
 
-agy ve Claude hesabın tamamını söyler, kendi uygulamalarında harcanan da içindedir. 15 dakikadan eski bir sayının altında sayfa bunu yazar.
+Kota penceresini açınca, son soru 1 dakikadan eskiyse hepsine hemen sorulur. Ajanlar hesabın tamamını söyler, kendi uygulamalarında harcanan da içindedir. 5 saatlik ve haftalık sınır aynı cevapta gelir. 15 dakikadan eski bir sayının altında sayfa bunu yazar.
 
 **agy'de kota biterse** ve `fallback_models` ayarlıysa sıradaki modele geçilir. Kotası biten model 5 dakika denenmez.
 

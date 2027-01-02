@@ -2,11 +2,12 @@
 
 Every agent tells it in its own way:
 - agy: `agy usage --json`, asked by the process that serves the viewer, at most every few minutes.
-- Codex: its session files hold the numbers of its last answers, also of those outside of Parlens.
+- Codex: its app-server, asked like agy. The session files hold the numbers of its last answers as well, also of
+  those outside of Parlens; they count while it doesn't answer (OpenAI calls the app-server experimental).
 - Claude: `claude -p /usage`, asked like agy. Every run says it too, and the last one is remembered in the
   log folder: for a Claude that is too old for the question, or while it doesn't answer.
 
-Only what agy and Claude say when they are asked counts what was used elsewhere, such as in their apps, so each
+Only what an agent says when it is asked counts what was used elsewhere, such as in their apps, so each
 number carries the time it is from.
 
 A number that isn't understood is left out: the formats belong to the CLIs and may change with any
@@ -35,6 +36,7 @@ log = logging.getLogger("parlens.quota")
 
 ASK_EVERY_S = 300.0
 RETRY_S = 60.0  # after it failed
+FRESH_S = 60.0  # for somebody who opens the quota window
 CODEX_FILES = 5  # look into this many of the newest session files
 CODEX_TAIL_BYTES = 262_144  # the numbers follow every answer, so they stand near the end
 HOURS_5, WEEK = 300, 10_080  # minutes
@@ -158,6 +160,21 @@ def _parse_codex(line: bytes) -> tuple[list[Limit], float] | None:
     return (known, seen) if known else None
 
 
+def parse_codex_usage(text: str) -> list[Limit]:
+    """The limits in the answer of `codex app-server` to account/rateLimits/read; empty if it isn't understood."""
+    try:
+        said = _dict(_dict(_dict(json.loads(text)).get("result")).get("rateLimits"))
+    except ValueError:
+        return []
+    if said.get("limitId") not in (None, "codex"):
+        return []
+    limits = []
+    for window in (_dict(said.get("primary")), _dict(said.get("secondary"))):
+        used = _number(window.get("usedPercent"))
+        limits.append(_limit(window.get("windowDurationMins"), None if used is None else _left(used / 100), window.get("resetsAt")))
+    return [q for q in limits if q]
+
+
 def read_codex() -> tuple[list[Limit], float] | None:
     """What Codex was told last, in Parlens or anywhere else on this computer."""
     home = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex")
@@ -226,8 +243,9 @@ class _Asked:
         self._asking = False
         self._failed = False
 
-    def _is_due(self, now: float) -> bool:
-        if self._asked_at is None or not 0 <= now - self._asked_at < (RETRY_S if self._failed else ASK_EVERY_S):
+    def _is_due(self, now: float, fresh: bool) -> bool:
+        wait_s = RETRY_S if self._failed else FRESH_S if fresh else ASK_EVERY_S
+        if self._asked_at is None or not 0 <= now - self._asked_at < wait_s:
             return True
         limits = self._said[0] if self._said else []
         return any(q["resets_at"] and self._asked_at < q["resets_at"] <= now for q in limits)
@@ -245,10 +263,10 @@ class _Asked:
             with self._lock:
                 self._said, self._failed, self._asking = said, failed, False
 
-    def get(self, now: float) -> tuple[tuple[list[Limit], float] | None, bool]:
+    def get(self, now: float, fresh: bool) -> tuple[tuple[list[Limit], float] | None, bool]:
         """(what it said last, whether it is being asked right now)"""
         with self._lock:
-            ask = not self._asking and self._is_due(now)
+            ask = not self._asking and self._is_due(now, fresh)
             if ask:
                 self._asking, self._asked_at = True, now
         if ask:
@@ -264,19 +282,20 @@ class QuotaBoard:
         self._runner = runner
         self._agy = _Asked("agy", runner.agy_usage, parse_agy)
         self._claude = _Asked("claude", runner.claude_usage, parse_claude_usage)
+        self._codex = _Asked("codex", runner.codex_usage, parse_codex_usage)
 
-    def snapshot(self, now: float | None = None) -> dict[str, Any]:
-        """What is known now. Doesn't wait for an answer: `refreshing` says that an agent is being asked."""
+    def snapshot(self, now: float | None = None, fresh: bool = False) -> dict[str, Any]:
+        """What is known now. Doesn't wait for an answer: `refreshing` says that an agent is being asked.
+        `fresh`: somebody wants to see it right now."""
         now = time.time() if now is None else now
-        (agy, agy_asked), (claude, claude_asked) = self._agy.get(now), self._claude.get(now)
-        refreshing = agy_asked or claude_asked
-        claude = max((got for got in (recall(self._runner.config.log_dir, "claude"), claude) if got), key=lambda got: got[1], default=None)
+        (agy, a), (claude, b), (codex, c) = (asked.get(now, fresh) for asked in (self._agy, self._claude, self._codex))
+        refreshing = a or b or c
         # Not available_agents(): an agent turned off for MCP clients still works in rooms.
         installed = self._runner.backends
         said = {
             "agy": agy if self._runner.agy_installed() else None,
-            "codex": read_codex() if "codex" in installed else None,
-            "claude": claude if "claude" in installed else None,
+            "codex": _newest(codex, read_codex()) if "codex" in installed else None,
+            "claude": _newest(claude, recall(self._runner.config.log_dir, "claude")) if "claude" in installed else None,
         }
         agents = []
         for agent, known in said.items():
@@ -284,6 +303,10 @@ class QuotaBoard:
                 limits, seen = known
                 agents.append({"agent": agent, "observed_at": seen, "limits": [_as_of(q, seen, now) for q in limits]})
         return {"refreshing": refreshing, "agents": agents}
+
+
+def _newest(*said: tuple[list[Limit], float] | None) -> tuple[list[Limit], float] | None:
+    return max((got for got in said if got), key=lambda got: got[1], default=None)
 
 
 def _as_of(limit: Limit, seen: float, now: float) -> Limit:

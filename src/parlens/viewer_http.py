@@ -397,7 +397,8 @@ class _ViewerHandler(BaseHTTPRequestHandler):
             self._send_json(store.compute_stats())
             return
         if path == "/api/quota":
-            self._send_json(self.server.quota.snapshot() if self.server.quota else {"refreshing": False, "agents": []})
+            opened = urllib.parse.parse_qs(parsed.query).get("opened") == ["1"]
+            self._send_json(self.server.quota.snapshot(fresh=opened) if self.server.quota else {"refreshing": False, "agents": []})
             return
         if path == "/api/update":
             opened = urllib.parse.parse_qs(parsed.query).get("opened") == ["1"]

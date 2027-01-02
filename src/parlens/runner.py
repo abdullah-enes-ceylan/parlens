@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 from .agents import AGENTS
+from . import __version__
 from .agy_backend import AgyBackend
 from .backends import (
     AGENT_NAMES,
@@ -61,6 +62,7 @@ CANCELLED_TEXT = "status=CANCELLED: stopped by the user."
 # agy cuts a message at 200,000 bytes, its own plan-mode text (~12 KB) included, and drops the
 # end without an error. That is usually where the request is, so longer prompts are refused.
 MAX_PROMPT_BYTES = 180_000
+USAGE_WAIT_S = 30  # for what an agent says about its quota
 # agy can't ask for approval when it runs without a screen: it refuses the command and often ends
 # its turn there, without a word. It then gets one more turn, with the same permissions.
 GO_ON_PROMPT = (
@@ -1313,6 +1315,65 @@ class AgyRunner:
             return None
         return self._ask_usage("claude", [backend.path, "-p", "/usage", *CLAUDE_USAGE_OPTIONS], env)
 
+    def codex_usage(self) -> str | None:
+        """What Codex's app-server says about the limits (see quota.py). No model, no quota, no conversation."""
+        backend = self.backends.get("codex")
+        job = JobRecord("usage", "usage", "", None, "plan", "", time.monotonic(), time.time())
+        with self._jobs_lock:
+            if backend is None or self._publisher_stop.is_set():
+                return None
+            self._usage_jobs["codex"] = job
+        try:
+            proc = start_tracked(
+                [backend.path, "app-server", "--disable", "plugins"], cwd=Path.home(), env=agent_env(), stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True, encoding="utf-8", errors="replace", **popen_platform_kwargs(),
+            )
+        except OSError as e:
+            raise BridgeError(f"Failed to launch codex: {e}") from None
+        late = threading.Event()
+
+        def give_up() -> None:
+            late.set()
+            kill_process_tree(proc)
+
+        timer = threading.Timer(USAGE_WAIT_S, give_up)
+        timer.daemon = True
+        try:
+            with job.lock:
+                job.proc = proc
+                if job.cancelled:
+                    return None
+            timer.start()
+            client = {"name": "parlens", "title": "Parlens", "version": __version__}
+            try:
+                for said in ({"id": 1, "method": "initialize", "params": {"clientInfo": client}}, {"method": "initialized"},
+                             {"id": 2, "method": "account/rateLimits/read"}):
+                    proc.stdin.write(json.dumps(said) + "\n")
+                proc.stdin.flush()
+            except OSError:  # it has ended already
+                pass
+            for line in proc.stdout:
+                try:
+                    answer = json.loads(line)
+                except ValueError:
+                    continue
+                if isinstance(answer, dict) and answer.get("id") == 2:
+                    return line
+            if late.is_set():
+                raise BridgeError("codex did not say its usage in time.")
+            return None
+        finally:
+            timer.cancel()
+            kill_process_tree(proc)
+            let_go(proc)
+            with job.lock:
+                job.proc = None
+            for pipe in (proc.stdin, proc.stdout):
+                try:
+                    pipe.close()
+                except OSError:
+                    pass
+
     def _ask_usage(self, agent: str, cmd: list[str], env: dict[str, str] | None = None) -> str | None:
         job = JobRecord("usage", "usage", "", None, "plan", "", time.monotonic(), time.time())
         with self._jobs_lock:
@@ -1320,7 +1381,7 @@ class AgyRunner:
                 return None
             self._usage_jobs[agent] = job
         # Mostly it takes three seconds, now and then much longer.
-        rc, out, _ = self._exec_process(cmd, Path.home(), 30, job=job, env=env, label=agent)
+        rc, out, _ = self._exec_process(cmd, Path.home(), USAGE_WAIT_S, job=job, env=env, label=agent)
         if rc != 0:
             raise BridgeError(f"{agent} did not say its usage (exit {rc})")
         return out

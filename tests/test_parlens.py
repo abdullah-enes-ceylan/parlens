@@ -8173,8 +8173,8 @@ class TestViewerPage(unittest.TestCase):
               line('agy', [q(300, 50, at(26, 18))], 10),                                      // agy didn't answer for two hours
             ]));"""
         self.assertEqual(self._quota_js("tr", script), [
-            ["agy %68 31 Ara", False], ["agy ! %68 31 Ara", False], ["codex %0 29 Ara", True], ["claude %77 29 Ara 11:00 itibarıyla", False],
-            ["claude bilinmiyor 24 Ara 09:00 itibarıyla", False], ["codex %100", False], ["codex %10 28 Ara", False],
+            ["agy %68 31 Ara", False], ["agy ! %68 31 Ara", False], ["codex %0 29 Ara 11:00 itibarıyla", True], ["claude %77 29 Ara 11:00 itibarıyla", False],
+            ["claude bilinmiyor 24 Ara 09:00 itibarıyla", False], ["codex %100 11:00 itibarıyla", False], ["codex %10 28 Ara 11:00 itibarıyla", False],
             ["agy %50 18:00 10:00 itibarıyla", False]])
         self.assertEqual(self._quota_js("en", script)[0], ["agy 68% Dec 31", False])
         self.assertEqual(self._quota_js("en", script)[4], ["claude unknown as of Dec 24 09:00", False])
@@ -8208,16 +8208,17 @@ class TestViewerPage(unittest.TestCase):
         js = """
             const document = { hidden: false }, state = {}, waits = []; let asked = 0, answer = { refreshing: true, agents: ['x'] }, drawn = 0;
             const setTimeout = (_, ms) => waits.push(ms), clearTimeout = () => {}, renderQuota = () => drawn++;
-            const fetch = async () => { asked++; if (!answer) throw new Error('off'); return { ok: true, json: async () => answer }; };
+            const asked_for = []; const fetch = async (url) => { asked++; asked_for.push(url); if (!answer) throw new Error('off'); return { ok: true, json: async () => answer }; };
         """ + self.page[at:self.page.index("\n}\n", at) + 3] + """
             (async () => {
               await pollQuota(); answer = { refreshing: false, agents: ['x', 'y'] }; await pollQuota();
               document.hidden = true; await pollQuota(); document.hidden = false; answer = null; await pollQuota();
-              console.log(JSON.stringify([asked, drawn, waits, state.quota]));
+              const before = [asked, drawn, waits.slice(), state.quota]; await pollQuota(true); console.log(JSON.stringify([...before, asked_for]));
             })();"""
         out = subprocess.run(["node", "-"], input=js, capture_output=True, text=True, encoding="utf-8", check=True).stdout
-        self.assertEqual(json.loads(out), [3, 2, [2000, 60000, 60000, 60000], ["x", "y"]])  # without an answer the old ones stay
+        self.assertEqual(json.loads(out), [3, 2, [2000, 60000, 60000, 60000], ["x", "y"], ["/api/quota"] * 3 + ["/api/quota?opened=1"]])  # without an answer the old ones stay
         self.assertIn('document.addEventListener("visibilitychange"', self.page)
+        self.assertRegex(self.page, r"els\.quotaBtn\.onclick = [^\n]*pollQuota\(true\)")
 
     def test_a_message_names_only_who_wrote_it(self) -> None:
         # Not "Claude -> Antigravity": whom it is for is in the details.
@@ -12827,6 +12828,8 @@ class TestQuota(unittest.TestCase):
     def _window(self, kind: str, percent, resets: float | None = None, **more) -> dict:
         return {"kind": kind, "group": kind.split("_")[0], "percent": percent, "resets_at": None if resets is None else self._iso(resets).replace("Z", "+00:00"), "scope": None, **more}
 
+    codex_says: str | None = None
+
     def _board(self, runner: AgyRunner, answer, claude=None, version: str = "2.1.350 (Claude Code)"):
         """A board whose agy says `answer` (text, exception or function), and the calls to it. `claude`: the same for Claude."""
         from parlens.quota import QuotaBoard
@@ -12849,9 +12852,9 @@ class TestQuota(unittest.TestCase):
                 raise answer
             return 0, answer, ""
 
-        patch = mock.patch.object(runner, "_exec_process", side_effect=_exec)
-        patch.start()
-        self.addCleanup(patch.stop)
+        for patch in (mock.patch.object(runner, "_exec_process", side_effect=_exec), mock.patch.object(runner, "codex_usage", side_effect=lambda: self.codex_says)):
+            patch.start()
+            self.addCleanup(patch.stop)
         return QuotaBoard(runner), calls
 
     def _settled(self, board, now: float | None = None) -> dict:
@@ -12912,6 +12915,54 @@ class TestQuota(unittest.TestCase):
         self.assertEqual(asked[:2], ["-p", "/usage"])
         self.assertIn("--no-session-persistence", asked)
         self.assertEqual([asked[asked.index(o) + 1] for o in ("--setting-sources", "--tools")], ["", ""])  # no hooks, and no tools
+
+    def test_codex_says_it_itself(self) -> None:
+        self._codex("2026/12/26", "a", self._limits(8))
+        window = {"usedPercent": 20, "windowDurationMins": 43200, "resetsAt": self.NOW + 900}
+        for said, left in (
+            ({"rateLimits": {"limitId": "codex", "primary": window, "secondary": None, "planType": "free"}, "accountId": "me@example.com"}, [80]),
+            ({"rateLimits": {"primary": window, "secondary": {**window, "usedPercent": 1}}}, [80, 99]),
+            ({"rateLimits": {"limitId": "one-model", "primary": window}}, [92]),  # then what its files say
+            ({"rateLimits": None}, [92]), ({}, [92]), (None, [92]),
+        ):
+            with self.subTest(said):
+                self.codex_says = None if said is None else json.dumps({"id": 2, "result": said})
+                board, _ = self._board(self._runner(), "{}")
+                got = self._settled(board, self.NOW + 5)["codex"]
+                self.assertEqual([q["left"] for q in got["limits"]], left)
+                self.assertNotIn("example.com", json.dumps(got))
+
+    def test_how_codex_is_asked(self) -> None:
+        # Its app-server answers as long as its input is open.
+        script = self.root / "codex.py"
+        script.write_text("""if True:
+            import json, sys
+            print("not json", flush=True)
+            for line in sys.stdin:
+                said = json.loads(line)
+                if said.get("method") == "account/rateLimits/read":
+                    print(json.dumps({"method": "skills/changed"}), flush=True)
+                    print(json.dumps({"id": said["id"], "result": {"args": sys.argv[1:]}}), flush=True)
+            """, encoding="utf-8")
+        runner = self._runner()
+        real = subprocess.Popen
+        with mock.patch("parlens.runner.start_tracked", side_effect=lambda cmd, **options: real([sys.executable, str(script), *cmd[1:]], **options)):
+            self.assertEqual(json.loads(runner.codex_usage())["result"]["args"], ["app-server", "--disable", "plugins"])
+            script.write_text("print('{}')", encoding="utf-8")  # an older one: it ends without an answer
+            self.assertIsNone(runner.codex_usage())
+            script.write_text("import time; time.sleep(60)", encoding="utf-8")
+            with mock.patch("parlens.runner.USAGE_WAIT_S", 0.5), self.assertRaises(BridgeError):
+                runner.codex_usage()
+        runner.cleanup_all()
+        self.assertIsNone(runner.codex_usage())
+
+    def test_who_opens_the_window_gets_a_new_number(self) -> None:
+        board, calls = self._board(self._runner(), self._agy(("gemini", "Gemini Models", 0.5, 0.9, None)), self._usage(self._window("session", 21)))
+        self._settled(board, self.NOW)
+        for later, fresh, asked in ((59, True, 1), (61, False, 1), (61, True, 2), (120, True, 2), (122, True, 3), (400, False, 3), (423, False, 4)):
+            board.snapshot(self.NOW + later, fresh=fresh)
+            self._settled(board, self.NOW + later)
+            self.assertEqual((len(calls), len(self.asked_claude)), (asked, asked), later)
 
     def test_claude_that_does_not_say_it(self) -> None:
         # Then the number of its last run stays. An older one would take /usage for a prompt, and that costs quota.
@@ -13035,7 +13086,9 @@ class TestQuota(unittest.TestCase):
         runner = self._runner()
         runner.config.agy_path = None
         del runner.backends["claude"]
-        got = _get(runner)
+        with mock.patch.object(runner, "codex_usage", return_value=None) as asked:
+            got = _get(runner)
+            asked.assert_called_once()
         self.assertEqual((got["refreshing"], got["agents"][0]["agent"], got["agents"][0]["limits"][0]["left"]), (False, "codex", 92))
         self.assertEqual(_get(None), {"refreshing": False, "agents": []})
 

@@ -15,14 +15,14 @@ function quotaWindow(minutes) {
 function leftHtml(q) {  // `left` is null if the limit was renewed since: nobody said how much is left now
   return q ? `<span class="quota-left${isLow(q) ? " low" : ""}">${escHtml(percent(q.left))}</span>` : `<span class="quota-left quota-unknown">${escHtml(t("quotaUnknown"))}</span>`;
 }
-// agy and Claude are asked every few minutes, unless it fails.
+// Every agent is asked every few minutes, unless it fails.
 const isOld = (a) => Date.now() / 1000 - a.observed_at > 900;
 // One line per agent: the limit that ends first; of two that are equal, the one that is renewed later.
 function quotaLine(a) {
   const { name, logo } = agentOf(a);
   const known = a.limits.filter(q => q.main && q.left !== null).sort((x, y) => x.left - y.left || (y.resets_at || 0) - (x.resets_at || 0));
   const mark = a.limits.some(q => !q.main && isLow(q)) ? `<span class="quota-mark" title="${escHtml(t("quotaOtherLow"))}">!</span>` : "";
-  const old = a.agent !== "codex" && isOld(a);  // Codex's own files hold all its answers on this computer
+  const old = isOld(a);
   return `<span class="quota-line">${roleMark("agent", logo)}<span class="quota-name"><span>${escHtml(name)}</span> ${mark}</span>
     ${leftHtml(known[0])}<span class="quota-when">${known[0]?.resets_at ? escHtml(fmtConvDate(isoOf(known[0].resets_at))) : ""}</span>
     ${old ? `<span class="quota-asof">${escHtml(fill("quotaAsOf", { t: quotaMoment(a.observed_at) }))}</span>` : ""}</span>`;
@@ -49,17 +49,17 @@ function renderQuota() {
   els.quotaClose.textContent = t("close");
   setHtml(els.quotaList, state.quota.map(quotaDetails).join(""));
 }
-els.quotaBtn.onclick = () => { setNavOpen(false); els.quotaDialog.showModal(); els.quotaClose.focus(); };
+els.quotaBtn.onclick = () => { setNavOpen(false); els.quotaDialog.showModal(); els.quotaClose.focus(); pollQuota(true); };
 els.quotaClose.onclick = () => els.quotaDialog.close();
 els.quotaDialog.onclick = (e) => { if (e.target === els.quotaDialog) els.quotaDialog.close(); };  // beside it
 
-// Asked every minute, and only while somebody can see it: the server asks agy because of it.
+// Asked every minute, and only while somebody can see it: the server asks the agents because of it.
 let quotaTimer = null;
-async function pollQuota() {
+async function pollQuota(opened = false) {  // `opened`: for the window, so ask the agents again if it was more than a minute ago
   let next = 60000;
   if (!document.hidden) {
     try {
-      const r = await fetch("/api/quota");
+      const r = await fetch(opened ? "/api/quota?opened=1" : "/api/quota");
       if (r.ok) {
         const data = await r.json();
         state.quota = data.agents;
