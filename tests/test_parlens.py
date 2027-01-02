@@ -13034,6 +13034,24 @@ class TestService(unittest.TestCase):
                     self.assertEqual(path.stat().st_mode & 0o777, 0o600)
 
 
+class TestRegistryEntry(unittest.TestCase):
+    """server.json: what the official MCP registry is told about Parlens."""
+
+    def setUp(self):
+        self.root = Path(__file__).resolve().parents[1]
+        self.entry = json.loads((self.root / "server.json").read_text(encoding="utf-8"))
+
+    def test_it_names_this_version(self):
+        package, = self.entry["packages"]
+        self.assertEqual((self.entry["version"], package["version"]), (parlens.__version__,) * 2)
+        self.assertEqual((package["registryType"], package["identifier"], package["transport"]), ("pypi", "parlens", {"type": "stdio"}))
+
+    def test_the_registry_takes_it(self):
+        # The same name as in the README, see test_the_readme_says_whose_server_this_is.
+        self.assertIn(f"<!-- mcp-name: {self.entry['name']} -->", (self.root / "README.md").read_text(encoding="utf-8"))
+        self.assertLessEqual(len(self.entry["description"]), 100)
+
+
 class TestQuota(unittest.TestCase):
     """How much of each agent's quota is left (quota.py)."""
 

@@ -103,6 +103,6 @@ Most files begin with a few lines on why they work the way they do.
 - **The page** has three themes (Plain, Soft, Chat) and two languages. Try a change to it in all three themes and on a narrow window, and add new texts in English and Turkish. If you don't speak Turkish, say so in the pull request.
 - **A test for every fix**, one that fails without it.
 - **A line in `CHANGELOG.md`** under "Unreleased" (add the heading if it isn't there), if users will notice the change. Say what is different for them, not how it works inside.
-- Leave the version number alone; it changes with a release.
+- Leave the version number alone; it changes with a release, in `src/parlens/__init__.py` and in `server.json` (the entry for the official MCP registry).
 
 By contributing you agree that your work is under the [MIT license](LICENSE) of the project.

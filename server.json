@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.abdullah-enes-ceylan/parlens",
+  "title": "Parlens",
+  "description": "Claude, Codex, Antigravity and OpenCode hand work to each other, and you watch every step live.",
+  "websiteUrl": "https://github.com/abdullah-enes-ceylan/parlens#quick-start",
+  "repository": {
+    "url": "https://github.com/abdullah-enes-ceylan/parlens",
+    "source": "github"
+  },
+  "version": "4.3.0",
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "parlens",
+      "version": "4.3.0",
+      "transport": {
+        "type": "stdio"
+      }
+    }
+  ]
+}
